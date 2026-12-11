@@ -5,7 +5,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-import caption_history
 from models import ActiveSession, CaptionSubscription, ConnectionManager
 
 
@@ -18,19 +17,17 @@ def connect_message(session: ActiveSession, **options: object) -> CaptionSubscri
 
 
 @pytest.mark.asyncio
-async def test_replay_filters_expired_and_draft_tokens_and_resumes_by_cursor(
-    monkeypatch: pytest.MonkeyPatch, manager: ConnectionManager, session: ActiveSession
+async def test_replay_includes_service_opening_excludes_drafts_and_resumes_by_cursor(
+    manager: ConnectionManager, session: ActiveSession
 ) -> None:
-    now = 100.0
-    monkeypatch.setattr(caption_history, "monotonic", lambda: now)
     session.session_start_ts = 1000.0
     session.soniox_activated = session.soniox_connected = True
     await manager.broadcast(session.caption_status_message())
-    await manager.broadcast({"tokens": [final_token("expired"), final_token("<end>")]})
+    opening = {**final_token("opening line"), "start_ms": 0, "end_ms": 1200}
+    await manager.broadcast({"tokens": [opening, final_token("<end>")]})
 
-    now = 110.0
-    await manager.broadcast({"tokens": [final_token("first part"), {"text": "draft", "is_final": False}]})
-    now = 200.0
+    recent_part = {**final_token("first part"), "start_ms": 3_600_000, "end_ms": 3_601_000}
+    await manager.broadcast({"tokens": [recent_part, {"text": "draft", "is_final": False}]})
     fresh = AsyncMock()
     await manager.connect_caption_stream(fresh, session, connect_message(session))
     initial, history = [call.args[0] for call in fresh.send_json.await_args_list]
@@ -40,10 +37,9 @@ async def test_replay_filters_expired_and_draft_tokens_and_resumes_by_cursor(
         "session_started_at": 1000.0,
         "caption_sequence": 2,
         "discontinuity": False,
-        "tokens": [final_token("first part")],
+        "tokens": [opening, final_token("<end>"), recent_part],
     }
 
-    now = 201.0
     await manager.broadcast({"tokens": [final_token(" of the line")]})
     assert fresh.send_json.await_args.args[0]["caption_sequence"] == 3
     resumed = AsyncMock()
@@ -61,7 +57,9 @@ async def test_replay_filters_expired_and_draft_tokens_and_resumes_by_cursor(
         missed, session,
         connect_message(session, caption_history_session=1000.0, caption_history_after=1),
     )
-    assert missed.send_json.await_args.args[0]["discontinuity"] is True
+    replay = missed.send_json.await_args.args[0]
+    assert replay["tokens"] == [recent_part, final_token(" of the line")]
+    assert replay["discontinuity"] is False
 
 
 @pytest.mark.asyncio
@@ -88,8 +86,14 @@ async def test_replay_requires_passphrase_and_resets_for_the_next_service(
     replay = joined.send_json.await_args.args[0]
     assert [token["text"] for token in replay["tokens"]] == ["previous service", "<end>"]
 
+    session.soniox_activated = session.soniox_reconnecting = False
+    await manager.broadcast(session.caption_status_message())
+    joined_after_end = AsyncMock()
+    await manager.connect_caption_stream(joined_after_end, session, connect_message(session))
+    assert joined_after_end.send_json.await_args.args[0] == replay
+
     session.session_start_ts = 2000.0
-    session.soniox_reconnecting = False
+    session.soniox_activated = True
     await manager.broadcast(session.caption_status_message())
     joined_later = AsyncMock()
     await manager.connect_caption_stream(joined_later, session, connect_message(session))

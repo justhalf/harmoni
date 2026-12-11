@@ -213,7 +213,7 @@ describe('live caption viewer', () => {
         type: 'caption_history', session_started_at: 100, caption_sequence: sequence, tokens, discontinuity,
     });
 
-    it('opens a late join on the live edge with the preceding captions available', async () => {
+    it('opens a late join at the live edge and lets the reader scroll back to the first sermon line', async () => {
         const send = await join();
         expect(MockWebSocket.connections[0].send).toHaveBeenCalledWith(JSON.stringify({
             token: 'service-passphrase',
@@ -237,13 +237,25 @@ describe('live caption viewer', () => {
             },
         });
 
-        send(replay(3, [english('Earlier line.'), endpoint, english('Recent line.'), endpoint, english('Still speaking')]));
-        expect(within(panel).getByText('Earlier line.')).toBeVisible();
-        expect(scrollTop).toBe(200);
-        send({ caption_sequence: 3, tokens: [english('Still speaking')] });
-        send({ caption_sequence: 4, tokens: [english(' now.'), endpoint] });
+        const sermon = Array.from({ length: 120 }, (_, index) => ({
+            ...english(`Sermon line ${index + 1}.`),
+            start_ms: index * 15_000,
+            end_ms: (index + 1) * 15_000,
+        }));
+        const latestSequence = sermon.length + 1;
+        send(replay(latestSequence, [...sermon.flatMap(line => [line, endpoint]), english('Still speaking')]));
+        expect(within(panel).getByText('Sermon line 1.')).toBeVisible();
+        expect(scrollTop).toBe(sermon.length * 100);
+
+        panel.scrollTop = 0;
+        fireEvent.scroll(panel);
+        send({ caption_sequence: latestSequence, tokens: [english('Still speaking')] });
+        send({ caption_sequence: latestSequence + 1, tokens: [english(' now.'), endpoint] });
         expect(within(panel).getByText('Still speaking now.')).toBeVisible();
-        expect(scrollTop).toBe(200);
+        expect(scrollTop).toBe(0);
+
+        fireEvent.click(screen.getByRole('button', { name: /Jump to live/ }));
+        expect(scrollTop).toBe(sermon.length * 100);
     });
 
     it('continues an open line after resuming from the saved cursor', async () => {
