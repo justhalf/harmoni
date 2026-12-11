@@ -7,8 +7,5 @@ body,
 #root {
   height: 100%;
   margin: 0;
-  background-color: #0f172a;
-  /* slate-900 */
-  color: #f8fafc;
-  /* slate-50 */
+  @apply bg-harmoni-shell text-harmoni-ivory;
 }

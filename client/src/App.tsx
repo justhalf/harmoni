@@ -15,20 +15,75 @@
  * - WebSocket code 1008 (Lesson #8): Close code 1008 (Policy Violation) suppresses
  *   auto-reconnect and returns the user to the passphrase prompt.
  * - <end> token handling (Lesson #7): Soniox's <end> tokens are converted to
- *   isLineBreak spacer divs instead of \n text, preventing invisible clickable spans.
+ *   paragraph boundaries, preventing invisible clickable spans.
  */
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
+import type { UIEvent } from 'react';
+import CaptionStream from './components/CaptionStream';
+import type { TextSpan } from './components/CaptionStream';
+import DisplaySettings from './components/DisplaySettings';
+import type { FontSize } from './components/DisplaySettings';
+import { focusRing, HarmoniBrand, Icon, LanguagePair, StatusBadge } from './components/HarmoniUi';
 import TokenPrompt from './components/TokenPrompt';
 
-interface TextSpan {
-    id: string;
-    en: string;
-    orig: string;
-    start_ms?: number;
-    end_ms?: number;
-    isLineBreak?: boolean;
-    isSystemMessage?: boolean;
+const STORAGE_KEY = 'harmoni-transcription-v1';
+const EXPIRY_MS = 3 * 24 * 60 * 60 * 1000;
+const LIVE_EDGE_THRESHOLD = 30;
+
+const captionStatus = {
+    connecting: { label: 'Connecting', title: 'Connecting to Harmoni', description: 'Captions will appear here once you’re connected.', tone: 'neutral' },
+    standby: { label: 'On standby', title: 'Waiting for the service', description: 'English captions will appear here when the church team starts the broadcast.', tone: 'neutral' },
+    starting: { label: 'Starting', title: 'Captions are starting', description: 'Stay on this page while the translation service connects.', tone: 'attention' },
+    live: { label: 'Live', title: 'Waiting for the speaker', description: 'English captions will appear here as the service is spoken.', tone: 'live' },
+    reconnecting: { label: 'Reconnecting', title: 'Reconnecting captions', description: 'Harmoni will resume captions when the connection returns.', tone: 'attention' },
+    ended: { label: 'Service ended', title: 'The broadcast has ended', description: 'You can still read any captions received on this device.', tone: 'neutral' },
+} as const;
+
+type CaptionState = Exclude<keyof typeof captionStatus, 'connecting'>;
+
+interface StreamToken {
+    text: string;
+    translation_status?: 'original' | 'translation' | 'none';
+    is_final: boolean;
+    start_ms?: number | null;
+    end_ms?: number | null;
 }
+
+interface StreamPayload {
+    type?: string;
+    caption_state?: CaptionState;
+    session_started_at?: number | null;
+    caption_sequence?: number;
+    discontinuity?: boolean;
+    soniox_activated?: boolean;
+    soniox_connected?: boolean;
+    tokens?: StreamToken[];
+}
+
+interface CaptionTranscript {
+    spans: TextSpan[];
+    sessionStartedAt: number | null;
+    captionSequence: number | null;
+}
+
+interface SavedTranscript extends CaptionTranscript {
+    expiry: number;
+    lastSaved: number;
+}
+
+const captionSizeClasses: Record<FontSize, string> = {
+    small: 'text-lg sm:text-[1.375rem]',
+    regular: 'text-[1.375rem] sm:text-[1.75rem]',
+    large: 'text-[1.75rem] sm:text-4xl',
+};
+
+const originalSizeClasses: Record<FontSize, string> = {
+    small: 'text-base sm:text-lg',
+    regular: 'text-lg sm:text-[1.375rem]',
+    large: 'text-[1.375rem] sm:text-[1.75rem]',
+};
+
+const buttonStyle = `flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-xl px-1.5 text-xs font-semibold text-muted-light transition-colors hover:bg-paper hover:text-ink aria-pressed:bg-gold/15 aria-pressed:text-gold-ink aria-expanded:bg-gold/15 aria-expanded:text-gold-ink dark:text-muted dark:hover:bg-surface-raised dark:hover:text-ivory dark:aria-pressed:text-gold dark:aria-expanded:text-gold sm:flex-none sm:gap-2 sm:px-3 sm:text-sm ${focusRing}`;
 
 // FALLBACK ID GENERATOR (Lesson #5):
 // crypto.randomUUID() is only available in secure contexts (HTTPS or localhost).
@@ -41,6 +96,119 @@ const generateId = () => {
     return Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
 };
 
+const captionBoundary = (): TextSpan => ({ id: generateId(), en: '', orig: '', isLineBreak: true });
+
+function appendCaptions(previous: TextSpan[], incoming: TextSpan[]): TextSpan[] {
+    const next = [...previous];
+    for (const span of incoming) {
+        const last = next[next.length - 1];
+        if (!last || last.isLineBreak || last.isSystemMessage) {
+            if (!span.isLineBreak) next.push(span);
+        } else if (span.isLineBreak) {
+            next.push(span);
+        } else {
+            next[next.length - 1] = {
+                ...last,
+                en: last.en + span.en,
+                orig: last.orig + span.orig,
+                start_ms: last.start_ms ?? span.start_ms,
+                end_ms: span.end_ms ?? last.end_ms,
+            };
+        }
+    }
+    return next;
+}
+
+function parseCaptionTokens(tokens: StreamToken[]) {
+    const spans: TextSpan[] = [];
+    let draftOrig = '';
+    let draftEn = '';
+    let finalized: TextSpan | undefined;
+
+    for (const token of tokens) {
+        if (token.text === '<end>' || token.text === '<fin>') {
+            if (token.is_final) {
+                if (finalized) spans.push(finalized);
+                finalized = undefined;
+                spans.push(captionBoundary());
+            }
+            continue;
+        }
+
+        const isTranslation = token.translation_status === 'translation' || token.translation_status === 'none';
+        const isOriginal = token.translation_status !== 'translation';
+        if (!token.is_final) {
+            if (isTranslation) draftEn += token.text;
+            if (isOriginal) draftOrig += token.text;
+            continue;
+        }
+
+        finalized ??= { id: generateId(), en: '', orig: '' };
+        if (isTranslation) finalized.en += token.text;
+        if (isOriginal) finalized.orig += token.text;
+        if (token.start_ms != null) {
+            finalized.start_ms = Math.min(finalized.start_ms ?? token.start_ms, token.start_ms);
+        }
+        if (token.end_ms != null) {
+            finalized.end_ms = Math.max(finalized.end_ms ?? token.end_ms, token.end_ms);
+        }
+    }
+
+    // WebSocket packet boundaries do not tell us where an utterance ends.
+    if (finalized) spans.push(finalized);
+    return { spans, draftOrig, draftEn };
+}
+
+function getCaptionSequence(value: unknown): number | null {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function readSavedTranscript(): SavedTranscript | null {
+    try {
+        const saved = localStorage.getItem(STORAGE_KEY);
+        if (!saved) return null;
+
+        const transcript: SavedTranscript = JSON.parse(saved);
+        if (Date.now() < transcript.expiry && Array.isArray(transcript.spans)) {
+            return {
+                ...transcript,
+                spans: transcript.spans.filter(span => !span.isSystemMessage),
+                sessionStartedAt: typeof transcript.sessionStartedAt === 'number' ? transcript.sessionStartedAt : null,
+                captionSequence: getCaptionSequence(transcript.captionSequence),
+            };
+        }
+        localStorage.removeItem(STORAGE_KEY);
+    } catch {
+        // The live stream is still available if browser storage is unavailable.
+    }
+    return null;
+}
+
+function restoreLegacyDivider(saved: SavedTranscript): CaptionTranscript {
+    if (saved.captionSequence !== null || saved.spans.length === 0) return saved;
+    const when = new Date(saved.lastSaved || Date.now());
+    const date = when.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+    const time = when.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+    const label = `Earlier captions saved ${date} at ${time}`;
+    return {
+        ...saved,
+        spans: [...saved.spans, { id: generateId(), orig: label, en: label, isSystemMessage: true }],
+    };
+}
+
+function keepEarlierCaptions(previous: TextSpan[], incoming: TextSpan[]) {
+    if (incoming.every(span => span.isLineBreak)) return previous;
+    const firstReplayTime = incoming.find(span => span.start_ms != null)?.start_ms;
+    if (firstReplayTime == null) return [];
+
+    // Older browser caches lack a sequence. Keep only the prefix known to be
+    // earlier than the replay, so captions in the overlapping window aren't duplicated.
+    const overlap = previous.findIndex(span => !span.isLineBreak && (
+        span.isSystemMessage || span.end_ms == null || span.end_ms > firstReplayTime
+    ));
+    return overlap === -1 ? previous : previous.slice(0, overlap);
+}
+
 // --- HOOKS ---
 
 // WAKE LOCK HOOK (Lesson #10):
@@ -49,33 +217,38 @@ const generateId = () => {
 // The hook also re-requests the lock when the tab becomes visible again,
 // because browsers release wake locks when the tab is hidden.
 function useWakeLock() {
-    const wakeLockRef = useRef<any>(null);
+    const lock = useRef<WakeLockSentinel | null>(null);
+    const wanted = useRef(false);
+    const requesting = useRef(false);
 
     const requestWakeLock = useCallback(async () => {
-        if ('wakeLock' in navigator) {
-            try {
-                wakeLockRef.current = await (navigator as any).wakeLock.request('screen');
-            } catch (err: any) {
-                console.log(`${err.name}, ${err.message}`);
+        wanted.current = true;
+        if (!navigator.wakeLock || requesting.current || (lock.current && !lock.current.released)) return;
+        requesting.current = true;
+        try {
+            const nextLock = await navigator.wakeLock.request('screen');
+            if (wanted.current) {
+                lock.current = nextLock;
+            } else {
+                await nextLock.release();
             }
+        } catch {
+            // The browser may require a fresh user interaction before granting a lock.
+        } finally {
+            requesting.current = false;
         }
     }, []);
 
-    const releaseWakeLock = useCallback(async () => {
-        if (wakeLockRef.current !== null) {
-            await wakeLockRef.current.release();
-            wakeLockRef.current = null;
-        }
+    const releaseWakeLock = useCallback(() => {
+        wanted.current = false;
+        if (lock.current && !lock.current.released) void lock.current.release();
+        lock.current = null;
     }, []);
 
-    // Re-request wake lock if tab becomes visible again
     useEffect(() => {
-        const handleVisibilityChange = async () => {
-            if (wakeLockRef.current !== null && document.visibilityState === 'visible') {
-                await requestWakeLock();
-            }
+        const handleVisibilityChange = () => {
+            if (wanted.current && document.visibilityState === 'visible') void requestWakeLock();
         };
-
         document.addEventListener('visibilitychange', handleVisibilityChange);
         return () => {
             document.removeEventListener('visibilitychange', handleVisibilityChange);
@@ -88,71 +261,56 @@ function useWakeLock() {
 
 // --- MAIN APP ---
 
-type FontSize = 'small' | 'regular' | 'large';
-
 export default function App() {
     const [sessionToken, setSessionToken] = useState<string | null>(null);
     const [connectionState, setConnectionState] = useState<'idle' | 'connecting' | 'connected' | 'error'>('idle');
+    const [captionState, setCaptionState] = useState<CaptionState | null>(null);
     const [errorMsg, setErrorMsg] = useState('');
     const [isValidating, setIsValidating] = useState(false);
     const [hasConnectedOnce, setHasConnectedOnce] = useState(false);
-    const [sonioxActivated, setSonioxActivated] = useState(false);
-    const [sonioxConnected, setSonioxConnected] = useState(false);
+    const serviceStartedAt = useRef<number | null>(null);
+    const captionSequence = useRef<number | null>(null);
+    const serviceWasActive = useRef(false);
+    const serviceWasLive = useRef(false);
 
-    // Desktop left panel Original stream
     const [draftTextOrig, setDraftTextOrig] = useState('');
-
-    // Dynamic Popover English stream
-    const [spans, setSpans] = useState<TextSpan[]>([]);
+    const [transcript, setTranscript] = useState<CaptionTranscript>({
+        spans: [],
+        sessionStartedAt: null,
+        captionSequence: null,
+    });
+    const { spans } = transcript;
     const [draftTextEn, setDraftTextEn] = useState('');
-    const [activePopover, setActivePopover] = useState<{ id: string; orig: string; } | null>(null);
-    const [popoverRect, setPopoverRect] = useState<DOMRect | null>(null);
-    const [topAlpha, setTopAlpha] = useState(1);
+    const [selectedSpanId, setSelectedSpanId] = useState<string | null>(null);
+    const [followingLive, setFollowingLive] = useState(true);
     const [showMoreBelow, setShowMoreBelow] = useState(false);
 
-    const STORAGE_KEY = 'harmoni-transcription-v1';
-    const EXPIRY_MS = 3 * 24 * 60 * 60 * 1000; // 3 days
-
-    // Dark Mode Global State
-    const [isDarkMode, setIsDarkMode] = useState(() => {
-        // Hydrate from localStorage or default to system preference
-        const saved = localStorage.getItem('theme');
-        if (saved) return saved === 'dark';
-        return window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const [isDarkMode, setIsDarkMode] = useState(() => localStorage.getItem('theme') !== 'light');
+    const [showOriginal, setShowOriginal] = useState(() => localStorage.getItem('showOriginal') === 'true');
+    const [isDisplayMenuOpen, setIsDisplayMenuOpen] = useState(false);
+    const [fontSize, setFontSize] = useState<FontSize>(() => {
+        const saved = localStorage.getItem('fontSize');
+        return saved === 'small' || saved === 'large' ? saved : 'regular';
     });
 
     useEffect(() => {
-        if (isDarkMode) {
-            document.documentElement.classList.add('dark');
-            localStorage.setItem('theme', 'dark');
-        } else {
-            document.documentElement.classList.remove('dark');
-            localStorage.setItem('theme', 'light');
-        }
+        document.documentElement.classList.toggle('dark', isDarkMode);
+        localStorage.setItem('theme', isDarkMode ? 'dark' : 'light');
     }, [isDarkMode]);
-
-    // Display Settings Menu State
-    const [isDisplayMenuOpen, setIsDisplayMenuOpen] = useState(false);
-    const [fontSize, setFontSize] = useState<FontSize>(() => {
-        return (localStorage.getItem('fontSize') as FontSize) || 'regular';
-    });
 
     useEffect(() => {
         localStorage.setItem('fontSize', fontSize);
     }, [fontSize]);
 
-    const getFontSizeClass = () => {
-        switch (fontSize) {
-            case 'small': return 'text-base sm:text-lg';   // 80% regular
-            case 'large': return 'text-2xl sm:text-3xl';  // 125% regular
-            default: return 'text-xl sm:text-2xl';        // 100% regular
-        }
-    };
+    useEffect(() => {
+        localStorage.setItem('showOriginal', String(showOriginal));
+    }, [showOriginal]);
 
     // TTS Options
     const [isTtsEnabled, setIsTtsEnabled] = useState(false);
     const [ttsVolume, setTtsVolume] = useState(() => {
-        return parseFloat(localStorage.getItem('ttsVolume') || '1.0');
+        const saved = Number(localStorage.getItem('ttsVolume') ?? '1');
+        return Number.isFinite(saved) ? Math.min(1, Math.max(0, saved)) : 1;
     });
     const [selectedVoiceURI, setSelectedVoiceURI] = useState(() => {
         return localStorage.getItem('ttsVoice') || '';
@@ -167,28 +325,16 @@ export default function App() {
         localStorage.setItem('ttsVoice', selectedVoiceURI);
     }, [selectedVoiceURI]);
 
-    useEffect(() => {
-        const loadVoices = () => {
-            const availableVoices = window.speechSynthesis.getVoices();
-            setVoices(availableVoices);
-            if (availableVoices.length > 0 && !selectedVoiceURI) {
-                // Default to an English voice if available, otherwise first voice
-                const defaultVoice = availableVoices.find(v => v.lang.startsWith('en')) || availableVoices[0];
-                setSelectedVoiceURI(defaultVoice.voiceURI);
-            }
-        };
+    const speechAvailable = typeof window.speechSynthesis !== 'undefined' && typeof window.SpeechSynthesisUtterance !== 'undefined';
 
+    useEffect(() => {
+        if (!speechAvailable) return;
+        const synth = window.speechSynthesis;
+        const loadVoices = () => setVoices(synth.getVoices().filter(voice => voice.lang.toLowerCase().startsWith('en')));
         loadVoices();
-        if (window.speechSynthesis.onvoiceschanged !== undefined) {
-            window.speechSynthesis.onvoiceschanged = loadVoices;
-        }
-    }, [selectedVoiceURI]);
-
-    useEffect(() => {
-        if (!isTtsEnabled) {
-            window.speechSynthesis.cancel();
-        }
-    }, [isTtsEnabled]);
+        synth.addEventListener('voiceschanged', loadVoices);
+        return () => synth.removeEventListener('voiceschanged', loadVoices);
+    }, [speechAvailable]);
 
     // TTS REF PATTERN (Lesson #9):
     // These refs mirror the TTS state variables. The WebSocket onmessage handler
@@ -212,199 +358,143 @@ export default function App() {
     }, [isTtsEnabled, ttsVolume, selectedVoiceURI, voices]);
 
     const ttsBufferRef = useRef('');
+    const currentSpeech = useRef<SpeechSynthesisUtterance | null>(null);
+    const latestWaitingSpeech = useRef('');
 
-    // Buffer for Original words arriving before English chunks
-    const pendingOrigRef = useRef('');
+    const stopReadingCaptions = useCallback(() => {
+        ttsBufferRef.current = '';
+        latestWaitingSpeech.current = '';
+        currentSpeech.current = null;
+        window.speechSynthesis?.cancel();
+    }, []);
 
-    const wsRef = useRef<WebSocket | null>(null);
-    const scrollRefEn = useRef<HTMLDivElement>(null);
-    const scrollRefOrig = useRef<HTMLDivElement>(null);
+    useEffect(() => {
+        if (!isTtsEnabled || !sessionToken) stopReadingCaptions();
+    }, [isTtsEnabled, sessionToken, stopReadingCaptions]);
 
-    const [reconnectTrigger, setReconnectTrigger] = useState(0);
-    const reconnectTimeoutRef = useRef<number | null>(null);
-
-    // Determines if we should force scroll-to-bottom on the next layout paint.
-    const shouldAutoScrollRef = useRef(true);
-    // Tracks the user's manual scroll position to toggle `shouldAutoScrollRef`
-    const lastScrollTopRef = useRef(0);
-
-    const updatePopoverPosition = () => {
-        if (!activePopover) return;
-        const el = document.getElementById(`span-${activePopover.id}`);
-        if (!el) {
-            setPopoverRect(null);
+    const readLatestCaption = useCallback(function speakLatest(text: string) {
+        const settings = ttsSettingsRef.current;
+        if (!speechAvailable || !settings.enabled || !text) return;
+        if (currentSpeech.current) {
+            // Let the current sentence finish, but keep only the newest one waiting.
+            latestWaitingSpeech.current = text;
             return;
         }
 
-        const rect = el.getBoundingClientRect();
-        const container = scrollRefEn.current?.getBoundingClientRect();
+        const utterance = new SpeechSynthesisUtterance(text);
+        utterance.lang = 'en';
+        utterance.volume = settings.volume;
+        const voice = settings.voices.find(item => item.voiceURI === settings.voiceURI);
+        if (voice) utterance.voice = voice;
 
-        if (container) {
-            if (rect.bottom < container.top || rect.top > container.bottom) {
-                setPopoverRect(null);
-                return;
-            }
-        }
-        setPopoverRect(rect);
-    };
+        const advance = () => {
+            if (currentSpeech.current !== utterance) return;
+            currentSpeech.current = null;
+            const latest = latestWaitingSpeech.current;
+            latestWaitingSpeech.current = '';
+            speakLatest(latest);
+        };
+        utterance.onend = advance;
+        utterance.onerror = advance;
+        currentSpeech.current = utterance;
+        window.speechSynthesis.speak(utterance);
+    }, [speechAvailable]);
 
-    const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
-        const target = e.currentTarget;
-        const isEn = target === scrollRefEn.current;
-        const other = isEn ? scrollRefOrig.current : scrollRefEn.current;
+    const scrollRefEn = useRef<HTMLDivElement>(null);
+    const scrollRefOrig = useRef<HTMLDivElement>(null);
+    const settingsTriggerRef = useRef<HTMLButtonElement>(null);
+    const toolsRef = useRef<HTMLDivElement>(null);
+    const excerptTriggerRef = useRef<HTMLElement | null>(null);
+    const [reconnectTrigger, setReconnectTrigger] = useState(0);
 
-        const { scrollTop, scrollHeight, clientHeight } = target;
+    const shouldAutoScrollRef = useRef(true);
+    const scrollOffsets = useRef(new WeakMap<HTMLDivElement, number>());
+    const scriptedOffsets = useRef(new WeakMap<HTMLDivElement, number>());
 
-        if (isEn) {
-            // Drive transparency
-            const containerH = clientHeight;
-            const contentH = target.firstElementChild?.clientHeight || 0;
-            const fullness = containerH > 0 ? Math.min(1, contentH / containerH) : 0;
-            setTopAlpha(1.0 - (0.7 * fullness));
+    const moveScroll = useCallback((panel: HTMLDivElement | null, top: number) => {
+        if (!panel) return;
+        const previous = panel.scrollTop;
+        panel.scrollTop = top;
+        scrollOffsets.current.set(panel, panel.scrollTop);
+        if (panel.scrollTop !== previous) scriptedOffsets.current.set(panel, panel.scrollTop);
+    }, []);
 
-            const atBottom = scrollHeight - scrollTop - clientHeight < 50;
-
-            // This is a USER-driven scroll event.
-            // If we are actively force-scrolling via rAF, ignore these events so we don't accidentally turn off auto-scroll.
-            if (!shouldAutoScrollRef.current || atBottom) {
-                // If scrollTop decreased, user scrolled up → disable auto-scroll.
-                if (scrollTop < lastScrollTopRef.current - 5) {
-                    shouldAutoScrollRef.current = false;
-                }
-                // If user scrolled back to the bottom → re-enable auto-scroll.
-                if (atBottom) {
-                    shouldAutoScrollRef.current = true;
-                    setShowMoreBelow(false);
-                }
-            }
-
-            lastScrollTopRef.current = scrollTop;
-        }
-
-        // Sync scroller for the OTHER box
-        if (other && !shouldAutoScrollRef.current) {
-            const scrollRatio = scrollTop / (scrollHeight - clientHeight || 1);
-            const otherHeight = other.scrollHeight;
-            const otherClient = other.clientHeight;
-            other.scrollTop = scrollRatio * (otherHeight - otherClient);
-        }
-
-        if (activePopover) {
-            if (!shouldAutoScrollRef.current) {
-                setActivePopover(null);
-                setPopoverRect(null);
-            } else {
-                updatePopoverPosition();
-            }
-        }
-    };
-
-    const scrollToBottom = (behavior: ScrollBehavior = 'smooth') => {
+    const followLatest = useCallback(() => {
         shouldAutoScrollRef.current = true;
+        setFollowingLive(true);
         setShowMoreBelow(false);
-        const scrollOptsEn = { top: scrollRefEn.current?.scrollHeight, behavior };
-        const scrollOptsOrig = { top: scrollRefOrig.current?.scrollHeight, behavior };
+        for (const panel of [scrollRefEn.current, scrollRefOrig.current]) {
+            if (panel) moveScroll(panel, panel.scrollHeight);
+        }
+    }, [moveScroll]);
 
-        scrollRefEn.current?.scrollTo(scrollOptsEn);
-        scrollRefOrig.current?.scrollTo(scrollOptsOrig);
+    const handleScroll = (event: UIEvent<HTMLDivElement>) => {
+        const panel = event.currentTarget;
+        const previous = scrollOffsets.current.get(panel) ?? 0;
+        const expected = scriptedOffsets.current.get(panel);
+        const { scrollTop, scrollHeight, clientHeight } = panel;
+        scrollOffsets.current.set(panel, scrollTop);
+        scriptedOffsets.current.delete(panel);
+        if (scrollTop === expected) return;
+
+        const limit = scrollHeight - clientHeight;
+        if (limit - scrollTop <= LIVE_EDGE_THRESHOLD) {
+            if (!shouldAutoScrollRef.current && scrollTop > previous) followLatest();
+            return;
+        }
+        if (scrollTop < previous) {
+            shouldAutoScrollRef.current = false;
+            setFollowingLive(false);
+        }
+        if (!shouldAutoScrollRef.current && limit > 0) {
+            const other = panel === scrollRefEn.current ? scrollRefOrig.current : scrollRefEn.current;
+            if (other) moveScroll(other, (scrollTop / limit) * (other.scrollHeight - other.clientHeight));
+        }
     };
 
-    const initialScrollDoneRef = useRef(false);
+    useLayoutEffect(() => {
+        if (shouldAutoScrollRef.current) followLatest();
+    }, [spans, draftTextEn, draftTextOrig, fontSize, showOriginal, followLatest]);
 
-    // Auto-scroll layout effect
     useEffect(() => {
-        // If the user hasn't explicitly scrolled up, anchor to the bottom.
-        if (shouldAutoScrollRef.current) {
-            const frameId = requestAnimationFrame(() => {
-                if (!initialScrollDoneRef.current && spans.length > 0) {
-                    initialScrollDoneRef.current = true;
-                }
+        const resize = () => {
+            if (shouldAutoScrollRef.current) followLatest();
+        };
+        window.addEventListener('resize', resize);
+        return () => window.removeEventListener('resize', resize);
+    }, [followLatest]);
 
-                if (scrollRefEn.current) {
-                    scrollRefEn.current.scrollTop = scrollRefEn.current.scrollHeight;
-                }
-                if (scrollRefOrig.current) {
-                    scrollRefOrig.current.scrollTop = scrollRefOrig.current.scrollHeight;
-                }
-            });
-            return () => cancelAnimationFrame(frameId);
-        }
-    }, [spans, draftTextEn, draftTextOrig, window.innerHeight]);
+    const closeSettings = useCallback(() => {
+        setIsDisplayMenuOpen(false);
+        settingsTriggerRef.current?.focus();
+    }, []);
 
-    // Tap outside to dismiss
+    const closeExcerpt = useCallback(() => {
+        setSelectedSpanId(null);
+        excerptTriggerRef.current?.focus({ preventScroll: true });
+    }, []);
+
     useEffect(() => {
-        const handleClickOutside = (e: MouseEvent) => {
-            if (!activePopover) return;
-            const target = e.target as HTMLElement;
-            // Never dismiss if clicking inside the popover itself
-            const isClickInPopover = target.closest('#translation-popover');
-
-            // Allow dismissal when clicking the English box, UNLESS specifically clicking a span
-            const isClickOnSpan = target.closest('span[id^="span-"]');
-            const isClickInEnBox = scrollRefEn.current?.contains(target);
-
-            if (!isClickInPopover && (!isClickInEnBox || !isClickOnSpan)) {
-                setActivePopover(null);
-                setPopoverRect(null);
+        if (!isDisplayMenuOpen && !selectedSpanId) return;
+        const handleKey = (event: KeyboardEvent) => {
+            if (event.key !== 'Escape') return;
+            if (isDisplayMenuOpen) closeSettings();
+            else closeExcerpt();
+        };
+        const handlePointer = (event: PointerEvent) => {
+            if (isDisplayMenuOpen && event.target instanceof Node && !toolsRef.current?.contains(event.target)) {
+                setIsDisplayMenuOpen(false);
             }
         };
-        // Use mousedown instead of click to trigger before simulated/child bubbling
-        document.addEventListener('mousedown', handleClickOutside);
-        return () => document.removeEventListener('mousedown', handleClickOutside);
-    }, [activePopover]);
-
-    // Auto-scroll removed here, now handled in onmessage with bottom detection logic
-
-    // Update position on window resize
-    useEffect(() => {
-        const handleResize = () => {
-            updatePopoverPosition();
-            if (shouldAutoScrollRef.current) {
-                scrollToBottom('auto');
-            }
+        document.addEventListener('keydown', handleKey);
+        document.addEventListener('pointerdown', handlePointer);
+        return () => {
+            document.removeEventListener('keydown', handleKey);
+            document.removeEventListener('pointerdown', handlePointer);
         };
-        window.addEventListener('resize', handleResize);
-        return () => window.removeEventListener('resize', handleResize);
-    }, [activePopover]);
+    }, [isDisplayMenuOpen, selectedSpanId, closeSettings, closeExcerpt]);
 
     const hasLoadedFromStorageRef = useRef(false);
-
-    // Initial load from localStorage
-    useEffect(() => {
-        if (!sessionToken) return; // Do not load into state while on login screen
-        if (hasLoadedFromStorageRef.current) return; // Only do this once
-        hasLoadedFromStorageRef.current = true;
-
-        const saved = localStorage.getItem(STORAGE_KEY);
-        if (saved) {
-            try {
-                const { expiry, lastSaved, spans: savedSpans } = JSON.parse(saved);
-                if (Date.now() < expiry) {
-                    const filteredSpans = savedSpans.filter((s: TextSpan) => !s.isSystemMessage);
-
-                    if (filteredSpans.length > 0) {
-                        const savedDate = new Date(lastSaved || Date.now());
-                        const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-                        const dateStr = `${savedDate.getDate()} ${months[savedDate.getMonth()]} ${savedDate.getFullYear()}`;
-                        const timeStr = `${String(savedDate.getHours()).padStart(2, '0')}:${String(savedDate.getMinutes()).padStart(2, '0')}`;
-
-                        const indicatorSpan: TextSpan = {
-                            id: `system-${Date.now()}`,
-                            orig: `loaded data from ${dateStr}, ${timeStr}`,
-                            en: `loaded data from ${dateStr}, ${timeStr}`,
-                            isSystemMessage: true
-                        };
-                        setSpans([...filteredSpans, indicatorSpan]);
-                    }
-                } else {
-                    localStorage.removeItem(STORAGE_KEY);
-                }
-            } catch (e) {
-                console.error("Failed to parse saved transcription", e);
-                localStorage.removeItem(STORAGE_KEY);
-            }
-        }
-    }, [sessionToken]);
 
     // Save to localStorage on change
     useEffect(() => {
@@ -416,13 +506,16 @@ export default function App() {
         const data = {
             expiry: Date.now() + EXPIRY_MS,
             lastSaved: Date.now(),
+            sessionStartedAt: transcript.sessionStartedAt,
+            captionSequence: transcript.captionSequence,
             spans: realSpans
         };
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-    }, [spans]);
-
-
-
+        try {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+        } catch {
+            // Captions remain available on screen if local storage is full.
+        }
+    }, [spans, transcript.sessionStartedAt, transcript.captionSequence]);
     const { requestWakeLock, releaseWakeLock } = useWakeLock();
 
     useEffect(() => {
@@ -435,160 +528,152 @@ export default function App() {
         const wsHost = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const wsUrl = `${wsHost}//${window.location.host}/ws/listen`;
         const ws = new WebSocket(wsUrl);
-        wsRef.current = ws;
+        const saved = hasLoadedFromStorageRef.current ? null : readSavedTranscript();
+        let reconnectTimeout: number | undefined;
+        let socketConfirmed = false;
+        let receivedHistory = false;
 
         ws.onopen = () => {
-            ws.send(JSON.stringify({ token: sessionToken, is_admin: false }));
-            setConnectionState('connected');
-            setHasConnectedOnce(true);
-            setErrorMsg('');
+            ws.send(JSON.stringify({
+                token: sessionToken,
+                is_admin: false,
+                caption_history: true,
+                caption_history_session: saved?.sessionStartedAt ?? serviceStartedAt.current,
+                caption_history_after: saved?.captionSequence ?? captionSequence.current,
+            }));
         };
 
         ws.onmessage = (event) => {
 
             try {
-                const payload = JSON.parse(event.data);
+                const payload: StreamPayload = JSON.parse(event.data);
+                const sequence = getCaptionSequence(payload.caption_sequence);
 
                 // Handle server-push status updates
                 if (payload.type === 'status') {
-                    setSonioxActivated(payload.soniox_activated ?? false);
-                    setSonioxConnected(payload.soniox_connected ?? false);
+                    const activated = payload.soniox_activated === true;
+                    const connected = payload.soniox_connected === true;
+                    const nextService = payload.session_started_at;
+                    if (!hasLoadedFromStorageRef.current) {
+                        hasLoadedFromStorageRef.current = true;
+                        if (saved && (nextService === undefined || (nextService !== null && saved.sessionStartedAt === nextService))) {
+                            serviceStartedAt.current = saved.sessionStartedAt;
+                            captionSequence.current = saved.captionSequence;
+                            setTranscript(restoreLegacyDivider(saved));
+                        }
+                    }
+                    if (nextService !== undefined && nextService !== serviceStartedAt.current) {
+                        captionSequence.current = null;
+                        setTranscript({ spans: [], sessionStartedAt: nextService, captionSequence: null });
+                        setSelectedSpanId(null);
+                        localStorage.removeItem(STORAGE_KEY);
+                        serviceStartedAt.current = nextService;
+                        serviceWasActive.current = false;
+                        serviceWasLive.current = false;
+                        stopReadingCaptions();
+                        followLatest();
+                    }
+
+                    let nextState: CaptionState;
+                    switch (payload.caption_state) {
+                        case 'standby':
+                        case 'starting':
+                        case 'live':
+                        case 'reconnecting':
+                        case 'ended':
+                            nextState = payload.caption_state;
+                            break;
+                        default:
+                            // Older servers send only the two connection flags.
+                            if (!activated) nextState = serviceWasActive.current ? 'ended' : 'standby';
+                            else if (connected) nextState = 'live';
+                            else nextState = serviceWasLive.current ? 'reconnecting' : 'starting';
+                    }
+
+                    serviceWasActive.current = activated;
+                    if (nextState === 'live') serviceWasLive.current = true;
+                    const advancesCursor = sequence !== null && (captionSequence.current === null || sequence > captionSequence.current);
+                    const closesLegacyCaption = sequence === null && captionSequence.current === null
+                        && nextState === 'reconnecting' && serviceWasLive.current;
+                    if (advancesCursor || closesLegacyCaption) {
+                        if (advancesCursor) captionSequence.current = sequence;
+                        setTranscript(previous => ({
+                            ...previous,
+                            spans: nextState === 'ended' || nextState === 'reconnecting'
+                                ? appendCaptions(previous.spans, [captionBoundary()])
+                                : previous.spans,
+                            captionSequence: advancesCursor ? sequence : previous.captionSequence,
+                        }));
+                    }
+                    if (!activated) serviceWasLive.current = false;
+                    if (nextState !== 'live') {
+                        if (nextState === 'ended' && advancesCursor) readLatestCaption(ttsBufferRef.current.trim());
+                        setDraftTextEn('');
+                        setDraftTextOrig('');
+                        ttsBufferRef.current = '';
+                        if (nextState === 'reconnecting') stopReadingCaptions();
+                    }
+                    socketConfirmed = true;
+                    setConnectionState('connected');
+                    setErrorMsg('');
+                    setHasConnectedOnce(true);
+                    setCaptionState(nextState);
                     return;
                 }
 
-                if (payload.tokens && Array.isArray(payload.tokens)) {
-                    // Separate containers for this chunk tick
-                    const incomingSpans: TextSpan[] = [];
-                    let newDraftOrig = '';
-                    let newDraftEn = '';
-                    let currentSpanEn = '';
-                    let minStartMs: number | undefined = undefined;
-                    let maxEndMs: number | undefined = undefined;
+                if (!socketConfirmed || !Array.isArray(payload.tokens)) return;
 
-                    payload.tokens.forEach((token: any) => {
-                        // Per user request, STRICT routing based on Soniox doc status
-                        const isTranslation = token.translation_status === 'translation' || token.translation_status === 'none';
-                        const isOriginal = token.translation_status === 'original' || token.translation_status === 'none' || token.translation_status === undefined;
+                if (payload.type === 'caption_history') {
+                    if (receivedHistory || sequence === null || payload.session_started_at !== serviceStartedAt.current) return;
+                    const previousSequence = captionSequence.current;
+                    receivedHistory = true;
+                    captionSequence.current = sequence;
 
-                        // Capture timestamps from any final token
-                        if (token.is_final) {
-                            if (token.start_ms !== undefined && token.start_ms !== null) {
-                                minStartMs = minStartMs === undefined ? token.start_ms : Math.min(minStartMs, token.start_ms);
-                            }
-                            if (token.end_ms !== undefined && token.end_ms !== null) {
-                                maxEndMs = maxEndMs === undefined ? token.end_ms : Math.max(maxEndMs, token.end_ms);
-                            }
-                        }
-
-                        // Handle <end> marker spacing explicitly as a layout block rather than \n text
-                        // This prevents highlight bugs and popovers attaching to invisible space
-                        if (token.text === '<end>') {
-                            if (token.is_final) {
-                                // Flush TTS buffer if enabled
-                                const tts = ttsSettingsRef.current;
-                                if (tts.enabled && ttsBufferRef.current.trim()) {
-                                    const utterance = new SpeechSynthesisUtterance(ttsBufferRef.current.trim());
-                                    utterance.volume = tts.volume;
-                                    const voice = tts.voices.find(v => v.voiceURI === tts.voiceURI);
-                                    if (voice) utterance.voice = voice;
-                                    window.speechSynthesis.speak(utterance);
-                                }
-                                ttsBufferRef.current = '';
-
-                                // Flush anything currently in the buffer before adding the break
-                                if (currentSpanEn || pendingOrigRef.current) {
-                                    incomingSpans.push({
-                                        id: generateId(),
-                                        en: currentSpanEn,
-                                        orig: pendingOrigRef.current,
-                                        start_ms: minStartMs,
-                                        end_ms: maxEndMs
-                                    });
-                                    currentSpanEn = '';
-                                    pendingOrigRef.current = '';
-                                    minStartMs = undefined;
-                                    maxEndMs = undefined;
-                                }
-                                incomingSpans.push({ id: generateId(), en: '', orig: '', isLineBreak: true });
-                            }
-                            return; // Skip normal text processing for <end>
-                        }
-
-                        if (token.is_final) {
-                            if (isTranslation) {
-                                // Accumulate translation text within this frame
-                                currentSpanEn += token.text;
-                                ttsBufferRef.current += token.text;
-                            }
-                            if (isOriginal) {
-                                // Accumulate original text to be attached to the upcoming translation
-                                pendingOrigRef.current += token.text;
-                            }
-                        } else {
-                            if (isTranslation) newDraftEn += token.text;
-                            if (isOriginal) newDraftOrig += token.text;
-                        }
+                    // History is visual only. Reading it aloud would delay the live speech.
+                    const history = parseCaptionTokens(payload.tokens.filter(token => token.is_final)).spans;
+                    setTranscript(previous => {
+                        const fullReplay = previousSequence === null || sequence < previousSequence;
+                        const earlier = fullReplay ? keepEarlierCaptions(previous.spans, history) : previous.spans;
+                        const additions = fullReplay || payload.discontinuity
+                            ? [captionBoundary(), ...history]
+                            : history;
+                        return {
+                            ...previous,
+                            captionSequence: sequence,
+                            spans: additions.length ? appendCaptions(earlier, additions) : earlier,
+                        };
                     });
+                    if (history.length > 0 && !shouldAutoScrollRef.current) setShowMoreBelow(true);
+                    return;
+                }
 
-                    // Flush any remaining English text at the end of the frame
-                    if (currentSpanEn) {
-                        incomingSpans.push({
-                            id: generateId(),
-                            en: currentSpanEn,
-                            orig: pendingOrigRef.current,
-                            start_ms: minStartMs,
-                            end_ms: maxEndMs
-                        });
-                        pendingOrigRef.current = '';
+                if (sequence !== null && captionSequence.current !== null && sequence <= captionSequence.current) return;
+                const captions = parseCaptionTokens(payload.tokens);
+                if (ttsSettingsRef.current.enabled && speechAvailable) {
+                    for (const span of captions.spans) {
+                        if (span.isLineBreak) {
+                            readLatestCaption(ttsBufferRef.current.trim());
+                            ttsBufferRef.current = '';
+                        } else {
+                            ttsBufferRef.current += span.en;
+                        }
                     }
+                }
+                if (sequence !== null) captionSequence.current = sequence;
+                if (captions.spans.length > 0 || sequence !== null) {
+                    setTranscript(previous => ({
+                        ...previous,
+                        spans: captions.spans.length > 0 ? appendCaptions(previous.spans, captions.spans) : previous.spans,
+                        captionSequence: sequence ?? previous.captionSequence,
+                    }));
+                }
+                setDraftTextEn(captions.draftEn);
+                setDraftTextOrig(captions.draftOrig);
 
-                    // Update UI states
-                    setDraftTextOrig(newDraftOrig);
-
-                    if (incomingSpans.length > 0) {
-                        setSpans(prev => {
-                            const newSpans = [...prev];
-
-                            incomingSpans.forEach(newSpan => {
-                                if (newSpans.length === 0) {
-                                    newSpans.push(newSpan);
-                                    return;
-                                }
-
-                                const last = newSpans[newSpans.length - 1];
-
-                                // Consolidate consecutive spans IF AND ONLY IF they share the exact same Original context
-                                // meaning they belong to the same translation block.
-                                // Linebreaks are never consolidated with text.
-                                if (!newSpan.isLineBreak && !last.isLineBreak &&
-                                    ((last.orig === newSpan.orig && newSpan.orig !== '') ||
-                                        (last.orig === '' && newSpan.orig === ''))) {
-
-                                    newSpans[newSpans.length - 1] = {
-                                        ...last,
-                                        en: last.en + newSpan.en,
-                                        end_ms: newSpan.end_ms ?? last.end_ms
-                                    };
-                                } else {
-                                    // Differing context or it's a linebreak -> push as distinct span
-                                    newSpans.push(newSpan);
-                                }
-                            });
-
-                            return newSpans;
-                        });
-                    }
-
-                    setDraftTextEn(newDraftEn);
-
-                    // Handle auto-scroll or "more below" indicator
-                    if (shouldAutoScrollRef.current) {
-                        // We are actively anchored to bottom; the useEffect will handle DOM scrolling.
-                        setShowMoreBelow(false);
-                    } else if (newDraftEn || incomingSpans.length > 0) {
-                        // We are scrolling up, and new text arrived. Emphasize More Below.
-                        setShowMoreBelow(true);
-                    }
+                if (shouldAutoScrollRef.current) {
+                    setShowMoreBelow(false);
+                } else if (captions.draftEn || captions.draftOrig || captions.spans.length > 0) {
+                    setShowMoreBelow(true);
                 }
             } catch (err) {
                 console.error("Failed to parse token payload", err);
@@ -601,12 +686,27 @@ export default function App() {
         // close code triggers a 3-second reconnect attempt.
         ws.onclose = (event) => {
             setConnectionState('error');
+            setCaptionState(null);
+            setDraftTextEn('');
+            setDraftTextOrig('');
+            stopReadingCaptions();
+            if (serviceWasLive.current && captionSequence.current === null) {
+                setTranscript(previous => ({
+                    ...previous,
+                    spans: appendCaptions(previous.spans, [captionBoundary()]),
+                }));
+            }
             if (event.code === 1008) {
-                setErrorMsg('Invalid session token. You have been disconnected.');
+                setSelectedSpanId(null);
+                setIsTtsEnabled(false);
+                setIsDisplayMenuOpen(false);
+                setHasConnectedOnce(false);
+                followLatest();
+                setErrorMsg('This passphrase changed. Ask the church team for the current one.');
                 setSessionToken(null);
             } else {
                 // Auto-reconnect for unexpected disconnections
-                reconnectTimeoutRef.current = window.setTimeout(() => {
+                reconnectTimeout = window.setTimeout(() => {
                     setReconnectTrigger(prev => prev + 1);
                 }, 3000);
             }
@@ -619,16 +719,18 @@ export default function App() {
         return () => {
             ws.onclose = null;
             ws.onerror = null;
+            ws.onopen = null;
+            ws.onmessage = null;
             ws.close();
-            if (reconnectTimeoutRef.current) {
-                clearTimeout(reconnectTimeoutRef.current);
-            }
+            window.clearTimeout(reconnectTimeout);
             releaseWakeLock();
+            stopReadingCaptions();
         };
-    }, [sessionToken, reconnectTrigger, requestWakeLock, releaseWakeLock]);
+    }, [sessionToken, reconnectTrigger, requestWakeLock, releaseWakeLock, followLatest, stopReadingCaptions, readLatestCaption, speechAvailable]);
 
     // Pre-validate token via HTTP before attempting WebSocket connection
     const validateToken = async (token: string) => {
+        void requestWakeLock();
         setIsValidating(true);
         setErrorMsg('');
         try {
@@ -643,10 +745,12 @@ export default function App() {
             if (data.valid) {
                 setSessionToken(token);
             } else {
-                setErrorMsg('Invalid session token. Please try again.');
+                releaseWakeLock();
+                setErrorMsg('Invalid passphrase. Check it and try again.');
             }
         } catch (err) {
-            setErrorMsg('Could not verify token with the broadcast server.');
+            releaseWakeLock();
+            setErrorMsg('Could not verify the passphrase. Try again in a moment.');
             console.error(err);
         } finally {
             setIsValidating(false);
@@ -658,574 +762,144 @@ export default function App() {
         return <TokenPrompt onTokenSubmit={validateToken} error={errorMsg} isLoading={isValidating} />;
     }
 
-    // Render the main viewer
+    const activeState = connectionState === 'connected' && captionState
+        ? captionState
+        : connectionState === 'error' || hasConnectedOnce ? 'reconnecting' : 'connecting';
+    const status = captionStatus[activeState];
+    const visibleSpans = hasConnectedOnce ? spans : [];
+    const selectedSpan = visibleSpans.find(span => span.id === selectedSpanId);
+
     return (
-        <div
-            className="h-full overflow-hidden bg-[#f2f2f2] dark:bg-gray-900 p-2 sm:p-8 flex flex-col transition-colors duration-200"
-            onClick={() => {
-                setIsDisplayMenuOpen(false);
-                // Secondary attempt: Browsers often require a direct user interaction to grant Wake Lock. 
-                // Any tap anywhere on the app will attempt to grab the lock if we don't already have it.
-                requestWakeLock();
-            }}
+        <main
+            className="flex h-dvh min-w-0 flex-col bg-paper pb-[max(.65rem,env(safe-area-inset-bottom))] pl-[max(.75rem,env(safe-area-inset-left))] pr-[max(.75rem,env(safe-area-inset-right))] pt-[max(.65rem,env(safe-area-inset-top))] text-ink dark:bg-navy dark:bg-[radial-gradient(ellipse_at_30%_0%,#1e3043_0%,transparent_55%)] dark:text-ivory sm:pb-[max(1.5rem,env(safe-area-inset-bottom))] sm:pl-[max(1.5rem,env(safe-area-inset-left))] sm:pr-[max(1.5rem,env(safe-area-inset-right))] sm:pt-[max(1.5rem,env(safe-area-inset-top))]"
+            onClick={() => void requestWakeLock()}
         >
-            <div className="max-w-4xl mx-auto w-full flex-1 flex flex-col min-h-0">
+            <div className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col gap-3 sm:gap-5">
+                <header className="flex min-w-0 shrink-0 items-center justify-between gap-3 px-1 sm:px-0">
+                    <HarmoniBrand />
+                    <StatusBadge tone={status.tone}>{status.label}</StatusBadge>
+                </header>
 
-                {/* Header Strip */}
-                <div className="flex justify-between items-center mb-2 sm:mb-6 bg-white dark:bg-gray-800 p-3 sm:p-4 rounded-lg shadow shrink-0 transition-colors duration-200">
-                    <div className="flex items-center space-x-4">
-                        <h1 className="text-lg sm:text-xl font-bold text-gray-800 dark:text-gray-100">
-                            <span className="hidden sm:inline">GPBB Harmoni Translation</span>
-                            <span className="sm:hidden">GPBB Harmoni</span>
-                        </h1>
-                    </div>
-
-                    {/* Desktop Center Menu Strip */}
-                    <div className="hidden sm:flex items-center rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 shadow-sm mx-4 relative" onClick={(e) => e.stopPropagation()}>
-                        <button
-                            onClick={(e) => { e.stopPropagation(); setIsTtsEnabled(!isTtsEnabled); }}
-                            className={`rounded-l-lg px-4 py-2 flex flex-row items-center justify-center transition-colors border-r border-gray-200 dark:border-gray-700 focus:outline-none ${isTtsEnabled ? 'bg-blue-100 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400' : 'text-gray-600 dark:text-gray-400 hover:bg-gray-50 dark:hover:bg-gray-700 hover:text-gray-900 dark:hover:text-gray-100'}`}
-                        >
-                            <svg className="w-5 h-5 mr-1.5" fill="none" viewBox="-2 -2 28 28" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 12V9a9 9 0 00-18 0v3m0 0a3 3 0 00-3 3v2a3 3 0 003 3h2a1 1 0 001-1v-6a1 1 0 00-1-1H3m18 0a3 3 0 013 3v2a3 3 0 01-3 3h-2a1 1 0 01-1-1v-6a1 1 0 011-1h2z" /></svg>
-                            <span className="text-sm font-medium">Listen</span>
-                        </button>
-                        <button
-                            onClick={(e) => { e.stopPropagation(); setIsDisplayMenuOpen(!isDisplayMenuOpen); }}
-                            className={`px-4 py-2 flex flex-row items-center justify-center transition-colors border-r border-gray-200 dark:border-gray-700 focus:outline-none ${isDisplayMenuOpen ? 'bg-gray-100 dark:bg-gray-700 text-gray-900 dark:text-white' : 'text-gray-600 dark:text-gray-400 hover:bg-gray-50 dark:hover:bg-gray-700 hover:text-gray-900 dark:hover:text-gray-100'}`}
-                        >
-                            <svg className="w-5 h-5 mr-1.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" /><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" /></svg>
-                            <span className="text-sm font-medium">Options</span>
-                        </button>
-                        <button
-                            disabled
-                            onClick={(e) => { e.stopPropagation(); }}
-                            className="rounded-r-lg px-4 py-2 flex flex-row items-center justify-center transition-colors text-gray-400 dark:text-gray-500 focus:outline-none opacity-50 cursor-not-allowed"
-                        >
-                            <svg className="w-5 h-5 mr-1.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" /></svg>
-                            <span className="text-sm font-medium">You</span>
-                        </button>
-
-                        {/* Desktop Display Pull-down */}
-                        {isDisplayMenuOpen && (
-                            <div
-                                className="absolute top-full left-1/2 -translate-x-1/2 mt-2 w-72 bg-white dark:bg-gray-800 rounded-xl shadow-xl border border-gray-200 dark:border-gray-700 z-50 p-4"
-                                onClick={(e) => e.stopPropagation()}
-                            >
-                                <h3 className="text-sm font-bold text-gray-900 dark:text-white mb-4 uppercase tracking-wider">Display Settings</h3>
-
-                                <div className="mb-4">
-                                    <label className="text-xs text-gray-500 dark:text-gray-400 font-semibold mb-2 block">Text Size</label>
-                                    <div className="flex bg-gray-100 dark:bg-gray-900 rounded-lg p-1">
-                                        <button
-                                            onClick={() => setFontSize('small')}
-                                            className={`flex-1 py-1.5 text-sm font-medium rounded-md transition-colors ${fontSize === 'small' ? 'bg-white dark:bg-gray-700 shadow text-gray-900 dark:text-white' : 'text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200'}`}
-                                        >
-                                            Small
-                                        </button>
-                                        <button
-                                            onClick={() => setFontSize('regular')}
-                                            className={`flex-1 py-1.5 text-sm font-medium rounded-md transition-colors ${fontSize === 'regular' ? 'bg-white dark:bg-gray-700 shadow text-gray-900 dark:text-white' : 'text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200'}`}
-                                        >
-                                            Regular
-                                        </button>
-                                        <button
-                                            onClick={() => setFontSize('large')}
-                                            className={`flex-1 py-1.5 text-sm font-medium rounded-md transition-colors ${fontSize === 'large' ? 'bg-white dark:bg-gray-700 shadow text-gray-900 dark:text-white' : 'text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200'}`}
-                                        >
-                                            Large
-                                        </button>
-                                    </div>
-                                </div>
-
-                                <div className="mb-4">
-                                    <label className="text-xs text-gray-500 dark:text-gray-400 font-semibold mb-2 block">Voice Volume</label>
-                                    <input
-                                        type="range" min="0" max="1" step="0.1"
-                                        value={ttsVolume}
-                                        onChange={(e) => setTtsVolume(parseFloat(e.target.value))}
-                                        className="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer dark:bg-gray-700 accent-blue-500"
-                                    />
-                                </div>
-
-                                {voices.length > 0 && (
-                                    <div className="mb-4">
-                                        <label className="text-xs text-gray-500 dark:text-gray-400 font-semibold mb-2 block">Voice Selection</label>
-                                        <select
-                                            value={selectedVoiceURI}
-                                            onChange={(e) => setSelectedVoiceURI(e.target.value)}
-                                            className="w-full bg-gray-50 dark:bg-gray-900 border border-gray-300 dark:border-gray-600 text-gray-900 dark:text-white text-sm rounded-lg focus:ring-blue-500 focus:border-blue-500 block p-2"
-                                        >
-                                            {voices.filter(v => v.lang.startsWith('en') || v.lang.startsWith('id')).map(voice => (
-                                                <option key={voice.voiceURI} value={voice.voiceURI}>
-                                                    {voice.name}
-                                                </option>
-                                            ))}
-                                        </select>
-                                    </div>
-                                )}
-
-                                <div className="flex items-center justify-between pt-2 border-t border-gray-100 dark:border-gray-700">
-                                    <div className="flex items-center space-x-2">
-                                        {isDarkMode ? (
-                                            <svg className="w-5 h-5 text-blue-500" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" /></svg>
-                                        ) : (
-                                            <svg className="w-5 h-5 text-yellow-500" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z" /></svg>
-                                        )}
-                                        <span className="text-sm font-medium text-gray-700 dark:text-gray-300">Dark Mode</span>
-                                    </div>
-                                    <button
-                                        onClick={() => setIsDarkMode(!isDarkMode)}
-                                        className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${isDarkMode ? 'bg-blue-500' : 'bg-gray-300 dark:bg-gray-600'}`}
-                                    >
-                                        <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${isDarkMode ? 'translate-x-6' : 'translate-x-1'}`} />
-                                    </button>
-                                </div>
+                <div className={`grid min-h-0 flex-1 gap-2 sm:gap-4 ${showOriginal ? 'grid-rows-[minmax(0,3fr)_minmax(0,2fr)] md:grid-cols-[minmax(0,7fr)_minmax(0,4fr)] md:grid-rows-1' : 'grid-cols-1'}`}>
+                    <section aria-labelledby="english-captions" className="relative flex min-h-0 min-w-0 flex-col rounded-2xl border border-line-light bg-paper-raised shadow-sm dark:border-line dark:bg-surface sm:rounded-3xl">
+                        <header className="flex min-w-0 shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-1 border-b border-line-light px-4 py-3 dark:border-line sm:px-7 sm:py-4">
+                            <div className="flex min-w-0 items-center gap-2">
+                                <Icon name="captions" className="size-5 shrink-0 text-gold-ink dark:text-gold" />
+                                <h1 id="english-captions" className="text-base font-semibold tracking-tight sm:text-lg">English captions</h1>
                             </div>
-                        )}
-                    </div>
-
-                    <div className="flex items-center space-x-2 shrink-0">
-                        <span className="text-gray-500 dark:text-gray-400 font-medium text-sm">Status:</span>
-                        {(connectionState === 'connecting' && !hasConnectedOnce) || (connectionState === 'connected' && sonioxActivated && !sonioxConnected) ? (
-                            <span className="text-yellow-500 font-medium select-none">Connecting...</span>
-                        ) : null}
-                        {connectionState === 'connected' && sonioxActivated && sonioxConnected && (
-                            <span
-                                className="relative group cursor-default text-emerald-500 font-medium flex items-center gap-1.5 select-none z-10"
-                                style={{ WebkitTapHighlightColor: 'transparent', touchAction: 'manipulation' }}
-                                onTouchStart={() => { }}
-                            >
-                                <span className="relative flex h-2.5 w-2.5 shrink-0">
-                                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                                    <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500"></span>
-                                </span>
-                                <span>Live</span>
-                                <span className="absolute top-full right-0 mt-2 px-3 py-1.5 bg-gray-800 dark:bg-gray-100 text-white dark:text-gray-900 text-xs rounded-lg whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none shadow-lg after:content-[''] after:absolute after:bottom-full after:right-4 after:-mb-px after:border-8 after:border-transparent after:border-b-gray-800 dark:after:border-b-gray-100">
-                                    Translation streaming is live.
-                                </span>
-                            </span>
-                        )}
-                        {connectionState === 'connected' && !sonioxActivated && (
-                            <span
-                                className="relative group cursor-default text-yellow-500 font-medium select-none z-10"
-                                style={{ WebkitTapHighlightColor: 'transparent', touchAction: 'manipulation' }}
-                                onTouchStart={() => { }}
-                            >
-                                ● Stand By
-                                <span className="absolute top-full right-0 mt-2 px-3 py-1.5 bg-gray-800 dark:bg-gray-100 text-white dark:text-gray-900 text-xs rounded-lg whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none shadow-lg after:content-[''] after:absolute after:bottom-full after:right-4 after:-mb-px after:border-8 after:border-transparent after:border-b-gray-800 dark:after:border-b-gray-100">
-                                    Wait for translation streaming to be activated.
-                                </span>
-                            </span>
-                        )}
-                        {(connectionState === 'idle' || connectionState === 'error' || (connectionState === 'connecting' && hasConnectedOnce)) && (
-                            <span
-                                className="relative group cursor-default text-red-500 font-medium select-none z-10"
-                                style={{ WebkitTapHighlightColor: 'transparent', touchAction: 'manipulation' }}
-                                onTouchStart={() => { }}
-                            >
-                                Offline
-                                <span className="absolute top-full right-0 mt-2 px-3 py-1.5 bg-gray-800 dark:bg-gray-100 text-white dark:text-gray-900 text-xs rounded-lg whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none shadow-lg after:content-[''] after:absolute after:bottom-full after:right-4 after:-mb-px after:border-8 after:border-transparent after:border-b-gray-800 dark:after:border-b-gray-100">
-                                    The server is not running. Check back later!
-                                </span>
-                            </span>
-                        )}
-                    </div>
-                </div>
-
-                {/* Translation Viewer Container */}
-                <div className="flex-1 grid grid-cols-1 sm:grid-cols-2 gap-2 sm:gap-4 min-h-0">
-                    {/* Indonesian Box */}
-                    <div className="hidden sm:flex flex-col min-h-0 bg-white dark:bg-gray-800 rounded-lg shadow p-4 sm:p-6 border border-gray-100 dark:border-gray-700 transition-colors duration-200">
-                        <div className="text-sm font-semibold text-gray-400 dark:text-gray-500 mb-4 border-b border-gray-200 dark:border-gray-700 pb-2 text-center shrink-0 transition-colors duration-200 select-none">
-                            Original
-                        </div>
-
-                        <div
-                            ref={scrollRefOrig}
-                            className={`flex-1 overflow-y-auto overflow-x-hidden leading-relaxed font-sans relative text-gray-900 dark:text-gray-100 transition-colors duration-200 ${getFontSizeClass()}`}
-                            style={{
-                                WebkitMaskImage: `linear-gradient(to bottom, rgba(0,0,0,${topAlpha.toFixed(2)}) 0%, rgba(0,0,0,1) 30%)`,
-                                maskImage: `linear-gradient(to bottom, rgba(0,0,0,${topAlpha.toFixed(2)}) 0%, rgba(0,0,0,1) 30%)`,
-                                WebkitMaskSize: '100% 100%',
-                                maskSize: '100% 100%',
-                                WebkitMaskRepeat: 'no-repeat',
-                                maskRepeat: 'no-repeat',
-                            }}
-                        >
-                            {spans.length === 0 && draftTextOrig === '' ? (
-                                <div className="text-gray-400 dark:text-gray-500 italic mt-4 text-center">
-                                    The original speech will appear here...
-                                </div>
-                            ) : (
-                                <div className="flex flex-col">
-                                    {(() => {
-                                        const systemIdx = spans.findIndex(s => s.isSystemMessage);
-                                        if (systemIdx === -1) {
-                                            return (
-                                                <p>
-                                                    {spans.map((span, index) => {
-                                                        if (span.isLineBreak) {
-                                                            if (index === 0 || spans[index - 1]?.isLineBreak) return null;
-                                                            return <div key={`${span.id}-id`} className="h-4 sm:h-6 w-full shrink-0"></div>;
-                                                        }
-                                                        return <span key={`${span.id}-orig`} className="relative transition-colors">{span.orig}</span>;
-                                                    })}
-                                                    {draftTextOrig && <span className="text-gray-400 dark:text-gray-500 transition-opacity duration-200">{draftTextOrig}</span>}
-                                                </p>
-                                            );
-                                        }
-
-                                        const oldSpans = spans.slice(0, systemIdx);
-                                        const systemSpan = spans[systemIdx];
-                                        const newSpans = spans.slice(systemIdx + 1);
-
-                                        return (
-                                            <>
-                                                <p>
-                                                    {oldSpans.map((span, index) => {
-                                                        if (span.isLineBreak) {
-                                                            if (index === 0 || spans[index - 1]?.isLineBreak) return null;
-                                                            return <div key={`${span.id}-id`} className="h-4 sm:h-6 w-full shrink-0"></div>;
-                                                        }
-                                                        return <span key={`${span.id}-orig`} className="relative transition-colors">{span.orig}</span>;
-                                                    })}
-                                                </p>
-                                                <div key={systemSpan.id} className="w-full flex items-center justify-center gap-2 sm:gap-4 mt-[3px] mb-3 opacity-90 select-none text-center">
-                                                    <div className="h-[1px] w-4 sm:w-8 bg-gray-300 dark:bg-gray-600"></div>
-                                                    <span className="text-[10px] sm:text-[11px] font-medium italic tracking-widest text-gray-500 dark:text-gray-400 whitespace-nowrap">{systemSpan.orig}</span>
-                                                    <div className="h-[1px] w-4 sm:w-8 bg-gray-300 dark:bg-gray-600"></div>
-                                                </div>
-                                                <p>
-                                                    {newSpans.map((span, index) => {
-                                                        if (span.isLineBreak) {
-                                                            if (index === 0 || newSpans[index - 1]?.isLineBreak) return null;
-                                                            return <div key={`${span.id}-id`} className="h-4 sm:h-6 w-full shrink-0"></div>;
-                                                        }
-                                                        return <span key={`${span.id}-orig`} className="relative transition-colors">{span.orig}</span>;
-                                                    })}
-                                                    {draftTextOrig && <span className="text-gray-400 dark:text-gray-500 transition-opacity duration-200">{draftTextOrig}</span>}
-                                                </p>
-                                            </>
-                                        );
-                                    })()}
-                                </div>
-                            )}
-                        </div>
-                    </div>
-
-                    {/* English Box */}
-                    <div className="flex flex-col min-h-0 bg-white dark:bg-gray-800 rounded-lg shadow p-4 sm:p-6 border border-gray-100 dark:border-gray-700 transition-colors duration-200">
-                        <div className="text-sm font-semibold text-gray-400 dark:text-gray-500 mb-4 border-b border-gray-200 dark:border-gray-700 pb-2 text-center shrink-0 transition-colors duration-200 select-none">
-                            English
-                        </div>
-
-                        <div className="flex-1 min-h-0 relative">
-                            <div
-                                ref={scrollRefEn}
-                                onScroll={handleScroll}
-                                className={`h-full overflow-y-auto overflow-x-hidden leading-relaxed font-sans text-gray-900 dark:text-gray-100 transition-colors duration-200 ${getFontSizeClass()}`}
-                                style={{
-                                    // Dim text at the top of the scrolling viewport boundaries.
-                                    // The gradient opacity dynamically scales from 1.0 (no fade) to 0.3 (strong fade) based on how full the box is!
-                                    WebkitMaskImage: `linear-gradient(to bottom, rgba(0,0,0,${topAlpha.toFixed(2)}) 0%, rgba(0,0,0,1) 30%)`,
-                                    maskImage: `linear-gradient(to bottom, rgba(0,0,0,${topAlpha.toFixed(2)}) 0%, rgba(0,0,0,1) 30%)`,
-                                    WebkitMaskSize: '100% 100%',
-                                    maskSize: '100% 100%',
-                                    WebkitMaskRepeat: 'no-repeat',
-                                    maskRepeat: 'no-repeat',
+                            <LanguagePair className="text-xs text-muted-light dark:text-muted" />
+                        </header>
+                        <div ref={scrollRefEn} onScroll={handleScroll} role="region" aria-label="English caption transcript" tabIndex={0} className={`min-h-0 flex-1 overflow-y-auto overscroll-contain rounded-b-2xl sm:rounded-b-3xl ${focusRing}`}>
+                            <CaptionStream
+                                language="en"
+                                spans={visibleSpans}
+                                draft={draftTextEn}
+                                emptyTitle={status.title}
+                                emptyDescription={status.description}
+                                sizeClass={captionSizeClasses[fontSize]}
+                                selectedId={selectedSpan?.id}
+                                onSelect={(span, trigger) => {
+                                    excerptTriggerRef.current = trigger;
+                                    setIsDisplayMenuOpen(false);
+                                    setSelectedSpanId(current => current === span.id ? null : span.id);
                                 }}
-                            >
-                                {spans.length === 0 && draftTextEn === '' ? (
-                                    <div className="text-gray-400 dark:text-gray-500 italic mt-4 text-center">
-                                        Waiting for the speaker to begin...
-                                    </div>
-                                ) : (
-                                    <div className="flex flex-col">
-                                        {(() => {
-                                            const systemIdx = spans.findIndex(s => s.isSystemMessage);
-                                            if (systemIdx === -1) {
-                                                return (
-                                                    <p>
-                                                        {spans.map((span, index) => {
-                                                            if (span.isLineBreak) {
-                                                                if (index === 0 || spans[index - 1]?.isLineBreak) return null;
-                                                                return <div key={span.id} className="h-4 sm:h-6 w-full shrink-0"></div>;
-                                                            }
-                                                            return (
-                                                                <span
-                                                                    key={span.id} id={`span-${span.id}`}
-                                                                    onClick={(e) => {
-                                                                        e.stopPropagation();
-                                                                        if (span.orig.trim() && span.orig !== '<end>') {
-                                                                            if (activePopover?.id === span.id) {
-                                                                                setActivePopover(null);
-                                                                                setPopoverRect(null);
-                                                                            } else {
-                                                                                setActivePopover({ id: span.id, orig: span.orig });
-                                                                                setPopoverRect(e.currentTarget.getBoundingClientRect());
-                                                                            }
-                                                                        }
-                                                                    }}
-                                                                    className={`relative transition-colors rounded ${span.orig.trim() && span.orig !== '<end>' ? 'cursor-pointer hover:bg-gray-200 dark:hover:bg-gray-600' : ''} ${activePopover?.id === span.id ? 'bg-blue-200 dark:bg-blue-800' : ''}`}
-                                                                >
-                                                                    {span.en}
-                                                                </span>
-                                                            );
-                                                        })}
-                                                        {draftTextEn && <span className="text-gray-400 dark:text-gray-500 transition-opacity duration-200">{draftTextEn}</span>}
-                                                    </p>
-                                                );
-                                            }
-
-                                            const oldSpans = spans.slice(0, systemIdx);
-                                            const systemSpan = spans[systemIdx];
-                                            const newSpans = spans.slice(systemIdx + 1);
-
-                                            return (
-                                                <>
-                                                    <p>
-                                                        {oldSpans.map((span, index) => {
-                                                            if (span.isLineBreak) {
-                                                                if (index === 0 || spans[index - 1]?.isLineBreak) return null;
-                                                                return <div key={span.id} className="h-4 sm:h-6 w-full shrink-0"></div>;
-                                                            }
-                                                            return (
-                                                                <span
-                                                                    key={span.id} id={`span-${span.id}`}
-                                                                    onClick={(e) => {
-                                                                        e.stopPropagation();
-                                                                        if (span.orig.trim() && span.orig !== '<end>') {
-                                                                            if (activePopover?.id === span.id) {
-                                                                                setActivePopover(null);
-                                                                                setPopoverRect(null);
-                                                                            } else {
-                                                                                setActivePopover({ id: span.id, orig: span.orig });
-                                                                                setPopoverRect(e.currentTarget.getBoundingClientRect());
-                                                                            }
-                                                                        }
-                                                                    }}
-                                                                    className={`relative transition-colors rounded ${span.orig.trim() && span.orig !== '<end>' ? 'cursor-pointer hover:bg-gray-200 dark:hover:bg-gray-600' : ''} ${activePopover?.id === span.id ? 'bg-blue-200 dark:bg-blue-800' : ''}`}
-                                                                >
-                                                                    {span.en}
-                                                                </span>
-                                                            );
-                                                        })}
-                                                    </p>
-                                                    <div key={systemSpan.id} className="w-full flex items-center justify-center gap-2 sm:gap-4 mt-[3px] mb-3 opacity-90 select-none text-center">
-                                                        <div className="h-[1px] w-4 sm:w-8 bg-gray-300 dark:bg-gray-600"></div>
-                                                        <span className="text-[10px] sm:text-[11px] font-medium italic tracking-widest text-gray-500 dark:text-gray-400 whitespace-nowrap">{systemSpan.en}</span>
-                                                        <div className="h-[1px] w-4 sm:w-8 bg-gray-300 dark:bg-gray-600"></div>
-                                                    </div>
-                                                    <p>
-                                                        {newSpans.map((span, index) => {
-                                                            if (span.isLineBreak) {
-                                                                if (index === 0 || newSpans[index - 1]?.isLineBreak) return null;
-                                                                return <div key={span.id} className="h-4 sm:h-6 w-full shrink-0"></div>;
-                                                            }
-                                                            return (
-                                                                <span
-                                                                    key={span.id} id={`span-${span.id}`}
-                                                                    onClick={(e) => {
-                                                                        e.stopPropagation();
-                                                                        if (span.orig.trim() && span.orig !== '<end>') {
-                                                                            if (activePopover?.id === span.id) {
-                                                                                setActivePopover(null);
-                                                                                setPopoverRect(null);
-                                                                            } else {
-                                                                                setActivePopover({ id: span.id, orig: span.orig });
-                                                                                setPopoverRect(e.currentTarget.getBoundingClientRect());
-                                                                            }
-                                                                        }
-                                                                    }}
-                                                                    className={`relative transition-colors rounded ${span.orig.trim() && span.orig !== '<end>' ? 'cursor-pointer hover:bg-gray-200 dark:hover:bg-gray-600' : ''} ${activePopover?.id === span.id ? 'bg-blue-200 dark:bg-blue-800' : ''}`}
-                                                                >
-                                                                    {span.en}
-                                                                </span>
-                                                            );
-                                                        })}
-                                                        {draftTextEn && <span className="text-gray-400 dark:text-gray-500 transition-opacity duration-200">{draftTextEn}</span>}
-                                                    </p>
-                                                </>
-                                            );
-                                        })()}
-                                    </div>
-                                )}
-                            </div>
-
-                            {/* Floating "More Below" indicator */}
-                            {showMoreBelow && (
-                                <div
-                                    className="absolute bottom-6 left-1/2 -translate-x-1/2 z-40 transition-all duration-300 animate-bounce"
-                                >
-                                    <button
-                                        onClick={() => scrollToBottom('smooth')}
-                                        className={`flex items-center space-x-2 px-4 py-2 rounded-full shadow-lg border transition-all ${isDarkMode ? 'bg-indigo-600 border-indigo-500 text-white hover:bg-indigo-500' : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'}`}
-                                    >
-                                        <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={3} d="M19 14l-7 7m0 0l-7-7m7 7V3" />
-                                        </svg>
-                                        <span className="text-xs font-bold uppercase tracking-wider">More Below</span>
-                                    </button>
-                                </div>
-                            )}
-                        </div>
-                    </div>
-                </div>
-
-                {/* Fixed Overlay Popover */}
-                {(function renderPopover() {
-                    if (!activePopover || !popoverRect) return null;
-
-                    const rect = popoverRect;
-                    const { orig } = activePopover;
-                    // Auto-flip tracking: if we're near the bottom of the screen, flip above
-                    const spaceBelow = window.innerHeight - rect.bottom;
-                    const isBottomHalf = spaceBelow < 150 && rect.top > 150;
-
-                    // Exact screen dimension tracking for X clamping
-                    const centerX = rect.left + rect.width / 2;
-                    const popoverWidth = Math.min(window.innerWidth * 0.85, 320);
-
-                    let leftPos = centerX - popoverWidth / 2;
-                    const padding = 16;
-                    // Force the box to stay fully on-screen
-                    if (leftPos < padding) leftPos = padding;
-                    if (leftPos + popoverWidth > window.innerWidth - padding) leftPos = window.innerWidth - popoverWidth - padding;
-
-                    // Ensure triangle precisely targets the word center regardless of box clamp
-                    const pointerLeft = centerX - leftPos;
-
-                    return (
-                        <div
-                            id="translation-popover"
-                            className="fixed z-[100] p-3 bg-gray-900 dark:bg-gray-100 text-white dark:text-gray-900 text-sm rounded-lg shadow-2xl cursor-auto font-normal leading-snug"
-                            style={{
-                                width: popoverWidth,
-                                left: leftPos,
-                                ...(isBottomHalf ? {
-                                    bottom: window.innerHeight - rect.top + 8
-                                } : {
-                                    top: rect.bottom + 8
-                                })
-                            }}
-                            onClick={(e) => e.stopPropagation()}
-                        >
-                            <span className="block font-semibold text-gray-400 dark:text-gray-500 mb-1 text-[10px] uppercase tracking-wider">Original</span>
-                            {orig}
-                            <span
-                                className={`absolute border-[6px] border-transparent ${isBottomHalf ? 'top-full border-t-gray-900 dark:border-t-gray-100' : 'bottom-full border-b-gray-900 dark:border-b-gray-100'}`}
-                                style={{ left: Math.max(8, Math.min(pointerLeft - 6, popoverWidth - 20)) }}
-                            ></span>
-                        </div>
-                    );
-                })()}
-
-                {/* Mobile Display Pulled-Drawer Settings Overlay */}
-                {isDisplayMenuOpen && (
-                    <div
-                        className="sm:hidden fixed inset-x-0 bottom-16 bg-white dark:bg-gray-800 border-t border-gray-200 dark:border-gray-700 shadow-[0_-10px_20px_-5px_rgba(0,0,0,0.1)] z-30 p-5 rounded-t-2xl transition-transform"
-                        onClick={(e) => e.stopPropagation()}
-                    >
-                        <div className="flex items-center justify-between mb-5">
-                            <h3 className="text-sm font-bold text-gray-900 dark:text-white uppercase tracking-wider">Display Settings</h3>
-                            <button onClick={() => setIsDisplayMenuOpen(false)} className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 focus:outline-none">
-                                <svg className="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" /></svg>
-                            </button>
-                        </div>
-
-                        <div className="mb-6">
-                            <label className="text-xs text-gray-500 dark:text-gray-400 font-semibold mb-3 block">Text Size</label>
-                            <div className="flex bg-gray-100 dark:bg-gray-900 rounded-lg p-1.5 h-12">
-                                <button
-                                    onClick={() => setFontSize('small')}
-                                    className={`flex-1 flex items-center justify-center text-sm font-medium rounded-md transition-colors ${fontSize === 'small' ? 'bg-white dark:bg-gray-700 shadow text-gray-900 dark:text-white' : 'text-gray-500 dark:text-gray-400'}`}
-                                >
-                                    Smaller
-                                </button>
-                                <button
-                                    onClick={() => setFontSize('regular')}
-                                    className={`flex-1 flex items-center justify-center text-sm font-medium rounded-md transition-colors ${fontSize === 'regular' ? 'bg-white dark:bg-gray-700 shadow text-gray-900 dark:text-white' : 'text-gray-500 dark:text-gray-400'}`}
-                                >
-                                    Regular
-                                </button>
-                                <button
-                                    onClick={() => setFontSize('large')}
-                                    className={`flex-1 flex items-center justify-center text-sm font-medium rounded-md transition-colors ${fontSize === 'large' ? 'bg-white dark:bg-gray-700 shadow text-gray-900 dark:text-white' : 'text-gray-500 dark:text-gray-400'}`}
-                                >
-                                    Larger
-                                </button>
-                            </div>
-                        </div>
-
-                        <div className="mb-5">
-                            <label className="text-xs text-gray-500 dark:text-gray-400 font-semibold mb-3 block">Voice Volume</label>
-                            <input
-                                type="range" min="0" max="1" step="0.1"
-                                value={ttsVolume}
-                                onChange={(e) => setTtsVolume(parseFloat(e.target.value))}
-                                className="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer dark:bg-gray-700 accent-blue-500"
                             />
                         </div>
-
-                        {voices.length > 0 && (
-                            <div className="mb-6">
-                                <label className="text-xs text-gray-500 dark:text-gray-400 font-semibold mb-3 block">Voice Selection</label>
-                                <select
-                                    value={selectedVoiceURI}
-                                    onChange={(e) => setSelectedVoiceURI(e.target.value)}
-                                    className="w-full bg-gray-50 dark:bg-gray-900 border border-gray-300 dark:border-gray-600 text-gray-900 dark:text-white text-sm rounded-lg focus:ring-blue-500 focus:border-blue-500 block p-2.5"
-                                >
-                                    {voices.filter(v => v.lang.startsWith('en') || v.lang.startsWith('id')).map(voice => (
-                                        <option key={voice.voiceURI} value={voice.voiceURI}>
-                                            {voice.name}
-                                        </option>
-                                    ))}
-                                </select>
-                            </div>
-                        )}
-
-                        <div className="flex items-center justify-between py-2 border-t border-gray-100 dark:border-gray-700 pt-5">
-                            <div className="flex items-center space-x-3">
-                                {isDarkMode ? (
-                                    <svg className="w-6 h-6 text-blue-500" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" /></svg>
-                                ) : (
-                                    <svg className="w-6 h-6 text-yellow-500" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z" /></svg>
-                                )}
-                                <span className="text-base font-medium text-gray-900 dark:text-white">Dark Mode</span>
-                            </div>
+                        {!followingLive && (
                             <button
-                                onClick={() => setIsDarkMode(!isDarkMode)}
-                                className={`relative inline-flex h-7 w-12 items-center rounded-full transition-colors ${isDarkMode ? 'bg-blue-500' : 'bg-gray-300 dark:bg-gray-600'}`}
+                                type="button"
+                                onClick={() => {
+                                    scrollRefEn.current?.focus({ preventScroll: true });
+                                    followLatest();
+                                }}
+                                className={`absolute bottom-3 right-3 z-10 flex min-h-11 items-center gap-2 rounded-full border border-gold/40 bg-gold px-4 py-2 text-xs font-bold text-navy shadow-lg hover:bg-[#f2ce8b] sm:bottom-5 sm:right-5 ${focusRing}`}
                             >
-                                <span className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${isDarkMode ? 'translate-x-6' : 'translate-x-1'}`} />
+                                <Icon name="arrowDown" className="size-4" />
+                                {showMoreBelow && <span className="hidden sm:inline">New captions ·</span>}
+                                Jump to live
                             </button>
-                        </div>
-                    </div>
-                )}
+                        )}
+                    </section>
 
-                {/* Mobile Bottom Navigation Bar */}
-                <div className="sm:hidden shrink-0 h-16 bg-white dark:bg-gray-800 border-t border-gray-200 dark:border-gray-700 flex justify-around items-center shadow-[0_-4px_6px_-1px_rgba(0,0,0,0.05)] z-40 transition-colors duration-200 relative">
-                    <button
-                        onClick={(e) => { e.stopPropagation(); setIsTtsEnabled(!isTtsEnabled); }}
-                        className={`p-2 flex flex-col items-center justify-center focus:outline-none transition-colors ${isTtsEnabled ? 'text-blue-500' : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-100'}`}
-                    >
-                        <svg className="w-6 h-6 mb-1" fill="none" viewBox="-2 -2 28 28" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 12V9a9 9 0 00-18 0v3m0 0a3 3 0 00-3 3v2a3 3 0 003 3h2a1 1 0 001-1v-6a1 1 0 00-1-1H3m18 0a3 3 0 013 3v2a3 3 0 01-3 3h-2a1 1 0 01-1-1v-6a1 1 0 011-1h2z" /></svg>
-                        <span className="text-xs font-medium">Listen</span>
-                    </button>
-                    <button
-                        onClick={(e) => { e.stopPropagation(); setIsDisplayMenuOpen(!isDisplayMenuOpen); }}
-                        className={`p-2 flex flex-col items-center justify-center focus:outline-none transition-colors ${isDisplayMenuOpen ? 'text-blue-500' : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-100'}`}
-                    >
-                        <svg className="w-6 h-6 mb-1" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" /><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" /></svg>
-                        <span className="text-xs font-medium">Options</span>
-                    </button>
-                    <button disabled className="p-2 flex flex-col items-center justify-center text-gray-400 dark:text-gray-500 focus:outline-none transition-colors opacity-50 cursor-not-allowed">
-                        <svg className="w-6 h-6 mb-1" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" /></svg>
-                        <span className="text-xs font-medium">You</span>
-                    </button>
+                    {showOriginal && (
+                        <section aria-labelledby="original-captions" className="flex min-h-0 min-w-0 flex-col rounded-2xl border border-line-light bg-paper-raised dark:border-line dark:bg-surface sm:rounded-3xl">
+                            <header className="flex shrink-0 items-center gap-2 border-b border-line-light px-4 py-3 dark:border-line sm:px-6 sm:py-4">
+                                <Icon name="original" className="size-5 shrink-0 text-gold-ink dark:text-gold" />
+                                <h2 id="original-captions" className="text-sm font-semibold sm:text-base">Original Indonesian</h2>
+                            </header>
+                            <div ref={scrollRefOrig} onScroll={handleScroll} role="region" aria-label="Original Indonesian transcript" tabIndex={0} className={`min-h-0 flex-1 overflow-y-auto overscroll-contain rounded-b-2xl sm:rounded-b-3xl ${focusRing}`}>
+                                <CaptionStream language="id" spans={visibleSpans} draft={draftTextOrig} emptyTitle="Indonesian speech will appear here" sizeClass={originalSizeClasses[fontSize]} />
+                            </div>
+                        </section>
+                    )}
                 </div>
 
+                <footer ref={toolsRef} className="relative z-20 flex shrink-0 items-center gap-1.5 rounded-xl border border-line-light bg-paper-raised p-1 dark:border-line dark:bg-surface sm:gap-2 sm:rounded-2xl sm:p-1.5">
+                    <div className="hidden min-w-0 flex-1 pl-3 text-xs leading-relaxed text-muted-light dark:text-muted lg:block">
+                        {activeState === 'reconnecting' ? status.description : 'Select a caption to see its Indonesian phrase when available.'}
+                    </div>
+                    {speechAvailable && (
+                        <button
+                            type="button"
+                            aria-pressed={isTtsEnabled}
+                            className={buttonStyle}
+                            onClick={() => {
+                                ttsBufferRef.current = '';
+                                setIsTtsEnabled(current => !current);
+                            }}
+                        >
+                            <Icon name="headphones" className="size-[1.125rem] shrink-0" />
+                            Listen
+                        </button>
+                    )}
+                    <button type="button" aria-pressed={showOriginal} className={buttonStyle} onClick={() => setShowOriginal(current => !current)}>
+                        <Icon name="original" className="size-[1.125rem] shrink-0" />
+                        Original
+                    </button>
+                    <button
+                        ref={settingsTriggerRef}
+                        type="button"
+                        aria-expanded={isDisplayMenuOpen}
+                        aria-controls={isDisplayMenuOpen ? 'caption-settings' : undefined}
+                        className={buttonStyle}
+                        onClick={() => {
+                            setSelectedSpanId(null);
+                            setIsDisplayMenuOpen(current => !current);
+                        }}
+                    >
+                        <Icon name="display" className="size-[1.125rem] shrink-0" />
+                        Display
+                    </button>
+
+                    {isDisplayMenuOpen && (
+                        <DisplaySettings
+                            fontSize={fontSize}
+                            onFontSizeChange={setFontSize}
+                            isDarkMode={isDarkMode}
+                            onThemeChange={setIsDarkMode}
+                            speechAvailable={speechAvailable}
+                            ttsVolume={ttsVolume}
+                            onVolumeChange={setTtsVolume}
+                            voices={voices}
+                            selectedVoiceURI={voices.some(voice => voice.voiceURI === selectedVoiceURI) ? selectedVoiceURI : ''}
+                            onVoiceChange={setSelectedVoiceURI}
+                            onClose={closeSettings}
+                        />
+                    )}
+
+                    {selectedSpan && (
+                        <aside id="indonesian-excerpt" aria-labelledby="excerpt-heading" className="absolute bottom-full left-0 right-0 z-10 mb-2 mx-auto max-h-[45dvh] max-w-lg overflow-y-auto rounded-2xl border border-gold/40 bg-paper-raised p-4 shadow-xl shadow-navy/15 dark:bg-surface-raised dark:shadow-black/30">
+                            <div className="mb-2 flex items-center justify-between gap-2">
+                                <h2 id="excerpt-heading" className="text-sm font-semibold text-gold-ink dark:text-gold">Original Indonesian</h2>
+                                <button type="button" aria-label="Close Indonesian phrase" onClick={closeExcerpt} className={`grid size-10 shrink-0 place-items-center rounded-lg hover:bg-gold/10 ${focusRing}`}>
+                                    <Icon name="close" className="size-5" />
+                                </button>
+                            </div>
+                            <p lang="id" className="break-words text-lg leading-relaxed">{selectedSpan.orig}</p>
+                        </aside>
+                    )}
+                </footer>
             </div>
-        </div>
+        </main>
     );
 }

@@ -1,4 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import { useEffect, useState } from 'react';
+import type { FormEvent } from 'react';
+import { focusRing, HarmoniBrand, Icon, LanguagePair, StatusBadge } from './HarmoniUi';
 
 interface TokenPromptProps {
     onTokenSubmit: (token: string) => void;
@@ -11,87 +13,82 @@ export default function TokenPrompt({ onTokenSubmit, error, isLoading = false }:
     const [serverStatus, setServerStatus] = useState<'checking' | 'online' | 'offline'>('checking');
 
     useEffect(() => {
+        const controller = new AbortController();
         const checkServer = async () => {
             try {
-                const res = await fetch('/health');
-                setServerStatus(res.ok ? 'online' : 'offline');
+                const res = await fetch('/health', { signal: controller.signal, cache: 'no-store' });
+                if (!controller.signal.aborted) setServerStatus(res.ok ? 'online' : 'offline');
             } catch {
-                setServerStatus('offline');
+                if (!controller.signal.aborted) setServerStatus('offline');
             }
         };
-        checkServer();
+        void checkServer();
         const interval = setInterval(checkServer, 5000);
-        return () => clearInterval(interval);
+        return () => {
+            controller.abort();
+            clearInterval(interval);
+        };
     }, []);
 
-    const handleSubmit = (e: React.FormEvent) => {
-        e.preventDefault();
-        if (inputVal.trim() && !isLoading) {
+    const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+        event.preventDefault();
+        if (inputVal.trim() && !isLoading && serverStatus === 'online') {
             onTokenSubmit(inputVal.trim());
         }
     };
 
     return (
-        <div className="min-h-screen bg-gray-50 flex flex-col justify-center items-center p-4">
-            <div className="max-w-md w-full bg-white rounded-lg shadow-lg p-8">
-                <h2 className="text-2xl font-bold text-center text-gray-900 mb-2">
-                    Live Translation Session
-                </h2>
-
-                <div className="flex justify-center mb-6">
-                    {serverStatus === 'checking' && (
-                        <span className="text-sm text-gray-400 font-medium">Checking server...</span>
-                    )}
-                    {serverStatus === 'online' && (
-                        <span className="relative group cursor-default text-sm text-green-500 font-medium">
-                            ● Server Online
-                            <span className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 px-3 py-1.5 bg-gray-800 text-white text-xs rounded-lg whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none shadow-lg">
-                                The server is running. Enter your passphrase to connect.
-                            </span>
-                        </span>
-                    )}
-                    {serverStatus === 'offline' && (
-                        <span className="relative group cursor-default text-sm text-red-500 font-medium">
-                            ● Server Offline
-                            <span className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 px-3 py-1.5 bg-gray-800 text-white text-xs rounded-lg whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none shadow-lg">
-                                The server is not running. Check back later!
-                            </span>
-                        </span>
-                    )}
-                </div>
-
-                <form onSubmit={handleSubmit} className="space-y-4">
-                    <div>
-                        <label htmlFor="token" className="block text-sm font-medium text-gray-700 mb-1">
-                            Enter Today's Session Passphrase
-                        </label>
-                        <input
-                            id="token"
-                            type="text"
-                            value={inputVal}
-                            onChange={(e) => setInputVal(e.target.value)}
-                            disabled={serverStatus !== 'online'}
-                            className={`w-full px-4 py-2 border border-gray-300 rounded-md focus:ring-blue-500 focus:border-blue-500 text-black ${serverStatus !== 'online' ? 'opacity-50 cursor-not-allowed bg-gray-100' : ''}`}
-                            placeholder="Enter passphrase"
-                            required
-                        />
+        <main className="grid min-h-dvh place-items-center bg-paper pb-[max(1.25rem,env(safe-area-inset-bottom))] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] pt-[max(1.25rem,env(safe-area-inset-top))] text-ink dark:bg-navy dark:bg-[radial-gradient(ellipse_at_23%_12%,#203448_0%,transparent_55%)] dark:text-ivory sm:pl-[max(2rem,env(safe-area-inset-left))] sm:pr-[max(2rem,env(safe-area-inset-right))]">
+            <div className="mx-auto grid w-full max-w-md overflow-hidden rounded-3xl border border-line-light bg-paper-raised shadow-xl shadow-navy/10 dark:border-line dark:bg-surface dark:shadow-black/20 md:max-w-[59rem] md:grid-cols-[1.15fr_1fr]">
+                <section className="flex min-w-0 flex-col gap-7 border-b border-line-light bg-[radial-gradient(ellipse_at_right_top,#e9ddc5_0%,transparent_70%)] p-6 dark:border-line dark:bg-[radial-gradient(ellipse_at_right_top,#2d3a46_0%,transparent_80%)] sm:p-9 md:min-h-[25rem] md:gap-12 md:border-b-0 md:border-r md:p-10">
+                    <HarmoniBrand />
+                    <div className="my-auto">
+                        <h1 className="max-w-[11ch] text-pretty font-display text-[clamp(2.25rem,6vw,4rem)] leading-[1.02] tracking-tight">Follow the service in English</h1>
+                        <LanguagePair className="mt-5 text-sm text-gold-ink dark:text-gold" />
                     </div>
-
-                    {error && (
-                        <div className="text-red-600 text-sm bg-red-50 p-2 rounded">
-                            {error}
+                    <p className="hidden text-sm text-muted-light dark:text-muted md:block">Gereja Presbyterian Bukit Batok</p>
+                </section>
+                <section aria-labelledby="join-title" className="self-center p-6 sm:p-9 md:p-10">
+                    <StatusBadge tone={serverStatus === 'offline' ? 'attention' : 'neutral'}>
+                        {serverStatus === 'online' ? 'Ready to join' : serverStatus === 'offline' ? 'Service unavailable' : 'Checking connection'}
+                    </StatusBadge>
+                    <h2 id="join-title" className="mt-4 text-2xl font-semibold tracking-tight">Join the service</h2>
+                    <p id="passphrase-help" className="mt-2 text-sm leading-relaxed text-muted-light dark:text-muted">
+                        {serverStatus === 'offline'
+                            ? 'Harmoni will check the connection again automatically.'
+                            : 'Ask the church team for today’s passphrase to open the live captions.'}
+                    </p>
+                    <form onSubmit={handleSubmit} className="mt-6 space-y-4">
+                        <div>
+                            <label htmlFor="token" className="mb-2 block text-sm font-semibold">Session passphrase</label>
+                            <input
+                                id="token"
+                                type="text"
+                                autoComplete="off"
+                                autoCapitalize="none"
+                                spellCheck={false}
+                                aria-describedby="passphrase-help"
+                                aria-invalid={error ? true : undefined}
+                                value={inputVal}
+                                onChange={(event) => setInputVal(event.target.value)}
+                                disabled={serverStatus !== 'online'}
+                                className={`min-h-12 w-full rounded-xl border border-line-light bg-paper px-4 py-3 text-base placeholder:text-muted-light disabled:opacity-60 dark:border-line dark:bg-navy dark:placeholder:text-muted ${focusRing}`}
+                                placeholder="Enter passphrase"
+                                required
+                            />
                         </div>
-                    )}
-
-                    <button
-                        type="submit"
-                        disabled={isLoading || serverStatus !== 'online'}
-                        className={`w-full text-white py-2 px-4 rounded-md transition duration-150 font-medium ${(isLoading || serverStatus !== 'online') ? 'bg-blue-400 cursor-not-allowed opacity-50' : 'bg-blue-600 hover:bg-blue-700'}`}
-                    >
-                        {isLoading ? 'Verifying...' : 'Connect to Stream'}
-                    </button>
-                </form>
+                        {error && <p role="alert" className="rounded-xl bg-red-100 px-3 py-2 text-sm text-red-900 dark:bg-red-950/50 dark:text-red-200">{error}</p>}
+                        <button
+                            type="submit"
+                            disabled={isLoading || serverStatus !== 'online'}
+                            className={`flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-gold px-4 py-3 text-sm font-bold text-navy transition-colors enabled:hover:bg-[#f2ce8b] disabled:opacity-45 ${focusRing}`}
+                        >
+                            {isLoading ? 'Verifying…' : 'Open live captions'}
+                            {!isLoading && <Icon name="arrowRight" className="size-4" />}
+                        </button>
+                    </form>
+                </section>
             </div>
-        </div>
+        </main>
     );
 }

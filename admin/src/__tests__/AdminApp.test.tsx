@@ -23,6 +23,7 @@ describe('AdminApp Login', () => {
     const mockFetch = vi.fn();
 
     beforeEach(() => {
+        localStorage.clear();
         mockFetch.mockReset();
         vi.stubGlobal('fetch', mockFetch);
     });
@@ -69,7 +70,7 @@ describe('AdminApp Login', () => {
         // First call: login success
         mockFetch.mockResolvedValueOnce({
             ok: true,
-            json: () => Promise.resolve({ admin_session_token: 'test-token-123' }),
+            json: () => Promise.resolve({ access_token: 'test-token-123', refresh_token: 'test-refresh-token' }),
         });
         // Subsequent calls: health + passphrase fetches after login
         mockFetch.mockResolvedValue({
@@ -80,7 +81,7 @@ describe('AdminApp Login', () => {
                 soniox_activated: false,
                 active_clients: 0,
                 active_admins: 0,
-                audio_alive: false,
+                audio_live: false,
                 active_token: 'blue-ocean-42',
             }),
         });
@@ -118,5 +119,36 @@ describe('AdminApp Login', () => {
         await waitFor(() => {
             expect(screen.getByText(/server unreachable/i)).toBeInTheDocument();
         });
+    });
+
+    it('keeps the service in standby when the server rejects the start request', async () => {
+        mockFetch.mockImplementation(async (url) => {
+            if (url === '/api/admin/session/toggle') return { ok: false, status: 503 };
+            return {
+                ok: true,
+                json: async () => ({
+                    access_token: 'test-access-token',
+                    refresh_token: 'test-refresh-token',
+                    active_token: 'blue-ocean-42',
+                    audio_live: true,
+                    soniox_activated: false,
+                    caption_state: 'standby',
+                }),
+            };
+        });
+
+        render(<AdminApp />);
+        const password = screen.getByLabelText('Admin password');
+        fireEvent.change(password, { target: { value: 'correct-password' } });
+        fireEvent.submit(password.closest('form')!);
+
+        const start = await screen.findByRole('button', { name: 'Start session' });
+        await waitFor(() => expect(start).toBeEnabled());
+        expect(screen.getByText('Audio arriving')).toBeInTheDocument();
+        fireEvent.click(start);
+
+        expect(await screen.findByRole('alert')).toHaveTextContent('The session could not be started');
+        expect(screen.getByRole('status')).toHaveTextContent('Standby');
+        expect(start).toBeEnabled();
     });
 });

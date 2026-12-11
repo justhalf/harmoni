@@ -17,8 +17,16 @@
  * - <end> token handling (Lesson #7): Soniox's <end> tokens are converted to
  *   isLineBreak spacer divs instead of \n text, preventing invisible clickable spans.
  */
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef, useCallback, useId } from 'react';
 import TokenPrompt from './components/TokenPrompt';
+
+interface CaptionToken {
+    text: string;
+    is_final?: boolean;
+    translation_status?: 'original' | 'translation' | 'none';
+    start_ms?: number | null;
+    end_ms?: number | null;
+}
 
 interface TextSpan {
     id: string;
@@ -90,13 +98,56 @@ function useWakeLock() {
 
 type FontSize = 'small' | 'regular' | 'large';
 
+type CaptionState = 'standby' | 'starting' | 'live' | 'reconnecting' | 'ended';
+type DisplayStatus = CaptionState | 'connecting' | 'offline';
+
+const LIVE_EDGE_THRESHOLD = 24;
+
+interface StreamStatusMessage {
+    caption_state?: CaptionState;
+    session_started_at?: number | null;
+    soniox_activated?: boolean;
+    soniox_connected?: boolean;
+    soniox_active?: boolean;
+}
+
+const statusLabels: Record<DisplayStatus, { label: string; description: string; color: string }> = {
+    connecting: { label: 'Connecting…', description: 'Connecting to Harmoni.', color: 'text-yellow-500' },
+    standby: { label: 'Stand By', description: 'Waiting for the operator to start translation.', color: 'text-yellow-500' },
+    starting: { label: 'Starting', description: 'The operator has started translation. Captions will appear shortly.', color: 'text-yellow-500' },
+    live: { label: 'Live', description: 'Translation streaming is live.', color: 'text-emerald-500' },
+    reconnecting: { label: 'Reconnecting', description: 'Harmoni is restoring the caption stream.', color: 'text-yellow-500' },
+    ended: { label: 'Ended', description: 'Translation has ended. You can still review the captions.', color: 'text-gray-500 dark:text-gray-400' },
+    offline: { label: 'Offline', description: 'Harmoni is unreachable. A reconnect is scheduled.', color: 'text-red-500' },
+};
+
+function readCaptionState(payload: StreamStatusMessage): CaptionState {
+    if (payload.caption_state && Object.prototype.hasOwnProperty.call(statusLabels, payload.caption_state)) {
+        return payload.caption_state;
+    }
+    if (payload.soniox_activated === undefined) return payload.soniox_active ? 'live' : 'standby';
+    if (!payload.soniox_activated) return 'standby';
+    return payload.soniox_connected ? 'live' : 'starting';
+}
+
 export default function App() {
     const [sessionToken, setSessionToken] = useState<string | null>(null);
     const [connectionState, setConnectionState] = useState<'idle' | 'connecting' | 'connected' | 'error'>('idle');
     const [errorMsg, setErrorMsg] = useState('');
     const [isValidating, setIsValidating] = useState(false);
     const [hasConnectedOnce, setHasConnectedOnce] = useState(false);
-    const [sonioxActive, setSonioxActive] = useState(false);
+    const [captionState, setCaptionState] = useState<CaptionState>('standby');
+    const [isStatusExplanationOpen, setIsStatusExplanationOpen] = useState(false);
+    const statusExplanationId = useId();
+    const statusDisclosureRef = useRef<HTMLDivElement>(null);
+    const sessionStartedAtRef = useRef<number | null>(null);
+
+    let displayStatus: DisplayStatus = captionState;
+    if (connectionState !== 'connected') {
+        if (hasConnectedOnce) displayStatus = 'reconnecting';
+        else displayStatus = connectionState === 'error' ? 'offline' : 'connecting';
+    }
+    const status = statusLabels[displayStatus];
 
     // Desktop left panel Original stream
     const [draftTextOrig, setDraftTextOrig] = useState('');
@@ -212,8 +263,7 @@ export default function App() {
 
     const ttsBufferRef = useRef('');
 
-    // Buffer for Original words arriving before English chunks
-    const pendingOrigRef = useRef('');
+    const openUtteranceRef = useRef<TextSpan | null>(null);
 
     const wsRef = useRef<WebSocket | null>(null);
     const scrollRefEn = useRef<HTMLDivElement>(null);
@@ -222,9 +272,25 @@ export default function App() {
     const [reconnectTrigger, setReconnectTrigger] = useState(0);
     const reconnectTimeoutRef = useRef<number | null>(null);
 
-    const isAutoScrolling = useRef(false);
-    const scrollTimeoutRef = useRef<number | null>(null);
-    const shouldAutoScrollRef = useRef(false);
+    const followLiveRef = useRef(true);
+    const scrollOffsets = useRef(new WeakMap<HTMLDivElement, number>());
+    const scriptedOffsets = useRef(new WeakMap<HTMLDivElement, number>());
+
+    const moveScroll = useCallback((panel: HTMLDivElement | null, top: number) => {
+        if (!panel) return;
+        const previous = panel.scrollTop;
+        panel.scrollTop = top;
+        scrollOffsets.current.set(panel, panel.scrollTop);
+        if (panel.scrollTop !== previous) scriptedOffsets.current.set(panel, panel.scrollTop);
+    }, []);
+
+    const followLatest = useCallback(() => {
+        followLiveRef.current = true;
+        setShowMoreBelow(false);
+        for (const panel of [scrollRefEn.current, scrollRefOrig.current]) {
+            if (panel) moveScroll(panel, panel.scrollHeight);
+        }
+    }, [moveScroll]);
 
     const updatePopoverPosition = () => {
         if (!activePopover) return;
@@ -249,82 +315,45 @@ export default function App() {
     const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
         const target = e.currentTarget;
         const isEn = target === scrollRefEn.current;
-        const other = isEn ? scrollRefOrig.current : scrollRefEn.current;
-
+        const previous = scrollOffsets.current.get(target) ?? 0;
+        const expected = scriptedOffsets.current.get(target);
         const { scrollTop, scrollHeight, clientHeight } = target;
+        scrollOffsets.current.set(target, scrollTop);
+        scriptedOffsets.current.delete(target);
 
-        // Drive transparency and "more below" from English box's scroll state
+        // Calculate the fade even when the movement was caused by live following.
         if (isEn) {
-            const containerH = clientHeight;
             const contentH = target.firstElementChild?.clientHeight || 0;
-            const fullness = containerH > 0 ? Math.min(1, contentH / containerH) : 0;
+            const fullness = clientHeight > 0 ? Math.min(1, contentH / clientHeight) : 0;
             setTopAlpha(1.0 - (0.7 * fullness));
-
-            // Hide "more below" if we reached the bottom of English
-            if (scrollHeight - scrollTop - clientHeight < 50) {
-                setShowMoreBelow(false);
-            }
         }
 
-        // Sync scroller for the OTHER box
-        if (other && !isAutoScrolling.current) {
-            const scrollRatio = scrollTop / (scrollHeight - clientHeight || 1);
-            const otherHeight = other.scrollHeight;
-            const otherClient = other.clientHeight;
-            other.scrollTop = scrollRatio * (otherHeight - otherClient);
+        if (scrollTop === expected) {
+            updatePopoverPosition();
+            return;
         }
 
         if (activePopover) {
-            if (!isAutoScrolling.current) {
-                // Manual user scroll -> dismiss
-                setActivePopover(null);
-                setPopoverRect(null);
-            } else {
-                updatePopoverPosition();
-            }
+            setActivePopover(null);
+            setPopoverRect(null);
+        }
+
+        const limit = scrollHeight - clientHeight;
+        if (limit - scrollTop <= LIVE_EDGE_THRESHOLD) {
+            if (!followLiveRef.current && scrollTop > previous) followLatest();
+            return;
+        }
+        if (scrollTop < previous) followLiveRef.current = false;
+
+        if (!followLiveRef.current && limit > 0) {
+            const other = isEn ? scrollRefOrig.current : scrollRefEn.current;
+            if (other) moveScroll(other, (scrollTop / limit) * (other.scrollHeight - other.clientHeight));
         }
     };
 
-    const scrollToBottom = (behavior: ScrollBehavior = 'smooth') => {
-        isAutoScrolling.current = true;
-        const scrollOptsEn = { top: scrollRefEn.current?.scrollHeight, behavior };
-        const scrollOptsOrig = { top: scrollRefOrig.current?.scrollHeight, behavior };
-
-        scrollRefEn.current?.scrollTo(scrollOptsEn);
-        scrollRefOrig.current?.scrollTo(scrollOptsOrig);
-
-        if (scrollTimeoutRef.current) window.clearTimeout(scrollTimeoutRef.current);
-        scrollTimeoutRef.current = window.setTimeout(() => {
-            isAutoScrolling.current = false;
-        }, 350);
-    };
-
-    const initialScrollDoneRef = useRef(false);
-
-    // Auto-scroll effect after render
-    useEffect(() => {
-        let doScroll = false;
-        let behavior: ScrollBehavior = 'smooth';
-
-        if (spans.length > 0 && !initialScrollDoneRef.current) {
-            doScroll = true;
-            behavior = 'auto'; // Instant scroll for initial load
-            initialScrollDoneRef.current = true;
-            shouldAutoScrollRef.current = false;
-        } else if (shouldAutoScrollRef.current) {
-            doScroll = true;
-            behavior = 'smooth';
-            shouldAutoScrollRef.current = false;
-        }
-
-        if (doScroll) {
-            // A short timeout ensures React paints the DOM changes before calculating height
-            const timer = setTimeout(() => {
-                scrollToBottom(behavior);
-            }, 50);
-            return () => clearTimeout(timer);
-        }
-    }, [spans, draftTextEn, draftTextOrig]);
+    useLayoutEffect(() => {
+        if (followLiveRef.current) followLatest();
+    }, [sessionToken, spans, draftTextEn, draftTextOrig, fontSize, followLatest]);
 
     // Tap outside to dismiss
     useEffect(() => {
@@ -348,21 +377,14 @@ export default function App() {
         return () => document.removeEventListener('mousedown', handleClickOutside);
     }, [activePopover]);
 
-    // Auto-scroll removed here, now handled in onmessage with bottom detection logic
-
-    // Update position on window resize
     useEffect(() => {
         const handleResize = () => {
-            isAutoScrolling.current = true;
+            if (followLiveRef.current) followLatest();
             updatePopoverPosition();
-            if (scrollTimeoutRef.current) clearTimeout(scrollTimeoutRef.current);
-            scrollTimeoutRef.current = window.setTimeout(() => {
-                isAutoScrolling.current = false;
-            }, 100);
         };
         window.addEventListener('resize', handleResize);
         return () => window.removeEventListener('resize', handleResize);
-    }, [activePopover]);
+    }, [activePopover, followLatest]);
 
     const hasLoadedFromStorageRef = useRef(false);
 
@@ -436,156 +458,121 @@ export default function App() {
 
         ws.onopen = () => {
             ws.send(JSON.stringify({ token: sessionToken, is_admin: false }));
-            setConnectionState('connected');
-            setHasConnectedOnce(true);
-            setErrorMsg('');
+        };
+
+        const clearPendingCaptions = () => {
+            openUtteranceRef.current = null;
+            ttsBufferRef.current = '';
+            setDraftTextOrig('');
+            setDraftTextEn('');
         };
 
         ws.onmessage = (event) => {
-            const wasAtBottom = scrollRefEn.current
-                ? (isAutoScrolling.current || scrollRefEn.current.scrollHeight - scrollRefEn.current.scrollTop - scrollRefEn.current.clientHeight < 100)
-                : true;
-
             try {
                 const payload = JSON.parse(event.data);
 
                 // Handle server-push status updates
                 if (payload.type === 'status') {
-                    setSonioxActive(payload.soniox_active ?? false);
+                    const statusMessage: StreamStatusMessage = payload;
+                    const nextCaptionState = readCaptionState(statusMessage);
+                    const nextStartedAt = statusMessage.session_started_at;
+
+                    if (typeof nextStartedAt === 'number' && nextStartedAt !== sessionStartedAtRef.current) {
+                        if (sessionStartedAtRef.current !== null) {
+                            clearPendingCaptions();
+                            const boundary: TextSpan = { id: generateId(), en: '', orig: '', isLineBreak: true };
+                            setSpans(prev => {
+                                const last = prev[prev.length - 1];
+                                if (!last || last.isLineBreak || last.isSystemMessage) return prev;
+                                return [...prev, boundary];
+                            });
+                        }
+                        sessionStartedAtRef.current = nextStartedAt;
+                    }
+
+                    if (nextCaptionState !== 'live') clearPendingCaptions();
+                    setCaptionState(nextCaptionState);
+                    setConnectionState('connected');
+                    setHasConnectedOnce(true);
+                    setErrorMsg('');
                     return;
                 }
 
-                if (payload.tokens && Array.isArray(payload.tokens)) {
-                    // Separate containers for this chunk tick
-                    const incomingSpans: TextSpan[] = [];
-                    let newDraftOrig = '';
-                    let newDraftEn = '';
-                    let currentSpanEn = '';
-                    let minStartMs: number | undefined = undefined;
-                    let maxEndMs: number | undefined = undefined;
+                if (!Array.isArray(payload.tokens)) return;
+                const tokens: CaptionToken[] = payload.tokens;
+                const incomingSpans: TextSpan[] = [];
+                let draftOrig = '';
+                let draftEn = '';
+                let open = openUtteranceRef.current;
+                let changed = false;
 
-                    payload.tokens.forEach((token: any) => {
-                        // Per user request, STRICT routing based on Soniox doc status
-                        const isTranslation = token.translation_status === 'translation' || token.translation_status === 'none';
-                        const isOriginal = token.translation_status === 'original' || token.translation_status === 'none' || token.translation_status === undefined;
+                for (const token of tokens) {
+                    if (token.text === '<end>' || token.text === '<fin>') {
+                        if (token.is_final && open) {
+                            if (changed) incomingSpans.push(open);
+                            incomingSpans.push({ id: generateId(), en: '', orig: '', isLineBreak: true });
+                            open = null;
+                            changed = false;
 
-                        // Capture timestamps from any final token
-                        if (token.is_final) {
-                            if (token.start_ms !== undefined && token.start_ms !== null) {
-                                minStartMs = minStartMs === undefined ? token.start_ms : Math.min(minStartMs, token.start_ms);
+                            const tts = ttsSettingsRef.current;
+                            const text = ttsBufferRef.current.trim();
+                            if (tts.enabled && text && typeof SpeechSynthesisUtterance !== 'undefined') {
+                                const utterance = new SpeechSynthesisUtterance(text);
+                                utterance.lang = 'en';
+                                utterance.volume = tts.volume;
+                                const voice = tts.voices.find(v => v.voiceURI === tts.voiceURI);
+                                if (voice) utterance.voice = voice;
+                                window.speechSynthesis?.speak(utterance);
                             }
-                            if (token.end_ms !== undefined && token.end_ms !== null) {
-                                maxEndMs = maxEndMs === undefined ? token.end_ms : Math.max(maxEndMs, token.end_ms);
-                            }
+                            ttsBufferRef.current = '';
                         }
+                        continue;
+                    }
 
-                        // Handle <end> marker spacing explicitly as a layout block rather than \n text
-                        // This prevents highlight bugs and popovers attaching to invisible space
-                        if (token.text === '<end>') {
-                            if (token.is_final) {
-                                // Flush TTS buffer if enabled
-                                const tts = ttsSettingsRef.current;
-                                if (tts.enabled && ttsBufferRef.current.trim()) {
-                                    const utterance = new SpeechSynthesisUtterance(ttsBufferRef.current.trim());
-                                    utterance.volume = tts.volume;
-                                    const voice = tts.voices.find(v => v.voiceURI === tts.voiceURI);
-                                    if (voice) utterance.voice = voice;
-                                    window.speechSynthesis.speak(utterance);
-                                }
-                                ttsBufferRef.current = '';
+                    const isEnglish = token.translation_status === 'translation' || token.translation_status === 'none';
+                    const isOriginal = token.translation_status !== 'translation';
+                    if (!token.is_final) {
+                        if (isEnglish) draftEn += token.text;
+                        if (isOriginal) draftOrig += token.text;
+                        continue;
+                    }
+                    if (!token.text) continue;
 
-                                // Flush anything currently in the buffer before adding the break
-                                if (currentSpanEn || pendingOrigRef.current) {
-                                    incomingSpans.push({
-                                        id: generateId(),
-                                        en: currentSpanEn,
-                                        orig: pendingOrigRef.current,
-                                        start_ms: minStartMs,
-                                        end_ms: maxEndMs
-                                    });
-                                    currentSpanEn = '';
-                                    pendingOrigRef.current = '';
-                                    minStartMs = undefined;
-                                    maxEndMs = undefined;
-                                }
-                                incomingSpans.push({ id: generateId(), en: '', orig: '', isLineBreak: true });
-                            }
-                            return; // Skip normal text processing for <end>
+                    if (!open) open = { id: generateId(), en: '', orig: '' };
+                    else if (!changed) open = { ...open };
+                    changed = true;
+                    if (isEnglish) {
+                        open.en += token.text;
+                        if (ttsSettingsRef.current.enabled) ttsBufferRef.current += token.text;
+                    }
+                    if (isOriginal) {
+                        open.orig += token.text;
+                        if (typeof token.start_ms === 'number') {
+                            open.start_ms = Math.min(open.start_ms ?? token.start_ms, token.start_ms);
                         }
-
-                        if (token.is_final) {
-                            if (isTranslation) {
-                                // Accumulate translation text within this frame
-                                currentSpanEn += token.text;
-                                ttsBufferRef.current += token.text;
-                            }
-                            if (isOriginal) {
-                                // Accumulate original text to be attached to the upcoming translation
-                                pendingOrigRef.current += token.text;
-                            }
-                        } else {
-                            if (isTranslation) newDraftEn += token.text;
-                            if (isOriginal) newDraftOrig += token.text;
+                        if (typeof token.end_ms === 'number') {
+                            open.end_ms = Math.max(open.end_ms ?? token.end_ms, token.end_ms);
                         }
+                    }
+                }
+
+                // Show finalized speech immediately. Later translation packets update the
+                // same utterance until Soniox sends a finalized boundary token.
+                if (open && changed) incomingSpans.push(open);
+                openUtteranceRef.current = open;
+                if (incomingSpans.length > 0) {
+                    setSpans(previous => {
+                        const last = previous[previous.length - 1];
+                        return last?.id === incomingSpans[0].id
+                            ? [...previous.slice(0, -1), ...incomingSpans]
+                            : [...previous, ...incomingSpans];
                     });
+                }
+                setDraftTextOrig(draftOrig);
+                setDraftTextEn(draftEn);
 
-                    // Flush any remaining English text at the end of the frame
-                    if (currentSpanEn) {
-                        incomingSpans.push({
-                            id: generateId(),
-                            en: currentSpanEn,
-                            orig: pendingOrigRef.current,
-                            start_ms: minStartMs,
-                            end_ms: maxEndMs
-                        });
-                        pendingOrigRef.current = '';
-                    }
-
-                    // Update UI states
-                    setDraftTextOrig(newDraftOrig);
-
-                    if (incomingSpans.length > 0) {
-                        setSpans(prev => {
-                            const newSpans = [...prev];
-
-                            incomingSpans.forEach(newSpan => {
-                                if (newSpans.length === 0) {
-                                    newSpans.push(newSpan);
-                                    return;
-                                }
-
-                                const last = newSpans[newSpans.length - 1];
-
-                                // Consolidate consecutive spans IF AND ONLY IF they share the exact same Original context
-                                // meaning they belong to the same translation block.
-                                // Linebreaks are never consolidated with text.
-                                if (!newSpan.isLineBreak && !last.isLineBreak &&
-                                    ((last.orig === newSpan.orig && newSpan.orig !== '') ||
-                                        (last.orig === '' && newSpan.orig === ''))) {
-
-                                    newSpans[newSpans.length - 1] = {
-                                        ...last,
-                                        en: last.en + newSpan.en,
-                                        end_ms: newSpan.end_ms ?? last.end_ms
-                                    };
-                                } else {
-                                    // Differing context or it's a linebreak -> push as distinct span
-                                    newSpans.push(newSpan);
-                                }
-                            });
-
-                            return newSpans;
-                        });
-                    }
-
-                    setDraftTextEn(newDraftEn);
-
-                    // Handle auto-scroll or "more below" indicator
-                    if (wasAtBottom) {
-                        shouldAutoScrollRef.current = true;
-                    } else if (newDraftEn || incomingSpans.length > 0) {
-                        setShowMoreBelow(true);
-                    }
+                if (!followLiveRef.current && (draftEn || draftOrig || incomingSpans.length > 0)) {
+                    setShowMoreBelow(true);
                 }
             } catch (err) {
                 console.error("Failed to parse token payload", err);
@@ -598,7 +585,9 @@ export default function App() {
         // close code triggers a 3-second reconnect attempt.
         ws.onclose = (event) => {
             setConnectionState('error');
+            clearPendingCaptions();
             if (event.code === 1008) {
+                setIsStatusExplanationOpen(false);
                 setErrorMsg('Invalid session token. You have been disconnected.');
                 setSessionToken(null);
             } else {
@@ -614,6 +603,8 @@ export default function App() {
         };
 
         return () => {
+            ws.onopen = null;
+            ws.onmessage = null;
             ws.onclose = null;
             ws.onerror = null;
             ws.close();
@@ -659,6 +650,9 @@ export default function App() {
     return (
         <div
             className="h-full overflow-hidden bg-[#f2f2f2] dark:bg-gray-900 p-2 sm:p-8 flex flex-col transition-colors duration-200"
+            onClickCapture={(event) => {
+                if (!statusDisclosureRef.current?.contains(event.target as Node)) setIsStatusExplanationOpen(false);
+            }}
             onClick={() => {
                 setIsDisplayMenuOpen(false);
                 // Secondary attempt: Browsers often require a direct user interaction to grant Wake Lock. 
@@ -781,49 +775,30 @@ export default function App() {
                         )}
                     </div>
 
-                    <div className="flex items-center space-x-2 shrink-0">
-                        <span className="text-gray-500 dark:text-gray-400 font-medium text-sm">Status:</span>
-                        {connectionState === 'connecting' && !hasConnectedOnce && <span className="text-yellow-500 font-medium select-none">Connecting...</span>}
-                        {connectionState === 'connected' && sonioxActive && (
-                            <span
-                                className="relative group cursor-default text-emerald-500 font-medium flex items-center gap-1.5 select-none z-10"
-                                style={{ WebkitTapHighlightColor: 'transparent', touchAction: 'manipulation' }}
-                                onTouchStart={() => { }}
-                            >
-                                <span className="relative flex h-2.5 w-2.5 shrink-0">
-                                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                                    <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500"></span>
-                                </span>
-                                <span>Live</span>
-                                <span className="absolute top-full right-0 mt-2 px-3 py-1.5 bg-gray-800 dark:bg-gray-100 text-white dark:text-gray-900 text-xs rounded-lg whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none shadow-lg after:content-[''] after:absolute after:bottom-full after:right-4 after:-mb-px after:border-8 after:border-transparent after:border-b-gray-800 dark:after:border-b-gray-100">
-                                    Translation streaming is live.
-                                </span>
+                    <div ref={statusDisclosureRef} className="relative z-10 flex shrink-0 items-center gap-2">
+                        <span aria-hidden="true" className="text-sm font-medium text-gray-500 dark:text-gray-400">Status:</span>
+                        <span role="status" className="sr-only">{status.label}</span>
+                        <button
+                            type="button"
+                            aria-label={`Caption status: ${status.label}`}
+                            aria-controls={statusExplanationId}
+                            aria-describedby={statusExplanationId}
+                            aria-expanded={isStatusExplanationOpen}
+                            onClick={() => setIsStatusExplanationOpen(open => !open)}
+                            onKeyDown={(event) => {
+                                if (event.key === 'Escape') setIsStatusExplanationOpen(false);
+                            }}
+                            className={`-my-2 -mx-1 flex min-h-11 min-w-11 touch-manipulation select-none items-center gap-1.5 rounded px-1 font-medium focus-visible:outline focus-visible:outline-2 focus-visible:outline-current ${status.color}`}
+                        >
+                            <span aria-hidden="true" className="relative flex h-2.5 w-2.5 shrink-0">
+                                {displayStatus === 'live' && <span className="animate-ping motion-reduce:animate-none absolute inline-flex h-full w-full rounded-full bg-current opacity-75" />}
+                                <span className="relative inline-flex rounded-full h-full w-full bg-current" />
                             </span>
-                        )}
-                        {connectionState === 'connected' && !sonioxActive && (
-                            <span
-                                className="relative group cursor-default text-yellow-500 font-medium select-none z-10"
-                                style={{ WebkitTapHighlightColor: 'transparent', touchAction: 'manipulation' }}
-                                onTouchStart={() => { }}
-                            >
-                                ● Stand By
-                                <span className="absolute top-full right-0 mt-2 px-3 py-1.5 bg-gray-800 dark:bg-gray-100 text-white dark:text-gray-900 text-xs rounded-lg whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none shadow-lg after:content-[''] after:absolute after:bottom-full after:right-4 after:-mb-px after:border-8 after:border-transparent after:border-b-gray-800 dark:after:border-b-gray-100">
-                                    Wait for translation streaming to be activated.
-                                </span>
-                            </span>
-                        )}
-                        {(connectionState === 'idle' || connectionState === 'error' || (connectionState === 'connecting' && hasConnectedOnce)) && (
-                            <span
-                                className="relative group cursor-default text-red-500 font-medium select-none z-10"
-                                style={{ WebkitTapHighlightColor: 'transparent', touchAction: 'manipulation' }}
-                                onTouchStart={() => { }}
-                            >
-                                Offline
-                                <span className="absolute top-full right-0 mt-2 px-3 py-1.5 bg-gray-800 dark:bg-gray-100 text-white dark:text-gray-900 text-xs rounded-lg whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none shadow-lg after:content-[''] after:absolute after:bottom-full after:right-4 after:-mb-px after:border-8 after:border-transparent after:border-b-gray-800 dark:after:border-b-gray-100">
-                                    The server is not running. Check back later!
-                                </span>
-                            </span>
-                        )}
+                            <span className="underline decoration-dotted underline-offset-4">{status.label}</span>
+                        </button>
+                        <span id={statusExplanationId} hidden={!isStatusExplanationOpen} className="absolute top-full right-0 mt-2 w-max max-w-[min(14rem,70vw)] rounded-lg bg-gray-800 px-3 py-1.5 text-xs text-white shadow-lg after:absolute after:bottom-full after:right-4 after:-mb-px after:border-8 after:border-transparent after:border-b-gray-800 after:content-[''] dark:bg-gray-100 dark:text-gray-900 dark:after:border-b-gray-100">
+                            {status.description}
+                        </span>
                     </div>
                 </div>
 
@@ -837,6 +812,10 @@ export default function App() {
 
                         <div
                             ref={scrollRefOrig}
+                            onScroll={handleScroll}
+                            role="region"
+                            aria-label="Original Indonesian transcript"
+                            tabIndex={0}
                             className={`flex-1 overflow-y-auto overflow-x-hidden leading-relaxed font-sans relative text-gray-900 dark:text-gray-100 transition-colors duration-200 ${getFontSizeClass()}`}
                             style={{
                                 WebkitMaskImage: `linear-gradient(to bottom, rgba(0,0,0,${topAlpha.toFixed(2)}) 0%, rgba(0,0,0,1) 30%)`,
@@ -861,7 +840,7 @@ export default function App() {
                                                     {spans.map((span, index) => {
                                                         if (span.isLineBreak) {
                                                             if (index === 0 || spans[index - 1]?.isLineBreak) return null;
-                                                            return <div key={`${span.id}-id`} className="h-4 sm:h-6 w-full shrink-0"></div>;
+                                                            return <span key={`${span.id}-id`} aria-hidden="true" className="block h-4 sm:h-6" />;
                                                         }
                                                         return <span key={`${span.id}-orig`} className="relative transition-colors">{span.orig}</span>;
                                                     })}
@@ -880,7 +859,7 @@ export default function App() {
                                                     {oldSpans.map((span, index) => {
                                                         if (span.isLineBreak) {
                                                             if (index === 0 || spans[index - 1]?.isLineBreak) return null;
-                                                            return <div key={`${span.id}-id`} className="h-4 sm:h-6 w-full shrink-0"></div>;
+                                                            return <span key={`${span.id}-id`} aria-hidden="true" className="block h-4 sm:h-6" />;
                                                         }
                                                         return <span key={`${span.id}-orig`} className="relative transition-colors">{span.orig}</span>;
                                                     })}
@@ -894,7 +873,7 @@ export default function App() {
                                                     {newSpans.map((span, index) => {
                                                         if (span.isLineBreak) {
                                                             if (index === 0 || newSpans[index - 1]?.isLineBreak) return null;
-                                                            return <div key={`${span.id}-id`} className="h-4 sm:h-6 w-full shrink-0"></div>;
+                                                            return <span key={`${span.id}-id`} aria-hidden="true" className="block h-4 sm:h-6" />;
                                                         }
                                                         return <span key={`${span.id}-orig`} className="relative transition-colors">{span.orig}</span>;
                                                     })}
@@ -909,7 +888,7 @@ export default function App() {
                     </div>
 
                     {/* English Box */}
-                    <div className="flex flex-col min-h-0 bg-white dark:bg-gray-800 rounded-lg shadow p-4 sm:p-6 border border-gray-100 dark:border-gray-700 transition-colors duration-200">
+                    <div className="relative flex flex-col min-h-0 bg-white dark:bg-gray-800 rounded-lg shadow p-4 sm:p-6 border border-gray-100 dark:border-gray-700 transition-colors duration-200">
                         <div className="text-sm font-semibold text-gray-400 dark:text-gray-500 mb-4 border-b border-gray-200 dark:border-gray-700 pb-2 text-center shrink-0 transition-colors duration-200 select-none">
                             English
                         </div>
@@ -917,6 +896,9 @@ export default function App() {
                         <div
                             ref={scrollRefEn}
                             onScroll={handleScroll}
+                            role="region"
+                            aria-label="English caption transcript"
+                            tabIndex={0}
                             className={`flex-1 overflow-y-auto overflow-x-hidden leading-relaxed font-sans relative text-gray-900 dark:text-gray-100 transition-colors duration-200 ${getFontSizeClass()}`}
                             style={{
                                 // Dim text at the top of the scrolling viewport boundaries.
@@ -943,7 +925,7 @@ export default function App() {
                                                     {spans.map((span, index) => {
                                                         if (span.isLineBreak) {
                                                             if (index === 0 || spans[index - 1]?.isLineBreak) return null;
-                                                            return <div key={span.id} className="h-4 sm:h-6 w-full shrink-0"></div>;
+                                                            return <span key={span.id} aria-hidden="true" className="block h-4 sm:h-6" />;
                                                         }
                                                         return (
                                                             <span
@@ -981,7 +963,7 @@ export default function App() {
                                                     {oldSpans.map((span, index) => {
                                                         if (span.isLineBreak) {
                                                             if (index === 0 || spans[index - 1]?.isLineBreak) return null;
-                                                            return <div key={span.id} className="h-4 sm:h-6 w-full shrink-0"></div>;
+                                                            return <span key={span.id} aria-hidden="true" className="block h-4 sm:h-6" />;
                                                         }
                                                         return (
                                                             <span
@@ -1014,7 +996,7 @@ export default function App() {
                                                     {newSpans.map((span, index) => {
                                                         if (span.isLineBreak) {
                                                             if (index === 0 || newSpans[index - 1]?.isLineBreak) return null;
-                                                            return <div key={span.id} className="h-4 sm:h-6 w-full shrink-0"></div>;
+                                                            return <span key={span.id} aria-hidden="true" className="block h-4 sm:h-6" />;
                                                         }
                                                         return (
                                                             <span
@@ -1045,23 +1027,22 @@ export default function App() {
                                 </div>
                             )}
 
-                            {/* Floating "More Below" indicator */}
-                            {showMoreBelow && (
-                                <div
-                                    className="absolute bottom-6 left-1/2 -translate-x-1/2 z-40 transition-all duration-300 animate-bounce"
-                                >
-                                    <button
-                                        onClick={() => scrollToBottom('smooth')}
-                                        className={`flex items-center space-x-2 px-4 py-2 rounded-full shadow-lg border transition-all ${isDarkMode ? 'bg-indigo-600 border-indigo-500 text-white hover:bg-indigo-500' : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'}`}
-                                    >
-                                        <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={3} d="M19 14l-7 7m0 0l-7-7m7 7V3" />
-                                        </svg>
-                                        <span className="text-xs font-bold uppercase tracking-wider">More Below</span>
-                                    </button>
-                                </div>
-                            )}
                         </div>
+                        {showMoreBelow && (
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    scrollRefEn.current?.focus({ preventScroll: true });
+                                    followLatest();
+                                }}
+                                className={`absolute bottom-6 left-1/2 z-40 flex -translate-x-1/2 items-center space-x-2 rounded-full border px-4 py-2 shadow-lg transition-colors ${isDarkMode ? 'bg-indigo-600 border-indigo-500 text-white hover:bg-indigo-500' : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'}`}
+                            >
+                                <svg className="h-4 w-4" aria-hidden="true" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={3} d="M19 14l-7 7m0 0l-7-7m7 7V3" />
+                                </svg>
+                                <span className="text-xs font-bold uppercase tracking-wider">More Below</span>
+                            </button>
+                        )}
                     </div>
                 </div>
 
