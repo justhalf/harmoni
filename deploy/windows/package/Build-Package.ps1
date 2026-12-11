@@ -183,8 +183,12 @@ try {
     )
     & $compiler @compilerArguments
     Check-Exit 'The Windows setup executable could not be compiled.'
-    $check = Start-Process -FilePath $launcher -ArgumentList '-VerifyPackage' -WindowStyle Hidden -Wait -PassThru
-    if ($check.ExitCode -ne 0) { throw 'The Windows setup executable could not extract and verify its package.' }
+    $setupLog = Join-Path $staging 'setup-verification.log'
+    $check = Start-Process -FilePath $launcher -ArgumentList '-VerifyPackage' -WindowStyle Hidden -RedirectStandardError $setupLog -Wait -PassThru
+    if ($check.ExitCode -ne 0) {
+        $details = [string](Get-Content -Raw -LiteralPath $setupLog)
+        throw "Windows setup verification failed (exit $($check.ExitCode)). $($details.Trim())"
+    }
     $setup = Join-Path $output $setupName
     Copy-Item -LiteralPath $launcher -Destination $setup -Force
     $checksum = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()

@@ -19,11 +19,11 @@ internal static class SetupLauncher
     private static int Main(string[] args)
     {
         bool verifying = args.Length == 1 && args[0].Equals("-VerifyPackage", StringComparison.OrdinalIgnoreCase);
-        string staging = Path.Combine(Path.GetTempPath(), "harmoni-setup-" + Guid.NewGuid().ToString("N"));
+        string staging = Path.Combine(Path.GetTempPath(), "harmoni-" + Path.GetRandomFileName());
         try
         {
             string action = verifying ? "Install" : InstallAction(args);
-            string package = Path.Combine(staging, "package");
+            string package = Path.Combine(staging, "pkg");
             Action extract = () => ExtractPackage(staging, package);
             if (verifying)
             {
@@ -39,7 +39,7 @@ internal static class SetupLauncher
         catch (Exception error)
         {
             if (verifying)
-                Console.Error.WriteLine(error.Message);
+                Console.Error.WriteLine(error);
             else
                 MessageBox.Show(error.Message, Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
@@ -94,10 +94,15 @@ internal static class SetupLauncher
                         "\" -Bundled -InstallAction " + action + (verifying ? " -VerifyPackage" : ""),
             CreateNoWindow = true,
             UseShellExecute = false,
+            RedirectStandardError = verifying,
             WorkingDirectory = package
         };
+        // Let Windows PowerShell find its own built-in modules.
+        start.EnvironmentVariables.Remove("PSModulePath");
         using (Process setup = Process.Start(start))
         {
+            if (verifying)
+                Console.Error.Write(setup.StandardError.ReadToEnd());
             setup.WaitForExit();
             return setup.ExitCode;
         }
