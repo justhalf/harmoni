@@ -55,8 +55,15 @@ jobs:
           python -m pip install markdown-it-py==4.0.0
           if ($LASTEXITCODE -ne 0) { throw 'Could not install the Help renderer.' }
           deploy/windows/package/Build-Package.ps1 -OutputPath $env:RUNNER_TEMP/harmoni-release -Version $env:HARMONI_PACKAGE_VERSION
-      - uses: actions/upload-artifact@v4
+      - name: Upload the Windows installer
+        uses: actions/upload-artifact@v7
         with:
-          name: GPBB-Harmoni-Windows-Qualification
-          path: ${{ runner.temp }}/harmoni-release/
+          path: ${{ runner.temp }}/harmoni-release/GPBB-Harmoni-Setup-*.exe
+          archive: false
+          if-no-files-found: error
+      - name: Upload the installer checksum
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ runner.temp }}/harmoni-release/GPBB-Harmoni-Setup-*.exe.sha256
+          archive: false
           if-no-files-found: error

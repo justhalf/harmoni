@@ -167,12 +167,29 @@ try {
         }
     })
     Save-Json (Join-Path $package 'checksums.json') @{ algorithm = 'SHA256'; files = $files }
-    $zip = Join-Path $output "GPBB-Harmoni-$Version-win-x64.zip"
+    $zip = Join-Path $staging 'package.zip'
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [IO.Compression.ZipFile]::CreateFromDirectory($package, $zip)
-    $checksum = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-    [IO.File]::WriteAllText("$zip.sha256", "$checksum  $([IO.Path]::GetFileName($zip))", $utf8)
-    Write-Output $zip
+    $setupName = "GPBB-Harmoni-Setup-$Version-win-x64.exe"
+    $launcher = Join-Path $staging $setupName
+    $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+    $icon = Join-Path $package 'shared/brand/assets/harmoni.ico'
+    $compilerArguments = @(
+        '/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/warnaserror+'
+        '/reference:System.Drawing.dll', '/reference:System.Windows.Forms.dll'
+        '/reference:System.IO.Compression.dll', '/reference:System.IO.Compression.FileSystem.dll'
+        "/out:$launcher", "/win32icon:$icon", "/resource:$zip,HarmoniPackage"
+        (Join-Path $PSScriptRoot 'SetupLauncher.cs')
+    )
+    & $compiler @compilerArguments
+    Check-Exit 'The Windows setup executable could not be compiled.'
+    $check = Start-Process -FilePath $launcher -ArgumentList '-VerifyPackage' -WindowStyle Hidden -Wait -PassThru
+    if ($check.ExitCode -ne 0) { throw 'The Windows setup executable could not extract and verify its package.' }
+    $setup = Join-Path $output $setupName
+    Copy-Item -LiteralPath $launcher -Destination $setup -Force
+    $checksum = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText("$setup.sha256", "$checksum  $setupName", $utf8)
+    Write-Output $setup
 } finally {
     Remove-Item -LiteralPath $staging -Recurse -Force
 }

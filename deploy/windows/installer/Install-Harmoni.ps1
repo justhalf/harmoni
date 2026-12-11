@@ -5,7 +5,9 @@ param(
     [string]$OperatorSid,
     [int]$OperatorPid,
     [string]$Started,
-    [string]$EnrollmentPipe
+    [string]$EnrollmentPipe,
+    [switch]$Bundled,
+    [switch]$VerifyPackage
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '../launcher/Common.ps1')
@@ -15,6 +17,9 @@ $program = Join-Path $env:ProgramFiles 'GPBB Harmoni'
 $installer = $MyInvocation.MyCommand.Path
 $taskName = 'GPBB Harmoni orphan cleanup'
 $dedicated = @('GpbbHarmoniConnector', 'GpbbHarmoniNginx')
+$repairStage = $null
+$setupMutex = $null
+$ownsSetup = $false
 
 function Message([string]$Text) {
     [void][Windows.Forms.MessageBox]::Show($Text, 'GPBB Harmoni setup')
@@ -122,7 +127,45 @@ function Confirm-Package {
     }
 }
 
+function Get-RepairArchivePath([string]$Hash) {
+    if ($Hash -notmatch '^[a-f0-9]{64}$') { throw 'The cached setup record is invalid.' }
+    Join-Path $MachineRoot "repair-$Hash.zip"
+}
+function Save-RepairSource([string]$Reference) {
+    $previous = Read-JsonFile $Reference
+    if ($Bundled) {
+        $archive = Join-Path (Split-Path -Parent $package) 'package.zip'
+        $hash = (Get-FileHash -LiteralPath $archive).Hash
+        $cached = Get-RepairArchivePath $hash
+        if (-not [IO.File]::Exists($cached) -or (Get-FileHash -LiteralPath $cached).Hash -ine $hash) {
+            $pending = "$cached.$PID.pending"
+            try {
+                [IO.File]::Copy($archive, $pending)
+                if ((Get-FileHash -LiteralPath $pending).Hash -ine $hash) { throw 'The setup archive changed during installation.' }
+                if ([IO.File]::Exists($cached)) { [IO.File]::Replace($pending, $cached, [NullString]::Value) }
+                else { [IO.File]::Move($pending, $cached) }
+            } finally {
+                Remove-Item -LiteralPath $pending -ErrorAction SilentlyContinue
+            }
+        }
+        $source = @{ archive_sha256 = $hash }
+    } else {
+        $source = @{
+            path = $package
+            sha256 = (Get-FileHash -LiteralPath (Join-Path $package 'checksums.json')).Hash
+        }
+    }
+    Write-JsonFile $Reference $source
+    if ($previous.archive_sha256 -match '^[a-f0-9]{64}$' -and $previous.archive_sha256 -ine $source.archive_sha256) {
+        Remove-Item -LiteralPath (Get-RepairArchivePath $previous.archive_sha256) -ErrorAction SilentlyContinue
+    }
+}
+
 try {
+    if ($VerifyPackage) {
+        Confirm-Package
+        exit 0
+    }
     if (-not $Elevated) {
         if ($InstallAction -eq 'Enroll') { throw 'Open enrollment from the Control Panel.' }
         $identity = Current-ProcessIdentity
@@ -133,7 +176,8 @@ try {
         if ([Windows.Forms.MessageBox]::Show($question, 'GPBB Harmoni setup', 'OKCancel') -ne 'OK') { return }
         $arguments = '-NoProfile -STA -ExecutionPolicy Bypass -File "{0}" -Elevated -InstallAction {1} -OperatorSid {2} -OperatorPid {3} -Started {4}' -f
             $installer, $InstallAction, $Sid.Value, $PID, $identity.started
-        $helper = Start-Process -FilePath $PowerShellPath -ArgumentList $arguments -Verb RunAs -Wait -PassThru
+        if ($Bundled) { $arguments += ' -Bundled' }
+        $helper = Start-Process -FilePath $PowerShellPath -ArgumentList $arguments -Verb RunAs -WindowStyle Hidden -Wait -PassThru
         if ($helper.ExitCode -ne 0) { throw 'The authorized setup did not finish. Review its error before trying again.' }
         $shortcuts = @(
             @{ path = (Join-Path $desktop 'Start Harmoni.lnk'); arguments = '-StartHosting' },
@@ -169,6 +213,10 @@ try {
     }
     $owner = Get-CimInstance Win32_Process -Filter "ProcessId=$OperatorPid" | Invoke-CimMethod -MethodName GetOwnerSid
     if ($owner.Sid -cne $OperatorSid -or $owner.ReturnValue -ne 0) { throw 'The requesting Windows sign-in changed.' }
+    $setupMutex = [Threading.Mutex]::new($false, 'Global\GpbbHarmoniWindowsSetup')
+    try { $ownsSetup = $setupMutex.WaitOne(0) }
+    catch [Threading.AbandonedMutexException] { $ownsSetup = $true }
+    if (-not $ownsSetup) { throw 'Another Harmoni setup is already running.' }
     Assert-Stopped
 
     if ($InstallAction -eq 'Enroll') {
@@ -201,17 +249,28 @@ try {
     }
 
     $repairReference = Join-Path $MachineRoot 'repair-source.json'
-    if ($package -ieq $program) {
-        if ($InstallAction -ne 'Repair') { throw 'Run Install Harmoni from the verified release package.' }
+    $installedSetup = $package -ieq $program
+    if ($installedSetup) {
+        if ($InstallAction -ne 'Repair') { throw 'Run the verified setup executable to install Harmoni.' }
         $source = Read-JsonFile $repairReference
-        if (-not $source -or -not (Test-Path -LiteralPath (Join-Path $source.path 'checksums.json'))) {
-            throw 'The original package is unavailable. Extract the verified release and start repair from that copy.'
+        $restoreMessage = 'The repair package is unavailable or has changed. Run the verified installer for this version with -InstallAction Repair.'
+        if ($source.archive_sha256) {
+            $cached = Get-RepairArchivePath $source.archive_sha256
+            if (-not [IO.File]::Exists($cached) -or (Get-FileHash -LiteralPath $cached).Hash -ine $source.archive_sha256) {
+                throw $restoreMessage
+            }
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $repairStage = Join-Path $MachineRoot ('repair-' + [Guid]::NewGuid().ToString('N'))
+            [IO.Compression.ZipFile]::ExtractToDirectory($cached, $repairStage)
+            $package = $repairStage
+        } else {
+            if (-not $source.path) { throw $restoreMessage }
+            $manifest = Join-Path $source.path 'checksums.json'
+            if (-not [IO.File]::Exists($manifest) -or (Get-FileHash -LiteralPath $manifest).Hash -ine $source.sha256) {
+                throw $restoreMessage
+            }
+            $package = [IO.Path]::GetFullPath($source.path)
         }
-        $manifest = Join-Path $source.path 'checksums.json'
-        if ((Get-FileHash -LiteralPath $manifest).Hash -ine $source.sha256) {
-            throw 'The original package changed. Extract a verified release and start repair from that copy.'
-        }
-        $package = [IO.Path]::GetFullPath($source.path)
     }
     Confirm-Package
     Set-FolderAccess $MachineRoot @("*$OperatorSid`:(OI)(CI)RX", '*S-1-5-19:(OI)(CI)RX')
@@ -251,12 +310,14 @@ try {
     $tokenPath = Join-Path $MachineRoot 'connector/token.txt'
     Install-Service 'GpbbHarmoniConnector' (Join-Path $program 'tools/cloudflared.exe') ('tunnel --no-autoupdate run --token-file "{0}"' -f $tokenPath)
     Install-Watchdog
-    Write-JsonFile $repairReference @{
-        path = $package
-        sha256 = (Get-FileHash -LiteralPath (Join-Path $package 'checksums.json')).Hash
-    }
+    if (-not $installedSetup) { Save-RepairSource $repairReference }
     exit 0
 } catch {
-    Message $_.Exception.Message
+    if ($VerifyPackage) { [Console]::Error.WriteLine($_.Exception.Message) }
+    else { Message $_.Exception.Message }
     exit 1
+} finally {
+    if ($repairStage) { Remove-Item -LiteralPath $repairStage -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($ownsSetup) { $setupMutex.ReleaseMutex() }
+    if ($setupMutex) { $setupMutex.Dispose() }
 }

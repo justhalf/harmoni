@@ -2,7 +2,9 @@
 
 Install from the approved release in a maintenance window. First record the current booth profile and test the rollback described in [Release and migration](releases-and-migration.md).
 
-1. Sign in to the intended AV profile and extract the Windows release package to a local directory. Run **Install Harmoni**. If Windows asks for authorization, a maintainer can approve it with their own administrative account. The shortcuts are created for the initiating AV profile, including a redirected Desktop.
+For a qualification build, open a successful run and download the `.exe` under **Artifacts**. [Windows package workflow](https://github.com/justhalf/harmoni/actions/workflows/windows-package.yml)
+
+1. Sign in to the intended AV profile and double-click **GPBB-Harmoni-Setup-…-win-x64.exe**. The installer unpacks its files and opens setup. If Windows asks for authorization, a maintainer can approve it with their own administrative account. The shortcuts are created for the initiating AV profile, including a redirected Desktop.
 2. Check **Start Harmoni** on the Desktop and **Harmoni Control Panel** on the Start menu. Open the latter for stopped setup. **Finish and open Control Panel** also opens the stopped panel.
 3. In Cloudflare, make sure two named maintainers have scoped access to the existing GPBB connector or its private vault entry. Confirm **I have set up the accounts** in **Maintenance → Replace Cloudflare tunnel token**. Paste the existing tunnel's connector token. **Saved** confirms local storage. Confirm the three public routes during a run to verify it.
 4. In **Maintenance → Set Harmoni access and recordings**, enter the Admin password, audience passphrase and Japan Soniox project key. **Check key** opens a short verification stream using synthetic silence. The same controls show and test the intended recording path. **Open recording folder in File Explorer** opens the displayed location.

@@ -19,7 +19,7 @@ function Read-JsonFile([string]$Path) {
 function Write-JsonFile([string]$Path, $Value) {
     $pending = "$Path.$PID.tmp"
     [IO.File]::WriteAllText($pending, ($Value | ConvertTo-Json -Depth 12), [Text.UTF8Encoding]::new($false))
-    if ([IO.File]::Exists($Path)) { [IO.File]::Replace($pending, $Path, $null) }
+    if ([IO.File]::Exists($Path)) { [IO.File]::Replace($pending, $Path, [NullString]::Value) }
     else { [IO.File]::Move($pending, $Path) }
 }
 
