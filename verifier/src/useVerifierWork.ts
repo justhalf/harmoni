@@ -15,6 +15,7 @@ function readDrafts(key: string): Record<string, Draft> {
 }
 
 interface PublishedCorrection { before: Passage; receipt: CorrectionReceipt; text: string }
+type ReviewFeedback = (message: string, succeeded: boolean) => void;
 
 export function useVerifierWork({ assignment, onAuthorizedPassage, onRevoked }: {
     assignment: Assignment;
@@ -32,6 +33,7 @@ export function useVerifierWork({ assignment, onAuthorizedPassage, onRevoked }: 
     const [notice, setNotice] = useState('');
     const [busy, setBusy] = useState(false);
     const inFlight = useRef(false);
+    const flagsRefresh = useRef(0);
     const editorialAttempt = useRef<{ payload: string; actionId: string } | undefined>(undefined);
 
     function clearDrafts() {
@@ -58,27 +60,33 @@ export function useVerifierWork({ assignment, onAuthorizedPassage, onRevoked }: 
         });
     }
 
-    async function refreshPrivate(withReports: boolean, signal?: AbortSignal) {
-        const calls = [
+    async function refreshPrivate(withReports: boolean, signal?: AbortSignal, withEditorial = true) {
+        const calls: Promise<void>[] = [];
+        if (withEditorial) calls.push(
             request<EditorialState>(`${root}/editorial`, { signal }).then((data) => {
                 if (!signal?.aborted) setEditorial(data);
             }),
-        ];
-        if (withReports) calls.push(request<{ cases: ReviewCase[] }>(`${root}/flags`, { signal }).then((data) => {
-            if (!signal?.aborted) {
-                setReports(data.cases);
-                setQueueMessage('');
-            }
-        }).catch((error: unknown) => {
-            if (!signal?.aborted) setQueueMessage('The review queue could not be refreshed.');
-            throw error;
-        }));
+        );
+        if (withReports) {
+            const generation = ++flagsRefresh.current;
+            calls.push(request<{ cases: ReviewCase[] }>(`${root}/flags`, { signal }).then((data) => {
+                if (!signal?.aborted && flagsRefresh.current === generation) {
+                    setReports(data.cases);
+                    setQueueMessage('');
+                }
+            }).catch((error: unknown) => {
+                if (!signal?.aborted && flagsRefresh.current === generation) {
+                    setQueueMessage('The review queue could not be refreshed.');
+                }
+                throw error;
+            }));
+        }
         const results = await Promise.allSettled(calls);
         if (signal?.aborted) return;
         if (results.some((result) => result.status === 'rejected' && isUnauthorized(result.reason))) onRevoked();
     }
 
-    async function run(operation: () => Promise<void>, failure: string) {
+    async function run(operation: () => Promise<void>, failure: string, feedback?: ReviewFeedback) {
         if (inFlight.current) return;
         inFlight.current = true;
         setBusy(true);
@@ -87,6 +95,7 @@ export function useVerifierWork({ assignment, onAuthorizedPassage, onRevoked }: 
             await operation();
         } catch (error) {
             if (isUnauthorized(error)) onRevoked();
+            else if (feedback) feedback(failure, false);
             else setNotice(failure);
         } finally {
             inFlight.current = false;
@@ -202,17 +211,19 @@ export function useVerifierWork({ assignment, onAuthorizedPassage, onRevoked }: 
         }, 'Flag not confirmed. Check the review queue before retrying.');
     }
 
-    function disposition(report: ReviewCase, state: 'resolved' | 'dismissed') {
+    function disposition(report: ReviewCase, state: 'resolved' | 'dismissed', feedback: ReviewFeedback) {
         void run(async () => {
             await mutation(`${root}/flags/${encodeURIComponent(report.case_id)}/disposition`, {
                 state, version: report.version, action_id: actionId(),
             });
+            flagsRefresh.current += 1;
+            setReports((current) => current.map((item) => item.case_id === report.case_id ? { ...item, state } : item));
+            feedback(state === 'resolved' ? 'Flag resolved.' : 'Flag dismissed.', true);
             await refreshPrivate(true);
-            setNotice(state === 'resolved' ? 'Flag resolved.' : 'Flag dismissed.');
-        }, 'The flag could not be updated. Reopen the queue to check its current status.');
+        }, 'The flag could not be updated. Reopen the queue to check its current status.', feedback);
     }
 
-    function decideSuggestion(suggestion: Suggestion, passage: Passage, decision: 'accept' | 'dismiss', inEditorial: boolean) {
+    function decideSuggestion(suggestion: Suggestion, passage: Passage, decision: 'accept' | 'dismiss', inEditorial: boolean, feedback?: ReviewFeedback) {
         void run(async () => {
             const active = inEditorial ? editorial?.draft : null;
             const payload = { action_id: actionId(), draft_id: active?.draft_id, base_revision: active?.revision };
@@ -223,7 +234,9 @@ export function useVerifierWork({ assignment, onAuthorizedPassage, onRevoked }: 
                     const draft = result.draft;
                     setEditorial((current) => ({ current_edition_id: null, suggestions: [], ...current, draft }));
                 }
-                setNotice(decision === 'dismiss' ? 'Suggestion dismissed.' : active ? 'Suggestion saved in the private draft.' : 'Suggestion accepted.');
+                const message = decision === 'dismiss' ? 'Suggestion dismissed.' : active ? 'Suggestion saved in the private draft.' : 'Suggestion accepted.';
+                if (feedback) feedback(message, true);
+                else setNotice(message);
             } catch (error) {
                 const current = conflictPassage(error);
                 if (!current) throw error;
@@ -232,7 +245,7 @@ export function useVerifierWork({ assignment, onAuthorizedPassage, onRevoked }: 
                 setNotice('The suggested revision is out of date. Compare it with the current wording before publishing.');
             }
             await refreshPrivate(true);
-        }, 'The suggestion was not updated. Refresh the queue and compare the current revision.');
+        }, 'The suggestion was not updated. Refresh the queue and compare the current revision.', feedback);
     }
 
     return { drafts, published, editorial, reports, queueMessage, notice, busy, clearDrafts, putDraft, discardDraft,

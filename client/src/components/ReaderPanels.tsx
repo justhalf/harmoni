@@ -91,8 +91,10 @@ function PreferenceOptions<T extends string>({ label, options, value, onChange }
                         type="button"
                         aria-pressed={value === option.value}
                         onClick={() => onChange(option.value)}
-                        className={`min-h-11 rounded-lg px-1 text-sm aria-pressed:bg-[var(--harmoni-primary)] aria-pressed:font-semibold aria-pressed:text-[var(--harmoni-on-primary)] ${focusRing}`}
-                    >{option.label}</button>
+                        className={`flex min-h-11 items-center justify-center gap-1 rounded-lg px-1 text-sm aria-pressed:bg-[var(--harmoni-primary)] aria-pressed:font-bold aria-pressed:text-[var(--harmoni-on-primary)] ${focusRing}`}
+                    >
+                        <span aria-hidden="true" className={value === option.value ? undefined : 'invisible'}>✓</span>{option.label}
+                    </button>
                 ))}
             </div>
         </fieldset>

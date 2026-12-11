@@ -482,7 +482,7 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
                             )}
                             {transcript.passages.map(passage => (
                                 <div key={passage.passage_id}>
-                                    {passage.gap && <p className="my-3 border-y border-[var(--harmoni-divider)] py-1 text-center text-xs text-[var(--harmoni-secondary)]">Caption connection interrupted</p>}
+                                    {passage.gap && <p className="my-3 border-y border-[var(--harmoni-divider)] py-1 text-center text-xs text-[var(--harmoni-secondary)]">Captions skipped some audio</p>}
                                     {passage.en && (
                                         <p data-passage={passage.passage_id} lang="en" className={`mb-3 ${textClass}`}>
                                             {passage.id ? (

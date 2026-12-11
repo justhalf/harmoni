@@ -14,8 +14,8 @@ class MeterSocket {
         MeterSocket.connections.push(this);
     }
 
-    deliverSilentAudio() {
-        this.onmessage?.(new MessageEvent('message', { data: new Int16Array(1).buffer }));
+    deliverSilentAudio(frames = 1) {
+        this.onmessage?.(new MessageEvent('message', { data: new Int16Array(frames).buffer }));
     }
 
     disconnect(code: number) {
@@ -23,12 +23,38 @@ class MeterSocket {
     }
 }
 
+class MeterSource {
+    onended: (() => void) | null = null;
+    connect = vi.fn();
+    disconnect = vi.fn();
+    start = vi.fn();
+    stop = vi.fn();
+}
+
 class MeterAudioContext {
-    state = 'suspended';
+    static instances: MeterAudioContext[] = [];
+    static initialState = 'suspended';
+    state = MeterAudioContext.initialState;
+    sampleRate = 48000;
+    currentTime = 20;
+    readonly sources: MeterSource[] = [];
     createGain = () => ({ gain: { value: 0 }, connect: vi.fn() });
     createAnalyser = () => ({ frequencyBinCount: 1, connect: vi.fn() });
     createChannelSplitter = () => ({ connect: vi.fn() });
+    createBuffer = vi.fn((_channels: number, frames: number, sampleRate: number) => ({
+        duration: frames / sampleRate,
+        getChannelData: () => new Float32Array(frames),
+    }));
+    createBufferSource = () => {
+        const source = new MeterSource();
+        this.sources.push(source);
+        return source;
+    };
     close = vi.fn();
+
+    constructor() {
+        MeterAudioContext.instances.push(this);
+    }
 }
 
 describe('Admin audio meter status', () => {
@@ -37,6 +63,8 @@ describe('Admin audio meter status', () => {
     beforeEach(() => {
         vi.useFakeTimers();
         MeterSocket.connections = [];
+        MeterAudioContext.instances = [];
+        MeterAudioContext.initialState = 'suspended';
         localStorage.clear();
         vi.stubGlobal('WebSocket', MeterSocket);
         vi.stubGlobal('AudioContext', MeterAudioContext);
@@ -100,6 +128,24 @@ describe('Admin audio meter status', () => {
         act(() => vi.advanceTimersByTime(10000));
         expect(fetch).toHaveBeenCalledTimes(1);
         expect(MeterSocket.connections).toHaveLength(1);
+    });
+
+    it('uses the PCM wire rate and discards queued monitor audio when the feed catches up', async () => {
+        MeterAudioContext.initialState = 'running';
+        const socket = renderMeter();
+        const context = MeterAudioContext.instances[0];
+        act(() => {
+            socket.onopen?.();
+            for (let i = 0; i < 128; i++) socket.deliverSilentAudio(1024);
+        });
+        expect(context.createBuffer).toHaveBeenLastCalledWith(1, 1024, 16000);
+        const queued = context.sources.filter(source => source.stop.mock.calls.length === 0);
+        expect(queued.length).toBeGreaterThan(0);
+        expect(queued.length).toBeLessThanOrEqual(3);
+        expect(queued[0].start).toHaveBeenCalledWith(context.currentTime);
+        await act(async () => { await socket.disconnect(1006); });
+        expect(queued.every(source => source.stop.mock.calls.length === 1)).toBe(true);
+        expect(context.sources.every(source => source.disconnect.mock.calls.length === 1)).toBe(true);
     });
 
     it('uses a refreshed access token and asks for sign-in if it is also rejected', async () => {

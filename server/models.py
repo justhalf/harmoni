@@ -26,6 +26,8 @@ def get_jwt_secret() -> str:
     return os.environ.get("HARMONI_JWT_SECRET") or secrets.token_urlsafe(48)
 
 logger = logging.getLogger("harmoni")
+BROWSER_SEND_TIMEOUT_SECONDS = 0.5
+BROWSER_CLOSE_TIMEOUT_SECONDS = 0.2
 
 class TranslationToken(BaseModel):
     """Represents a token mapped from Soniox output."""
@@ -63,6 +65,7 @@ class ActiveSession(BaseModel):
     # in the /health endpoint. If the gap exceeds 5 seconds, audio is considered dead.
     audio_last_received_ts: float = 0.0
     audio_signal: str = "unavailable"
+    audio_input_levels: tuple[float, ...] = Field(default=(), exclude=True)
     rehearsal_queue: asyncio.Queue[bytes] | None = Field(default=None, exclude=True)
     soniox_connected: bool = False
     soniox_activated: bool = False  # True only when admin explicitly enables translation
@@ -175,10 +178,10 @@ class ConnectionManager:
         # lock as live broadcast, so no packets can slip between those steps.
         async with self._caption_stream_lock:
             if session.current_service_id:
-                await websocket.close(code=1008, reason="Refresh Harmoni to follow this service.")
+                await self._close_browser(websocket, 1008, "Refresh Harmoni to follow this service.")
                 return False
             if not subscription.token or subscription.token != session.admin_token:
-                await websocket.close(code=1008, reason="Invalid session token.")
+                await self._close_browser(websocket, 1008, "Invalid session token.")
                 return False
             status = session.caption_status_message()
             history = None
@@ -188,18 +191,47 @@ class ConnectionManager:
                     subscription.caption_history_session,
                     subscription.caption_history_after,
                 )
-            await websocket.send_json(status)
-            if history is not None:
-                await websocket.send_json(history)
+            if not await self._send_to_browser(websocket, status):
+                return False
+            if history is not None and not await self._send_to_browser(websocket, history):
+                return False
             await self.connect(websocket, subscription.is_admin)
             return True
 
     async def connect_admin_captions(self, websocket: WebSocket, session: ActiveSession) -> None:
         async with self._caption_stream_lock:
             status = session.caption_status_message()
-            await websocket.send_json(status)
-            await websocket.send_json(self._caption_history.snapshot(status["session_started_at"], None, None))
+            history = self._caption_history.snapshot(status["session_started_at"], None, None)
+            if not await self._send_to_browser(websocket, status) or not await self._send_to_browser(websocket, history):
+                raise ConnectionError("The Admin caption socket closed during initial delivery.")
             await self.connect(websocket, is_admin=True)
+
+    @staticmethod
+    async def _close_browser(websocket: WebSocket, code: int, reason: str) -> None:
+        try:
+            async with asyncio.timeout(BROWSER_CLOSE_TIMEOUT_SECONDS):
+                await websocket.close(code=code, reason=reason)
+        except Exception:
+            pass
+
+    async def _send_to_browser(self, websocket: WebSocket, message: bytes | dict) -> bool:
+        try:
+            async with asyncio.timeout(BROWSER_SEND_TIMEOUT_SECONDS):
+                if isinstance(message, bytes):
+                    await websocket.send_bytes(message)
+                else:
+                    await websocket.send_json(message)
+            return True
+        except TimeoutError:
+            await self._close_browser(websocket, 1013, "Live connection stalled. Reconnect to catch up.")
+        except Exception:
+            pass
+        return False
+
+    async def _broadcast_to_browsers(self, connections: set[WebSocket], message: bytes | dict) -> None:
+        peers = tuple(connections)
+        results = await asyncio.gather(*(self._send_to_browser(peer, message) for peer in peers))
+        connections.difference_update(peer for peer, sent in zip(peers, results) if not sent)
 
     async def _broadcast_health_to_admins(self):
         message = {
@@ -207,13 +239,7 @@ class ConnectionManager:
             "active_clients": len(self.active_connections),
             "active_admins": len(self.admin_connections)
         }
-        dead_admins = set()
-        for connection in tuple(self.admin_connections):
-            try:
-                await connection.send_json(message)
-            except Exception:
-                dead_admins.add(connection)
-        self.admin_connections.difference_update(dead_admins)
+        await self._broadcast_to_browsers(self.admin_connections, message)
 
     async def connect(self, websocket: WebSocket, is_admin: bool = False):
         if is_admin:
@@ -251,16 +277,10 @@ class ConnectionManager:
         handler checks for code 1008 and suppresses auto-reconnect, instead clearing
         the session token and returning to the passphrase prompt. See Lesson #8.
         """
-        dead_connections = set()
-        for connection in tuple(self.active_connections):
-            try:
-                await connection.close(code=1008, reason="Token revoked")
-            except Exception:
-                pass
-            dead_connections.add(connection)
-            
-        self.active_connections.difference_update(dead_connections)
-        logger.info(f"Kicked {len(dead_connections)} clients. Active clients: {len(self.active_connections)}")
+        peers = tuple(self.active_connections)
+        await asyncio.gather(*(self._close_browser(peer, 1008, "Token revoked") for peer in peers))
+        self.active_connections.difference_update(peers)
+        logger.info("Kicked %d clients. Active clients: %d", len(peers), len(self.active_connections))
 
     async def broadcast(self, message: dict):
         """Send a JSON event to a stable snapshot of live caption sockets."""
@@ -268,26 +288,16 @@ class ConnectionManager:
             await self.caption_observer(message)
         if "tokens" in message:
             message = {**message, "tokens": [
-                {key: value for key, value in token.items() if key != "_audio_ranges"}
+                {key: value for key, value in token.items() if key not in {"_audio_ranges", "_audio_gap"}}
                 for token in message["tokens"]
             ]}
         async with self._caption_stream_lock:
             message = self._caption_history.observe(message)
-            for connections in (self.active_connections, self.admin_connections):
-                for connection in tuple(connections):
-                    try:
-                        await connection.send_json(message)
-                    except Exception:
-                        connections.discard(connection)
+            await asyncio.gather(
+                self._broadcast_to_browsers(self.active_connections, message),
+                self._broadcast_to_browsers(self.admin_connections, message),
+            )
 
     async def broadcast_audio(self, chunk: bytes):
         """Fan-out binary audio PCM chunk to all admin dashboard visualizers."""
-        dead_viz = set()
-        for connection in tuple(self.admin_viz_connections):
-            try:
-                await connection.send_bytes(chunk)
-            except Exception:
-                dead_viz.add(connection)
-                
-        for dead in dead_viz:
-            self.disconnect_viz(dead)
+        await self._broadcast_to_browsers(self.admin_viz_connections, chunk)

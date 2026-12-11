@@ -19,6 +19,8 @@ const SERVICE_STATUS: Record<CaptionState, string> = {
 };
 const WORD_BANK_NOUNS = ['ocean', 'coffee', 'mountain', 'river', 'sky', 'forest', 'island'];
 const WORD_BANK_ADJ = ['blue', 'morning', 'quiet', 'swift', 'deep', 'cool', 'bright'];
+const WORKSPACE_ACTION = `flex min-h-11 w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-sm font-semibold ${FOCUS}`;
+const WORKSPACE_EDGE = 'relative min-w-0 before:pointer-events-none before:absolute before:inset-y-0 before:-left-2 before:w-1 before:rounded-full data-[in-session=true]:before:bg-harmoni-focus';
 
 interface Device { index: number | string; name: string }
 interface HostInput {
@@ -69,6 +71,20 @@ function Masthead({ children }: { children?: ReactNode }) {
     </header>;
 }
 
+function WorkspaceButton({ children, current, inSession = false, onClick }: {
+    children: ReactNode; current: boolean; inSession?: boolean; onClick: () => void;
+}) {
+    const style = inSession
+        ? 'border-harmoni-primary bg-harmoni-primary text-harmoni-on-primary'
+        : current ? 'border-harmoni-border bg-harmoni-surface' : 'border-transparent hover:bg-harmoni-surface';
+    return <button type="button" aria-current={current ? 'page' : undefined} data-in-session={inSession}
+        className={`${WORKSPACE_ACTION} ${style}`} onClick={onClick}>
+        <span>{children}</span>
+        {inSession ? <span className="shrink-0 rounded border border-current px-1.5 py-0.5 text-xs">In session</span>
+            : current && <span aria-hidden="true">✓</span>}
+    </button>;
+}
+
 function useWakeLock() {
     const lock = useRef<WakeLockSentinel | null>(null);
     const wantsLock = useRef(false);
@@ -111,6 +127,7 @@ export default function AdminApp() {
     const [loginPending, setLoginPending] = useState(false);
     const [loginError, setLoginError] = useState('');
     const [desk, setDesk] = useState<Desk>(initialDesk);
+    const [rehearsalActive, setRehearsalActive] = useState(false);
     const [more, setMore] = useState(false);
     const morePanel = useRef<HTMLDivElement>(null);
     const moreTrigger = useRef<HTMLButtonElement>(null);
@@ -137,7 +154,9 @@ export default function AdminApp() {
     const [playing, setPlaying] = useState(false);
     const audioRef = useRef<HTMLAudioElement>(null);
     const [activePassphrase, setActivePassphrase] = useState('');
-    const [draftPassphrase, setDraftPassphrase] = useState('');
+    const [passphraseEdit, setPassphraseEdit] = useState<string | null>(null);
+    const draftPassphrase = passphraseEdit ?? activePassphrase;
+    const passphraseRequest = useRef(0);
     const [saving, setSaving] = useState(false);
     const [shareStatus, setShareStatus] = useState('');
     const refreshInFlight = useRef<Promise<string | null> | null>(null);
@@ -157,10 +176,12 @@ export default function AdminApp() {
         setReachable(null);
         setServices([]);
         setDesk(initialDesk());
+        setRehearsalActive(false);
         setMore(false);
         setConfirmation(null);
         setActivePassphrase('');
-        setDraftPassphrase('');
+        setPassphraseEdit(null);
+        passphraseRequest.current++;
         setLoginError(error);
         setShareStatus('');
         setCommandError('');
@@ -282,15 +303,16 @@ export default function AdminApp() {
         finally { setDevicesPending(false); }
     }, [requestAdmin]);
 
-    const loadPassphrase = useCallback(async () => {
+    const loadPassphrase = useCallback(async (): Promise<string | null> => {
+        const request = ++passphraseRequest.current;
         try {
             const response = await requestAdmin('/api/admin/token');
-            if (!response.ok) return;
+            if (!response.ok) return null;
             const data = await response.json();
-            if (typeof data.active_token !== 'string') return;
+            if (request !== passphraseRequest.current || typeof data.active_token !== 'string') return null;
             setActivePassphrase(data.active_token);
-            setDraftPassphrase(previous => previous || data.active_token);
-        } catch { /* The operator can retry when the server returns. */ }
+            return data.active_token;
+        } catch { return null; }
     }, [requestAdmin]);
 
     const signedIn = Boolean(token);
@@ -380,6 +402,7 @@ export default function AdminApp() {
         window.history.replaceState(window.history.state, '', url);
         setDesk(next);
         setMore(false);
+        if (next !== 'rehearsal') setRehearsalActive(false);
         if (next === 'audience') void loadPassphrase();
         if (next !== 'live') audioRef.current?.pause();
         requestAnimationFrame(() => {
@@ -496,15 +519,24 @@ export default function AdminApp() {
     };
 
     const applyPassphrase = async (value: string) => {
+        passphraseRequest.current++;
         setSaving(true);
         setShareStatus('');
         try {
             const response = await requestAdmin('/api/admin/token', json({ new_token: value }));
             if (!response.ok) throw new Error();
+            passphraseRequest.current++;
             setActivePassphrase(value);
-            setDraftPassphrase(value);
+            setPassphraseEdit(null);
             setShareStatus('Passphrase updated.');
-        } catch { setShareStatus('The passphrase change could not be confirmed. The last confirmed passphrase is shown.'); }
+        } catch {
+            if (await loadPassphrase() === value) {
+                setPassphraseEdit(null);
+                setShareStatus('Passphrase updated.');
+            } else {
+                setShareStatus('The passphrase change could not be confirmed. The last confirmed passphrase is shown.');
+            }
+        }
         finally { setSaving(false); }
     };
 
@@ -534,7 +566,8 @@ export default function AdminApp() {
     </div>;
 
     return <div className="min-h-[100dvh] bg-harmoni-shell text-harmoni-ivory">
-        <Masthead><span className="min-w-0 truncate text-xs opacity-90 sm:text-sm">{active ? `${activeName} · ${statusLabel}` : statusLabel}</span></Masthead>
+        <Masthead><span className="min-w-0 truncate text-xs opacity-90 sm:text-sm">{desk === 'rehearsal' && rehearsalActive
+            ? 'Private rehearsal · In session' : active ? `${activeName} · ${statusLabel}` : statusLabel}</span></Masthead>
         <main className="mx-auto max-w-[90rem] space-y-3 px-3 py-3 sm:px-5 lg:px-6">
             <div className={`${PANEL} flex flex-wrap items-end justify-between gap-2`}>
                 <div className="flex min-w-0 flex-wrap items-end gap-2 sm:gap-3">
@@ -552,17 +585,24 @@ export default function AdminApp() {
                         {retryEnd && !commandPending ? 'Retry finalizing' : commandPending || status?.service?.state === 'ending' ? 'Confirming…' : active ? 'End session' : 'Start session'}
                     </button>
                 </div>
-                <div ref={morePanel} className="relative shrink-0" onKeyDown={event => {
+                <div ref={morePanel} className="relative ml-auto shrink-0" onKeyDown={event => {
                     if (event.key === 'Escape' && more) { setMore(false); moreTrigger.current?.focus(); }
                 }}>
                     <button ref={moreTrigger} type="button" className={ACTION} aria-expanded={more} aria-controls={more ? 'admin-menu' : undefined} onClick={() => setMore(!more)}>More</button>
-                    {more && <nav id="admin-menu" aria-label="Admin workspace" className="absolute right-0 top-full z-20 mt-2 grid w-44 gap-1 rounded-lg border border-harmoni-border bg-harmoni-inset p-2 shadow-lg">
-                        <button type="button" className={ACTION} onClick={() => changeDesk('live')}>Live service</button>
-                        <button type="button" className={ACTION} onClick={() => changeDesk('rehearsal')}>Private rehearsal</button>
-                        <button type="button" className={ACTION} onClick={() => changeDesk('audience')}>Audience access</button>
-                        <button type="button" className={ACTION} onClick={() => changeDesk('verifiers')}>Verifiers</button>
-                        <a className={ACTION} href={VERIFIER_URL} target="_blank" rel="noreferrer">Open verifier</a>
-                        <button type="button" className={ACTION} onClick={signOut}>Log out</button>
+                    {more && <nav id="admin-menu" aria-label="Admin workspace" className="absolute right-0 top-full z-20 mt-2 grid max-h-[65dvh] w-64 max-w-[calc(100vw_-_2rem)] gap-2 overflow-y-auto rounded-lg border border-harmoni-border bg-harmoni-inset p-2 shadow-lg">
+                        <div role="group" aria-label="Service" className="grid gap-1">
+                            <p aria-hidden="true" className="px-3 text-xs font-bold text-harmoni-muted">Service</p>
+                            <WorkspaceButton current={desk === 'live'} inSession={active} onClick={() => changeDesk('live')}>Live service</WorkspaceButton>
+                            <WorkspaceButton current={desk === 'rehearsal'} inSession={rehearsalActive} onClick={() => changeDesk('rehearsal')}>Private rehearsal</WorkspaceButton>
+                        </div>
+                        <div role="group" aria-label="Dashboards" className="grid gap-1 border-t border-harmoni-divider pt-2">
+                            <p aria-hidden="true" className="px-3 text-xs font-bold text-harmoni-muted">Dashboards</p>
+                            <WorkspaceButton current={desk === 'audience'} onClick={() => changeDesk('audience')}>Client Dashboard</WorkspaceButton>
+                            <WorkspaceButton current={desk === 'verifiers'} onClick={() => changeDesk('verifiers')}>Verifiers Dashboard</WorkspaceButton>
+                        </div>
+                        <div role="group" aria-label="Account" className="border-t border-harmoni-divider pt-2">
+                            <button type="button" className={`${WORKSPACE_ACTION} border-transparent hover:bg-harmoni-surface`} onClick={signOut}>Log out</button>
+                        </div>
                     </nav>}
                 </div>
                 <div className="flex w-full flex-wrap gap-x-4 gap-y-1 text-xs">
@@ -573,7 +613,7 @@ export default function AdminApp() {
                 </div>
                 {commandError && <p role="alert" className="w-full text-sm text-harmoni-fault">{commandError}</p>}
             </div>
-            <div hidden={desk !== 'live'}>
+            <div hidden={desk !== 'live'} aria-label="Live service" role="region" className={WORKSPACE_EDGE} data-in-session={active}>
                 <div className="grid items-start gap-3 min-[700px]:grid-cols-[minmax(0,2fr)_minmax(14rem,1fr)]">
                     <LiveTranscription token={token} onAccessExpired={refresh} onEvent={handleCaptionEvent} visible={desk === 'live'} appearance={appearance} onAppearanceChange={updateAppearance}
                         snapshot={status ? { serviceId: status.service?.service_id, serviceName: status.service?.name, passages: status.passages, interim: status.interim, degraded: status.storage_pending || reachable === false } : undefined} />
@@ -630,8 +670,10 @@ export default function AdminApp() {
                     </aside>
                 </div>
             </div>
-            {desk !== 'live' && <div ref={contentHeading} tabIndex={-1} className={FOCUS}>
-                {desk === 'rehearsal' && <RehearsalDesk audioFiles={files} currentSample={sample} mixerName={currentDeviceName} mixerDisabled={input === -1 || Boolean(sample)}
+            {desk !== 'live' && <div ref={contentHeading} tabIndex={-1}
+                className={`${FOCUS} ${desk === 'rehearsal' ? WORKSPACE_EDGE : ''}`} data-in-session={desk === 'rehearsal' ? rehearsalActive : undefined}>
+                {desk === 'rehearsal' && <RehearsalDesk adminToken={token} audioFiles={files} currentSample={sample} mixerName={currentDeviceName} mixerDisabled={input === -1 || Boolean(sample)}
+                    onActiveChange={setRehearsalActive}
                     samplesLoading={devicesPending} sampleError={audioError} refreshSamples={() => void loadDevices()} activeService={active ? activeName : undefined}
                     appearance={appearance} onAppearanceChange={updateAppearance} getAccessToken={async () => {
                         const credential = await refresh();
@@ -641,7 +683,7 @@ export default function AdminApp() {
                 {desk === 'verifiers' && <VerifierAccess selectedServiceId={active ? status?.service?.service_id : preparedService?.service_id}
                     services={latestServices} verifierOrigin={VERIFIER_URL} request={requestAdmin} prepare={prepare} />}
                 {desk === 'audience' && <section aria-labelledby="audience-heading" className={`${PANEL} max-w-2xl`}>
-                    <h2 id="audience-heading" className="text-xl font-bold">Audience access</h2>
+                    <h2 id="audience-heading" className="text-xl font-bold">Client Dashboard</h2>
                     <div className="mt-3 flex flex-wrap gap-2">
                         <a href={AUDIENCE_URL} target="_blank" rel="noreferrer" className={ACTION}>Open audience view</a>
                         <button type="button" onClick={() => void copy(AUDIENCE_URL, 'Audience link')} className={ACTION}>Copy link</button>
@@ -660,13 +702,13 @@ export default function AdminApp() {
                             event.preventDefault();
                             if (draftPassphrase.trim() && draftPassphrase.trim() !== activePassphrase) setConfirmation({ kind: 'passphrase', value: draftPassphrase.trim() });
                         }}>
-                            <p className="text-sm text-harmoni-muted">Applying a new passphrase disconnects current listeners.</p>
+                            <p className="text-sm text-harmoni-muted">The booth keeps this passphrase for future services. Applying a new one disconnects current listeners.</p>
                             <label className="grid gap-1 text-sm font-semibold">New passphrase<input className={FIELD} spellCheck={false} autoComplete="off" autoCapitalize="none" disabled={!reachable || saving}
-                                value={draftPassphrase} onChange={event => setDraftPassphrase(event.target.value)} /></label>
+                                value={draftPassphrase} onChange={event => setPassphraseEdit(event.target.value)} /></label>
                             <div className="flex gap-2">
                                 <button type="button" className={ACTION} disabled={!reachable || saving} onClick={() => {
                                     const choose = (bank: string[]) => bank[Math.floor(Math.random() * bank.length)];
-                                    setDraftPassphrase(`${choose(WORD_BANK_ADJ)}-${choose(WORD_BANK_NOUNS)}-${Math.floor(Math.random() * 99) + 1}`);
+                                    setPassphraseEdit(`${choose(WORD_BANK_ADJ)}-${choose(WORD_BANK_NOUNS)}-${Math.floor(Math.random() * 99) + 1}`);
                                 }}>Generate</button>
                                 <button type="submit" className={PRIMARY} disabled={!reachable || saving || !draftPassphrase.trim() || draftPassphrase.trim() === activePassphrase}>{saving ? 'Applying…' : 'Apply'}</button>
                             </div>

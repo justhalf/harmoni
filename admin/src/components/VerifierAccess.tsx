@@ -493,7 +493,8 @@ export default function VerifierAccess({ services, selectedServiceId, verifierOr
 
     return <section aria-labelledby="verifier-access-heading" className="grid items-start gap-4 min-[700px]:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
         <div className={PANEL}>
-            <h2 id="verifier-access-heading" className="text-xl font-bold">Verifier access</h2>
+            <h2 id="verifier-access-heading" className="text-xl font-bold">Verifiers Dashboard</h2>
+            <a className={`${ACTION} mt-3`} href={origin} target="_blank" rel="noreferrer">Open verifier view</a>
             <label className="mt-3 grid gap-1 text-sm font-semibold">Service
                 <select aria-label="Verifier service" value={serviceId} className={FIELD} disabled={busy} onChange={event => changeService(event.target.value)}>
                     <option value="">Choose a service</option>

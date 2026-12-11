@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type RefObject } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { changedFields, formatPosition, languageLabels, languages, passagePath, type Bilingual, type Correction, type Passage, type ReviewCase, type Suggestion } from './api';
 import { field, primary, quiet, secondary } from './ui';
 import { wordDiff } from './wordDiff';
@@ -131,6 +131,7 @@ function ClipPlayer({ serviceId, passage, onEdit, onFlag, allowFlag, editing }: 
 
 interface Props {
     serviceId: string;
+    inline: boolean;
     passage: Passage;
     liveText?: Passage;
     draft?: Draft;
@@ -162,7 +163,7 @@ interface Props {
     onUndo: () => void;
 }
 
-export default function PassageEditor({ serviceId, passage, liveText, draft, ready, livePaused, canWrite, canAdjudicate, editorial, editorialRevision, busy, panel, notice, report, suggestion, receipt, undoAvailable, backToLive, onClose, onEdit, onUpdate, onReconcileReport, onReapply, onDiscard, onSave, onFlag, onDisposition, onUseSuggestion, onNextReport, onUndo }: Props) {
+export default function PassageEditor({ serviceId, inline, passage, liveText, draft, ready, livePaused, canWrite, canAdjudicate, editorial, editorialRevision, busy, panel, notice, report, suggestion, receipt, undoAvailable, backToLive, onClose, onEdit, onUpdate, onReconcileReport, onReapply, onDiscard, onSave, onFlag, onDisposition, onUseSuggestion, onNextReport, onUndo }: Props) {
     const title = useId();
     const draftChanges = draft && changedFields(draft.base, draft.edited);
     const dirty = Boolean(draftChanges?.id !== undefined || draftChanges?.en !== undefined);
@@ -174,7 +175,33 @@ export default function PassageEditor({ serviceId, passage, liveText, draft, rea
         ? draft?.caseTarget ? 'Save private draft and resolve flag' : 'Save private draft'
         : draft?.caseTarget ? 'Publish and resolve flag' : 'Publish correction';
 
+    const firstField = useRef<HTMLTextAreaElement>(null);
+    const focusEditOnMount = useRef(false);
+    const isEditing = Boolean(draft);
+
+    function focusEditor() {
+        const node = firstField.current;
+        node?.focus({ preventScroll: true });
+        node?.scrollIntoView?.({ block: 'nearest' });
+    }
+
+    function revealEditor(edit: () => void) {
+        if (inline) {
+            if (firstField.current) focusEditor();
+            else focusEditOnMount.current = true;
+        }
+        edit();
+    }
+
+    useLayoutEffect(() => {
+        if (isEditing && focusEditOnMount.current) {
+            focusEditOnMount.current = false;
+            focusEditor();
+        }
+    }, [isEditing]);
+
     useEffect(() => {
+        if (inline) return;
         const viewport = window.visualViewport;
         const node = panel.current;
         if (!viewport || !node) return;
@@ -190,10 +217,39 @@ export default function PassageEditor({ serviceId, passage, liveText, draft, rea
             viewport.removeEventListener('resize', resize);
             viewport.removeEventListener('scroll', resize);
         };
-    }, [panel]);
+    }, [inline, panel]);
 
-    return <aside ref={panel} tabIndex={-1} aria-labelledby={title}
-        className="fixed inset-x-0 bottom-[var(--verifier-keyboard,0px)] z-20 flex max-h-[min(calc(var(--verifier-visible-height,100dvh)*.78),42rem)] min-w-0 flex-col rounded-t-xl border border-[var(--harmoni-boundary)] bg-[var(--harmoni-field)] shadow-xl lg:sticky lg:bottom-auto lg:top-16 lg:max-h-[calc(100dvh-5rem)] lg:self-start lg:rounded-lg">
+    const fields = draft && <div className="grid min-w-0 gap-3">
+        {changedReport && !draft.pending && <section className="grid gap-2 rounded-md border border-[var(--harmoni-boundary)] p-3">
+            <p role="status" className="text-sm">The flag changed while you were editing. Your draft is still here.</p>
+            <div className="flex flex-wrap gap-2">
+                {report && <button className={secondary} type="button" disabled={busy} onClick={() => onReconcileReport(true)}>Use current flag version</button>}
+                <button className={secondary} type="button" disabled={busy} onClick={() => onReconcileReport(false)}>Continue without flag resolution</button>
+            </div>
+        </section>}
+        {changedSinceDraft && <section className="grid gap-2 rounded-md border border-[var(--harmoni-boundary)] p-3">
+            <p className="font-semibold" role="status">{editorial ? 'The private draft changed. Your edit is still here.' : 'A newer revision is published. Your draft is still here.'}</p>
+            <p className="text-sm">Current revision {passage.revision}</p>
+            <BilingualText text={passage} labelled />
+            <button className={`${secondary} justify-self-start`} type="button" disabled={busy || Boolean(draft.pending)} onClick={onReapply}>{editorial ? 'Reapply changed fields to the current draft' : `Reapply changed fields to revision ${passage.revision}`}</button>
+        </section>}
+        {languages.map((language) => <div key={language} className="grid gap-1">
+            <label className="flex flex-wrap items-center justify-between gap-1">
+                <span className="font-semibold">{languageLabels[language]} ({language.toUpperCase()})</span>
+                <span className="text-xs text-[var(--harmoni-secondary)]">{draftChanges?.[language] === undefined ? 'Unchanged' : 'Changed'}</span>
+                <textarea ref={language === 'id' ? firstField : undefined} className={field} rows={3} lang={language} disabled={Boolean(draft.pending) || busy}
+                    aria-label={`${languageLabels[language]} (${language.toUpperCase()})`} value={draft.edited[language]}
+                    onChange={(event) => onUpdate({ ...draft, edited: { ...draft.edited, [language]: event.target.value } })} />
+            </label>
+            {draftChanges?.[language] !== undefined && <Diff language={language} before={draft.base[language]} after={draft.edited[language]} />}
+        </div>)}
+    </div>;
+    const placement = inline
+        ? 'rounded-lg'
+        : 'fixed inset-x-0 bottom-[var(--verifier-keyboard,0px)] z-20 max-h-[min(calc(var(--verifier-visible-height,100dvh)*.78),42rem)] rounded-t-xl shadow-xl lg:static lg:max-h-full lg:self-start lg:rounded-lg';
+
+    return <aside ref={panel} id="verifier-passage-editor" tabIndex={-1} aria-labelledby={title}
+        className={`flex min-w-0 flex-col border border-[var(--harmoni-boundary)] bg-[var(--harmoni-field)] ${placement}`}>
         <div className="flex items-center justify-between gap-2 border-b border-[var(--harmoni-divider)] px-3">
             <h2 className="font-semibold" id={title}>{titleText} <span className="text-sm font-normal text-[var(--harmoni-secondary)]">· {formatPosition(passage.start_ms)}</span></h2>
             <div className="flex flex-wrap justify-end">
@@ -201,13 +257,14 @@ export default function PassageEditor({ serviceId, passage, liveText, draft, rea
                 <button className={quiet} type="button" onClick={onClose} aria-label="Close selected passage">Close</button>
             </div>
         </div>
-        <div className="grid min-h-0 gap-3 overflow-y-auto overscroll-contain p-3">
+        <div className={`grid min-h-0 gap-3 p-3 ${inline ? '' : 'overflow-y-auto overscroll-contain'}`}>
+            {inline && fields}
             {!draft && <BilingualText text={passage} labelled />}
             {liveText && (liveText.id !== passage.id || liveText.en !== passage.en) && <details className="grid gap-1 text-sm">
                 <summary className="min-h-11 cursor-pointer content-center font-semibold">Live wording before private review</summary>
                 <BilingualText text={liveText} labelled />
             </details>}
-            <ClipPlayer serviceId={serviceId} passage={passage} onEdit={onEdit} onFlag={onFlag}
+            <ClipPlayer serviceId={serviceId} passage={passage} onEdit={() => revealEditor(onEdit)} onFlag={onFlag}
                 allowFlag={canWrite && !busy && !editorial} editing={Boolean(draft)} />
             {report && <section className="grid gap-2 rounded-md border border-[var(--harmoni-divider)] p-3" aria-label="Private flag details">
                 <h3 className="font-semibold">{report.source === 'audience' ? 'Audience flag' : 'Verifier flag'}</h3>
@@ -246,35 +303,11 @@ export default function PassageEditor({ serviceId, passage, liveText, draft, rea
                 <div className="flex flex-wrap gap-2">
                     <button className={primary} type="button" disabled={!canWrite || busy || suggestion.base_revision !== passage.revision}
                         onClick={() => onUseSuggestion(true)}>{editorial ? 'Accept into private draft' : 'Accept and publish'}</button>
-                    <button className={secondary} type="button" disabled={busy} onClick={() => onUseSuggestion(false)}>Edit first</button>
+                    <button className={secondary} type="button" disabled={busy} onClick={() => revealEditor(() => onUseSuggestion(false))}>Edit first</button>
                     <button className={secondary} type="button" disabled={!canAdjudicate || busy} onClick={() => onDisposition('dismissed')}>Dismiss suggestion</button>
                 </div>
             </section>}
-            {draft && <>
-                {changedReport && !draft.pending && <section className="grid gap-2 rounded-md border border-[var(--harmoni-boundary)] p-3">
-                    <p role="status" className="text-sm">The flag changed while you were editing. Your draft is still here.</p>
-                    <div className="flex flex-wrap gap-2">
-                        {report && <button className={secondary} type="button" disabled={busy} onClick={() => onReconcileReport(true)}>Use current flag version</button>}
-                        <button className={secondary} type="button" disabled={busy} onClick={() => onReconcileReport(false)}>Continue without flag resolution</button>
-                    </div>
-                </section>}
-                {changedSinceDraft && <section className="grid gap-2 rounded-md border border-[var(--harmoni-boundary)] p-3">
-                    <p className="font-semibold" role="status">{editorial ? 'The private draft changed. Your edit is still here.' : 'A newer revision is published. Your draft is still here.'}</p>
-                    <p className="text-sm">Current revision {passage.revision}</p>
-                    <BilingualText text={passage} labelled />
-                    <button className={`${secondary} justify-self-start`} type="button" disabled={busy || Boolean(draft.pending)} onClick={onReapply}>{editorial ? 'Reapply changed fields to the current draft' : `Reapply changed fields to revision ${passage.revision}`}</button>
-                </section>}
-                {languages.map((language) => <div key={language} className="grid gap-1">
-                    <label className="flex flex-wrap items-center justify-between gap-1">
-                        <span className="font-semibold">{languageLabels[language]} ({language.toUpperCase()})</span>
-                        <span className="text-xs text-[var(--harmoni-secondary)]">{draftChanges?.[language] === undefined ? 'Unchanged' : 'Changed'}</span>
-                        <textarea className={field} rows={3} lang={language} disabled={Boolean(draft.pending) || busy}
-                            aria-label={`${languageLabels[language]} (${language.toUpperCase()})`} value={draft.edited[language]}
-                            onChange={(event) => onUpdate({ ...draft, edited: { ...draft.edited, [language]: event.target.value } })} />
-                    </label>
-                    {draftChanges?.[language] !== undefined && <Diff language={language} before={draft.base[language]} after={draft.edited[language]} />}
-                </div>)}
-            </>}
+            {!inline && fields}
             {receipt && <div className="flex flex-wrap items-center gap-2" role="status">
                 <span>{receipt}</span>
                 {undoAvailable && <button className={secondary} type="button" disabled={!canWrite || busy} onClick={onUndo}>Undo</button>}

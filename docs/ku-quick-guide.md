@@ -1,9 +1,9 @@
 # KU quick guide
 
 1. Sign in to the booth AV profile and open **Start Harmoni**. Wait for **Check KU audio input** and open the Harmoni Admin dashboard if it has not already opened.
-2. Sign in to Admin. Check that **Audio input level** moves when someone speaks through the intended mixer feed. Try a **Private rehearsal** with the live input or an approved sample recording. Check both languages and end the rehearsal.
+2. Sign in to Admin. Check that **Audio input level** moves when someone speaks through the intended mixer feed. Open **More → Private rehearsal** and select the mixer or an approved sample recording. The **Private audio input level** moves before you start. Choose **Start rehearsal** to check both languages, then end the rehearsal.
 3. Select the actual service and choose **Start session**. On a separate phone open the audience URL with its passphrase. Confirm that English appears and that tapping it shows the Indonesian.
-4. Share the audience address and passphrase with attendees. Open **More → Verifiers**, select the service and the person, and issue the verifier invitation. Privately share its link, show its QR, or read out its manual code. Tell the verifier the **Accept invitation by** deadline.
+4. Open **More → Client Dashboard** and copy the audience address and current passphrase. The booth keeps this passphrase for next week, including after a restart. In **More → Verifiers Dashboard**, select the service and person, then issue the invitation. Privately share its link, QR or manual code and the **Accept invitation by** deadline.
 5. Choose **End session** when the named service ends. Confirm its name, then check the recording result. Closing Admin or the Control Panel leaves hosting running.
 6. At **Between services**, open Admin and start KU2 when it actually begins. For a KU1-only day choose **Finish after KU1**, then **Skip KU2 and finish**. Choose **Keep hosting** to cancel.
 7. After the last service choose **Stop Harmoni**. Wait for **Safe to shut down**. If recording needs recovery, keep the PC on. A hosted receipt is shown separately from the local recording.

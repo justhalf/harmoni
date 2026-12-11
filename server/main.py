@@ -35,6 +35,7 @@ import pyaudio
 from uvicorn.logging import DefaultFormatter
 
 from models import ActiveSession, CaptionSubscription, ConnectionManager
+from audio_buffer import LiveAudioBuffer
 from audio_ingest import RATE, audio_ingest_task
 from audio_samples import audio_sample_path, list_audio_samples, open_audio_sample
 from hosted_api import load_producer_grants, make_hosted_router
@@ -45,7 +46,13 @@ from invitation_authority import (
 )
 from live_passages import LivePassages
 from recording import passage_clip, recording_root, recording_status, recover_recordings
-from rehearsal import PrivateRehearsalRequest, RehearsalRequest, run_private_rehearsal, stop_rehearsal_for_live_start
+from rehearsal import (
+    PrivateRehearsalRequest,
+    RehearsalRequest,
+    run_private_rehearsal,
+    run_rehearsal_meter,
+    stop_rehearsal_for_live_start,
+)
 from service_store import DomainError
 from service_api import check_write_origin, make_service_router, same_origin, verifier_identity, viewer_identity
 from soniox_client import soniox_translation_task
@@ -104,9 +111,8 @@ async def lifespan(app: FastAPI):
     app.state.recovery_task = recovery_task
     cutoff = asyncio.create_task(close_at_cutoff())
     manager.caption_observer = observe_live_captions
-    # Queue A: Soniox translation. maxsize=100 provides ~6 seconds of buffering
-    # at 16kHz with 1024-sample chunks.
-    app.state.audio_queue_a = asyncio.Queue(maxsize=100)
+    # The provider discards frames that exceed the live latency budget.
+    app.state.audio_queue_a = LiveAudioBuffer()
     # Queue B: Admin visualizer. maxsize=1 ensures only the latest frame is buffered,
     # providing zero-latency visualization. See Lesson #2.
     app.state.audio_queue_b = asyncio.Queue(maxsize=1)
@@ -137,11 +143,11 @@ async def lifespan(app: FastAPI):
             await asyncio.gather(app.state.audio_viz_task, return_exceptions=True)
 
 manager = ConnectionManager()
-session_state = ActiveSession(admin_token=os.getenv("HARMONI_AUDIENCE_PASSPHRASE", ""))
 service_controls_lock = asyncio.Lock()
 store = BoothServiceStore(DATA_DIR / "harmoni.sqlite3", **invitation_key_settings())
 archive_maintenance_origin = os.getenv("HARMONI_ARCHIVE_MAINTENANCE_URL")
 store.archive_enabled = bool(os.getenv("HARMONI_ARCHIVE_URL") or archive_maintenance_origin)
+session_state = ActiveSession(admin_token=store.booth_passphrase(os.getenv("HARMONI_AUDIENCE_PASSPHRASE")))
 hosted_store = HostedStore(store)
 archive_transfer = ArchiveTransfer(hosted_store)
 invitation_authority = HostedInvitationAuthority(
@@ -163,6 +169,7 @@ async def audio_viz_broadcaster_task(audio_queue_b: asyncio.Queue, manager: Conn
     while True:
         try:
             chunk = await audio_queue_b.get()
+            audio_queue_b.task_done()
             if manager.admin_viz_connections:
                 await manager.broadcast_audio(chunk)
         except asyncio.CancelledError:
@@ -365,8 +372,12 @@ async def stop_soniox_task(*, graceful: bool = False) -> None:
 
 
 def _empty_queue(queue: asyncio.Queue) -> None:
+    if isinstance(queue, LiveAudioBuffer):
+        queue.reset()
+        return
     while not queue.empty():
         queue.get_nowait()
+        queue.task_done()
 
 
 async def stop_audio_ingest() -> None:
@@ -518,13 +529,11 @@ async def update_token(req: TokenUpdateReq):
     if not new_passphrase or len(new_passphrase) > 128:
         raise HTTPException(422, "Enter an audience passphrase of up to 128 characters.")
     if new_passphrase != session_state.admin_token:
-        previous = session_state.admin_token
-        session_state.admin_token = new_passphrase
         try:
-            await asyncio.to_thread(store.revoke_readers)
-        except sqlite3.Error as error:
-            session_state.admin_token = previous
+            await asyncio.to_thread(store.set_booth_passphrase, new_passphrase)
+        except (OSError, sqlite3.Error) as error:
             raise HTTPException(503, "Could not save audience access. The prior passphrase still works.") from error
+        session_state.admin_token = new_passphrase
         await manager.kick_unauthorized()
         for websocket in tuple(durable_sockets):
             await close_socket(websocket, 1008, "Audience passphrase changed.")
@@ -681,10 +690,10 @@ async def update_audio_device(req: AudioDeviceUpdateReq):
     session_state.audio_device_channels = channels
     session_state.audio_device_framerate = rate
     session_state.audio_last_received_ts = 0.0
+    session_state.audio_input_levels = ()
     session_state.stop_audio_ingest = False
     for queue in (app.state.audio_queue_a, app.state.audio_queue_b):
-        while not queue.empty():
-            queue.get_nowait()
+        _empty_queue(queue)
 
     app.state.audio_ingest_task = asyncio.create_task(
         audio_ingest_task(app.state.audio_queue_a, app.state.audio_queue_b, session_state, sample)
@@ -718,6 +727,7 @@ async def receive_admin_auth(websocket: WebSocket, token: str) -> str:
 @app.websocket("/ws/admin/rehearsal")
 async def admin_rehearsal(websocket: WebSocket) -> None:
     await websocket.accept()
+    meter_only = False
     try:
         auth_data = await asyncio.wait_for(websocket.receive_json(), timeout=5.0)
         versioned = "source" in auth_data
@@ -725,6 +735,7 @@ async def admin_rehearsal(websocket: WebSocket) -> None:
             request = PrivateRehearsalRequest.model_validate(auth_data)
             await receive_admin_auth(websocket, request.access_token)
             filename = request.source.sample_id if request.source.type == "file" else None
+            meter_only = request.meter_only
         else:
             legacy = RehearsalRequest.model_validate(auth_data)
             await receive_admin_auth(websocket, legacy.token)
@@ -739,6 +750,9 @@ async def admin_rehearsal(websocket: WebSocket) -> None:
         if getattr(app.state, "hosting_draining", False):
             await websocket.send_json({"type": "error", "detail": "The booth is finishing."})
             await close_socket(websocket, 1008)
+            return
+        if meter_only:
+            await run_rehearsal_meter(websocket, filename, session_state)
             return
         await run_private_rehearsal(
             websocket, filename, session=session_state, versioned=versioned,
@@ -1131,7 +1145,7 @@ async def command_receipt(command_id: str) -> dict:
 
 
 app.include_router(make_service_router(
-    store, verify_admin, lambda: session_state.admin_token, lambda: RUN_ID,
+    store, verify_admin, None, lambda: RUN_ID,
     clip_provider=lookup_clip, resolve_suggestion=hosted_store.resolve_live_suggestion,
     invitation_authority=invitation_authority.request, verifier_base_url=verifier_origin,
 ))

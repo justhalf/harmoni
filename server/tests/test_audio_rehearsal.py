@@ -6,11 +6,14 @@ import shutil
 import subprocess
 import wave
 
+import numpy as np
 import pytest
+import soxr
 
 import audio_samples
 import recording
-from audio_ingest import audio_ingest_task
+from audio_buffer import LiveAudioBuffer
+from audio_ingest import _resample_for_viz, audio_ingest_task
 from models import ActiveSession
 
 
@@ -29,16 +32,26 @@ async def test_wav_samples_are_sent_as_signed_16_bit_pcm(
 ) -> None:
     monkeypatch.setattr(audio_samples, "AUDIO_SAMPLES_DIR", tmp_path)
     write_sample(tmp_path / "sermon.wav", sample_width, source)
-    session = ActiveSession(audio_device_index="file:sermon.wav")
-    captions, visualizer = asyncio.Queue(), asyncio.Queue()
+    session = ActiveSession(audio_device_index="file:sermon.wav", soniox_activated=True)
+    captions, visualizer = LiveAudioBuffer(), asyncio.Queue()
     ingest = asyncio.create_task(audio_ingest_task(captions, visualizer, session))
     try:
         expected = b"\x00\x80\x00\x00\x00\x7f"
-        assert await asyncio.wait_for(captions.get(), 2) == expected
+        assert (await asyncio.wait_for(captions.get(), 2)).pcm == expected
         assert await asyncio.wait_for(visualizer.get(), 2) == expected
     finally:
         session.stop_audio_ingest = True
         await asyncio.wait_for(ingest, 2)
+
+
+def test_meter_resampling_keeps_one_clock_across_stereo_packets() -> None:
+    input_rate, output_rate, channels = 44100, 16000, 2
+    frame_count, packets = 1024, 441
+    pcm = b"\x00\x00" * frame_count * channels
+    stream = soxr.ResampleStream(input_rate, output_rate, channels, dtype="float32")
+    emitted = sum(len(_resample_for_viz(pcm, channels, stream)) for _ in range(packets)) // (channels * 2)
+    tail = len(stream.resample_chunk(np.empty((0, channels), dtype=np.float32), last=True))
+    assert emitted + tail == frame_count * packets * output_rate // input_rate
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="MP3 sample playback requires optional FFmpeg")

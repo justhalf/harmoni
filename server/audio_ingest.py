@@ -10,9 +10,8 @@ Key design decisions (see lessons.md):
   - Multi-channel passthrough (Lesson #4): Instead of downmixing stereo to mono with
     audioop (removed in Python 3.13), the raw multi-channel PCM is passed through to
     Soniox, which natively supports num_channels > 1 in RealtimeSTTConfig.
-  - Drop-oldest queueing (Lesson #2): Both queues use a try/put_nowait pattern that pops
-    the oldest chunk on QueueFull instead of blocking. This ensures Queue A (Soniox)
-    is never starved by Queue B (visualizer) backpressure.
+  - Drop-oldest queueing (Lesson #2): the live audio buffer and visualizer keep
+    recent frames without blocking capture. Recording precedes provider queueing.
 """
 import asyncio
 import logging
@@ -22,7 +21,8 @@ import numpy as np
 import pyaudio
 import soxr
 
-from audio_samples import AudioSample, as_pcm16, open_audio_sample
+from audio_samples import AudioSample, as_pcm16, audio_peaks, open_audio_sample
+from audio_buffer import LiveAudioBuffer
 from models import ActiveSession
 
 
@@ -33,15 +33,12 @@ FORMAT = pyaudio.paInt16
 RATE = 16000
 
 
-def _resample_for_viz(data: bytes, channels: int, sample_rate: int, *, downmix: bool = True) -> bytes:
-    """Match the meter's 16 kHz clock, retaining real microphone channels."""
+def _resample_for_viz(data: bytes, channels: int, resampler: soxr.ResampleStream) -> bytes:
+    """Follow one 16 kHz clock across packet boundaries, retaining input channels."""
     audio = np.frombuffer(data, dtype="<i2").astype(np.float32)
     if channels > 1:
         audio = audio.reshape(-1, channels)
-        if downmix:
-            audio = audio.mean(axis=1)
-    if sample_rate != RATE:
-        audio = soxr.resample(audio, sample_rate, RATE)
+    audio = resampler.resample_chunk(audio)
     return np.clip(audio, -32768, 32767).astype("<i2").tobytes()
 
 
@@ -59,7 +56,7 @@ def _matching_input(portaudio: pyaudio.PyAudio, session: ActiveSession) -> int:
 
 
 async def audio_ingest_task(
-    queue_a: asyncio.Queue[bytes],
+    queue_a: LiveAudioBuffer,
     queue_b: asyncio.Queue[bytes],
     session: ActiveSession,
     sample: AudioSample | None = None,
@@ -73,7 +70,7 @@ async def audio_ingest_task(
 
 
 async def _ingest(
-    queue_a: asyncio.Queue[bytes],
+    queue_a: LiveAudioBuffer,
     queue_b: asyncio.Queue[bytes],
     session: ActiveSession,
     sample: AudioSample | None,
@@ -115,6 +112,7 @@ async def _ingest(
             channels = session.audio_device_channels
             logger.info("Audio input started (%s channels at %s Hz).", channels, rate)
 
+        resampler = soxr.ResampleStream(rate, RATE, channels, dtype="float32") if not disabled and rate != RATE else None
         while not session.stop_audio_ingest:
             if disabled:
                 await asyncio.sleep(0.1)
@@ -128,10 +126,6 @@ async def _ingest(
                 if not source_data:
                     raise ValueError("The audio sample contains no frames.")
                 data = as_pcm16(source_data, sample_width)
-                if rate != RATE or channels > 1:
-                    visualization = await asyncio.to_thread(_resample_for_viz, data, channels, rate)
-                else:
-                    visualization = data
 
                 # Keep the recording on a real-time clock, including at the loop boundary.
                 remaining = next_chunk_time - time.perf_counter()
@@ -141,36 +135,40 @@ async def _ingest(
             else:
                 # Leave C-level stream.read to finish when stop_audio_ingest changes.
                 data = await asyncio.to_thread(microphone.read, CHUNK, exception_on_overflow=False)
-                visualization = (
-                    await asyncio.to_thread(_resample_for_viz, data, channels, rate, downmix=False)
-                    if rate != RATE else data
-                )
 
             if session.stop_audio_ingest:
                 break
 
+            captured_at = time.monotonic()
             session.audio_last_received_ts = time.time()
-            samples = np.frombuffer(data, dtype="<i2")
-            session.audio_signal = "moving" if samples.size and np.max(np.abs(samples.astype(np.int32))) > 250 else "quiet"
+            recorded = session.record_audio(data, session.audio_last_received_ts)
+            if session.soniox_activated and not session.production_input_paused:
+                queue_a.offer(recorded, captured_at)
+
+            peaks = audio_peaks(data, channels)
+            session.audio_input_levels = peaks
+            session.audio_signal = "moving" if max(peaks, default=0.0) > 250 / 32768 else "quiet"
             rehearsal_queue = session.rehearsal_queue
             if rehearsal_queue is not None:
                 if rehearsal_queue.full():
                     rehearsal_queue.get_nowait()
+                    rehearsal_queue.task_done()
                 rehearsal_queue.put_nowait(data)
-            captured = session.record_audio(data, session.audio_last_received_ts)
-            if not session.production_input_paused:
-                if queue_a.full():
-                    queue_a.get_nowait()
-                queue_a.put_nowait(captured)
-            if queue_b.full():
-                queue_b.get_nowait()
-            queue_b.put_nowait(visualization)
-            await asyncio.sleep(0.001)
+            visualization = (
+                await asyncio.to_thread(_resample_for_viz, data, channels, resampler)
+                if resampler is not None else data
+            )
+            if visualization:
+                if queue_b.full():
+                    queue_b.get_nowait()
+                    queue_b.task_done()
+                queue_b.put_nowait(visualization)
     except Exception as error:
         had_error = True
         logger.warning("Audio input unavailable (%s).", type(error).__name__)
     finally:
         session.audio_signal = "unavailable"
+        session.audio_input_levels = ()
         session.finish_recording()
         if microphone is not None:
             try:

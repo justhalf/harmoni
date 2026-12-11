@@ -54,6 +54,61 @@ function New-PrivateInvitationKey {
     }
 }
 
+function Start-AudioHelper([string]$Action, $Body = $null) {
+    $runtime = Join-Path $InstallRoot 'server'
+    $helperArgs = '"{0}" {1}' -f (Join-Path $PSScriptRoot 'audio_setup.py'), $Action
+    $start = [Diagnostics.ProcessStartInfo]::new($PythonPath, $helperArgs)
+    $start.WorkingDirectory = $runtime
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.EnvironmentVariables['PYTHONUTF8'] = '1'
+    $start.EnvironmentVariables['PYTHONPATH'] = $runtime
+    $start.EnvironmentVariables['HARMONI_DATA_DIR'] = Join-Path $OperatorRoot 'data'
+    $process = [Diagnostics.Process]::Start($start)
+    if ($null -ne $Body) {
+        $process.StandardInput.WriteLine(($Body | ConvertTo-Json -Depth 5 -Compress))
+        $process.StandardInput.Flush()
+    }
+    if ($Action -ne 'monitor') { $process.StandardInput.Dispose() }
+    return $process
+}
+
+function Invoke-BoothAudiencePassphrase([string]$Action, [string]$Value) {
+    # The helper shares the booth database with the browser dashboard. The value
+    # travels over stdin, including on Windows consoles with a legacy code page.
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Value))
+    $process = Start-AudioHelper $Action @{ value = $encoded }
+    try {
+        $read = $process.StandardOutput.ReadLineAsync()
+        if (-not $process.WaitForExit(10000)) {
+            try { $process.Kill() } catch { }
+            throw 'Could not confirm the audience passphrase. Reopen booth settings and check the saved value.'
+        }
+        $line = $read.GetAwaiter().GetResult()
+        if ($process.ExitCode -ne 0 -or -not $line) { throw 'Could not confirm the audience passphrase. Reopen booth settings and check the saved value.' }
+        return $line | ConvertFrom-Json
+    } finally { $process.Dispose() }
+}
+
+function Read-ProfilePrivateValue([string]$Cipher) {
+    try { ConvertFrom-PrivateValue $Cipher }
+    catch { '' }
+}
+
+function Read-BoothAudienceAccess($Preferences) {
+    $legacy = $null -ne $Preferences -and $null -ne $Preferences.PSObject.Properties['audience_passphrase']
+    $seed = if ($legacy) { Read-ProfilePrivateValue $Preferences.audience_passphrase } else { '' }
+    $access = Invoke-BoothAudiencePassphrase 'get-passphrase' $seed
+    if ($legacy -and $access.state -eq 'ready') {
+        $Preferences.PSObject.Properties.Remove('audience_passphrase')
+        try { Write-JsonFile $PrivateSettings $Preferences }
+        catch { throw 'The audience passphrase is saved. The old setting could not be removed. Check booth profile permissions.' }
+    }
+    return $access
+}
+
 function Get-RecordingDirectory($Profile, $Preferences) {
     $value = $Preferences.recordings_directory
     if (-not $value) { $value = $Profile.recordings_directory }

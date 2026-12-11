@@ -250,39 +250,49 @@ try {
         }
         $watchdog = Get-ScheduledTask -TaskName 'GPBB Harmoni orphan cleanup' -ErrorAction SilentlyContinue
         if (-not $watchdog -or $watchdog.State -eq 'Disabled') { throw 'The Harmoni cleanup task needs installation repair.' }
-        $preferences = Read-JsonFile $PrivateSettings
-        $recordings = Get-RecordingDirectory $profile $preferences
-        Assert-RecordingDirectory $recordings
-        $values = @{
-            ADMIN_PASSWORD = ConvertFrom-PrivateValue $preferences.admin_password
-            HARMONI_AUDIENCE_PASSPHRASE = ConvertFrom-PrivateValue $preferences.audience_passphrase
-            HARMONI_JWT_SECRET = ConvertFrom-PrivateValue $preferences.signing_secret
-            SONIOX_API_KEY = ConvertFrom-PrivateValue $preferences.soniox_key
-            SONIOX_REGION = $profile.soniox_region
-            HARMONI_DATA_DIR = Join-Path $OperatorRoot 'data'
-            HARMONI_RECORDINGS_DIR = $recordings
-            HARMONI_AUDIO_DEVICE = ($preferences.audio_device | ConvertTo-Json -Compress)
-            PYTHONUTF8 = '1'
-            PATH = (Join-Path $InstallRoot 'tools') + ';' + $env:PATH
-        }
-        if (-not $values.ADMIN_PASSWORD -or -not $values.HARMONI_AUDIENCE_PASSPHRASE -or -not $values.SONIOX_API_KEY) {
-            throw 'Open Maintenance and save the booth access settings before starting.'
-        }
-        if (-not $env:HARMONI_INVITATION_KEYS) {
-            if (-not $preferences.invitation_key) {
-                $preferences | Add-Member -NotePropertyName invitation_key -NotePropertyValue (New-PrivateInvitationKey) -Force
-                Write-JsonFile $PrivateSettings $preferences
-            }
-            $values.HARMONI_INVITATION_KEY = ConvertFrom-PrivateValue $preferences.invitation_key
-        }
-        $values.HARMONI_VERIFIER_ORIGIN = "https://$($profile.hosts.verifier.hostname)"
-
         $nginxConfig = Join-Path $MachineRoot 'nginx/nginx.conf'
         if (-not (Test-Path -LiteralPath $nginxConfig -PathType Leaf)) { throw 'The installed nginx configuration needs maintenance.' }
 
         try { $script:ownsCapture = $captureMutex.WaitOne(0) }
         catch [Threading.AbandonedMutexException] { $script:ownsCapture = $true }
-        if (-not $ownsCapture) { throw 'Close Configure audio input to release the booth capture before starting.' }
+        if (-not $ownsCapture) { throw 'Close booth settings or Configure audio input before starting.' }
+        try {
+            $preferences = Read-JsonFile $PrivateSettings
+            $recordings = Get-RecordingDirectory $profile $preferences
+            Assert-RecordingDirectory $recordings
+            $values = @{
+                ADMIN_PASSWORD = Read-ProfilePrivateValue $preferences.admin_password
+                HARMONI_JWT_SECRET = Read-ProfilePrivateValue $preferences.signing_secret
+                SONIOX_API_KEY = Read-ProfilePrivateValue $preferences.soniox_key
+                SONIOX_REGION = $profile.soniox_region
+                HARMONI_DATA_DIR = Join-Path $OperatorRoot 'data'
+                HARMONI_RECORDINGS_DIR = $recordings
+                HARMONI_AUDIO_DEVICE = ($preferences.audio_device | ConvertTo-Json -Compress)
+                PYTHONUTF8 = '1'
+                PATH = (Join-Path $InstallRoot 'tools') + ';' + $env:PATH
+            }
+            if (-not $values.ADMIN_PASSWORD -or -not $values.SONIOX_API_KEY -or
+                ($preferences.signing_secret -and -not $values.HARMONI_JWT_SECRET)) {
+                throw 'Open Maintenance and save the booth access settings for this Windows profile before starting.'
+            }
+            if ((Read-BoothAudienceAccess $preferences).state -ne 'ready') {
+                throw 'Open Maintenance, enter a replacement audience passphrase and save the booth settings before starting.'
+            }
+            if (-not $env:HARMONI_INVITATION_KEYS) {
+                if (-not $preferences.invitation_key) {
+                    $preferences | Add-Member -NotePropertyName invitation_key -NotePropertyValue (New-PrivateInvitationKey) -Force
+                    Write-JsonFile $PrivateSettings $preferences
+                }
+                $values.HARMONI_INVITATION_KEY = Read-ProfilePrivateValue $preferences.invitation_key
+                if (-not $values.HARMONI_INVITATION_KEY) {
+                    throw 'Open Maintenance and save the booth access settings to restore the Verifier invitation key for this Windows profile.'
+                }
+            }
+            $values.HARMONI_VERIFIER_ORIGIN = "https://$($profile.hosts.verifier.hostname)"
+        } catch {
+            Release-Capture
+            throw
+        }
         $script:runId = [Guid]::NewGuid().ToString('N')
         $script:serviceToken = [Guid]::NewGuid().ToString('N') + [Guid]::NewGuid().ToString('N')
         $script:confirmed = $null

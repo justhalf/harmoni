@@ -15,6 +15,9 @@ import unicodedata
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 
+from audience_access import AudiencePassphraseUnreadable, default_passphrase, protect_passphrase, read_passphrase
+
+
 Record = dict[str, Any]
 Language = Literal["id", "en", "both"] | None
 SuggestionResolver = Callable[[sqlite3.Connection, str, str, str, str, int], None]
@@ -30,6 +33,9 @@ FLAG_ACTION_LIMIT = 80
 
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS booth_audience_access (
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1), passphrase BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS booth_runs (
     run_id TEXT PRIMARY KEY, day TEXT NOT NULL, sequence INTEGER NOT NULL DEFAULT 0
 );
@@ -700,8 +706,12 @@ class ServiceStore:
     ) -> str:
         # Retain attendance for a browser after it proves the current passphrase again.
         with self.transaction() as db:
-            if get_passphrase is not None:
-                expected = get_passphrase()
+            if get_passphrase is not None or passphrase is not None:
+                if get_passphrase is None:
+                    row = db.execute("SELECT passphrase FROM booth_audience_access WHERE singleton=1").fetchone()
+                    expected = read_passphrase(row[0]) if row else None
+                else:
+                    expected = get_passphrase()
                 if not expected or passphrase is None or not hmac.compare_digest(passphrase.encode(), expected.encode()):
                     raise DomainError(401, "The audience passphrase is incorrect.")
             now = _now()
@@ -733,14 +743,49 @@ class ServiceStore:
         for row in rows:
             self._outbox(db, row["service_id"], "reader_credential", reader_id, version)
 
+    def booth_passphrase(self, initial: str | None = None) -> str:
+        """Migrate a configured phrase or create the booth default once, including concurrent starts."""
+        if os.name != "nt":
+            # SQLite creates its rollback/WAL files with the database's permissions.
+            self.path.chmod(0o600)
+        with self.transaction() as db:
+            row = db.execute("SELECT passphrase FROM booth_audience_access WHERE singleton=1").fetchone()
+            if row:
+                return read_passphrase(row[0])
+            phrase = (initial or "").strip() or default_passphrase()
+            db.execute("INSERT INTO booth_audience_access VALUES (1, ?)", (protect_passphrase(phrase),))
+            return phrase
+
+    def set_booth_passphrase(self, new_passphrase: str, *, replace_unreadable: bool = False) -> None:
+        phrase = new_passphrase.strip()
+        if not phrase or len(phrase) > 128:
+            raise ValueError("Enter an audience passphrase of up to 128 characters.")
+        with self.transaction() as db:
+            row = db.execute("SELECT passphrase FROM booth_audience_access WHERE singleton=1").fetchone()
+            try:
+                current = read_passphrase(row[0]) if row else None
+            except AudiencePassphraseUnreadable:
+                if not replace_unreadable:
+                    raise
+            else:
+                if replace_unreadable:
+                    raise DomainError(409, "Audience access changed. Reopen booth settings before trying again.")
+                if current == phrase:
+                    return
+            db.execute("INSERT OR REPLACE INTO booth_audience_access VALUES (1, ?)", (protect_passphrase(phrase),))
+            self._revoke_readers(db)
+
+    def _revoke_readers(self, db: sqlite3.Connection) -> None:
+        rows = db.execute(
+            """UPDATE readers SET revoked_at=?,credential_version=credential_version+1 WHERE revoked_at IS NULL
+            RETURNING reader_id,credential_version""", (_now(),),
+        ).fetchall()
+        for row in rows:
+            self._queue_reader(db, row["reader_id"], row["credential_version"])
+
     def revoke_readers(self) -> None:
         with self.transaction() as db:
-            rows = db.execute(
-                """UPDATE readers SET revoked_at=?,credential_version=credential_version+1 WHERE revoked_at IS NULL
-                RETURNING reader_id,credential_version""", (_now(),),
-            ).fetchall()
-            for row in rows:
-                self._queue_reader(db, row["reader_id"], row["credential_version"])
+            self._revoke_readers(db)
 
     def authorize_reader(
         self, identity: str | None, service_id: str, connection: sqlite3.Connection | None = None,

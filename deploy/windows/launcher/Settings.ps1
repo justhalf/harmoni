@@ -1,23 +1,3 @@
-function Start-AudioHelper([string]$Action, $Body = $null) {
-    $runtime = Join-Path $InstallRoot 'server'
-    $helperArgs = '"{0}" {1}' -f (Join-Path $PSScriptRoot 'audio_setup.py'), $Action
-    $start = [Diagnostics.ProcessStartInfo]::new($PythonPath, $helperArgs)
-    $start.WorkingDirectory = $runtime
-    $start.UseShellExecute = $false
-    $start.CreateNoWindow = $true
-    $start.RedirectStandardInput = $true
-    $start.RedirectStandardOutput = $true
-    $start.EnvironmentVariables['PYTHONUTF8'] = '1'
-    $start.EnvironmentVariables['PYTHONPATH'] = $runtime
-    $process = [Diagnostics.Process]::Start($start)
-    if ($null -ne $Body) {
-        $process.StandardInput.WriteLine(($Body | ConvertTo-Json -Depth 5 -Compress))
-        $process.StandardInput.Flush()
-    }
-    if ($Action -ne 'monitor') { $process.StandardInput.Dispose() }
-    return $process
-}
-
 function New-BoothDialog([string]$Title, [int]$Height = 580) {
     $dialog = [Windows.Forms.Form]::new()
     $dialog.Text = $Title
@@ -56,16 +36,33 @@ function Show-BoothSettings {
         [void][Windows.Forms.MessageBox]::Show('Stop Harmoni before changing the booth access settings.')
         return
     }
+    $capture = [Threading.Mutex]::new($false, "$MutexName-Capture")
+    try {
+        try { $ownsCapture = $capture.WaitOne(0) }
+        catch [Threading.AbandonedMutexException] { $ownsCapture = $true }
+        if (-not $ownsCapture) {
+            [void][Windows.Forms.MessageBox]::Show('Close the running host or audio test before changing booth access.')
+            return
+        }
+        try { Show-BoothSettingsDialog }
+        finally { $capture.ReleaseMutex() }
+    } finally { $capture.Dispose() }
+}
+
+function Show-BoothSettingsDialog {
     $prefs = Read-JsonFile $PrivateSettings
+    try { $audience = Read-BoothAudienceAccess $prefs }
+    catch { [void][Windows.Forms.MessageBox]::Show($_.Exception.Message); return }
+    $access = @{ replaceUnreadable = $audience.state -eq 'unreadable' }
     $settings = New-BoothDialog 'Set Harmoni access and recordings' 570
     $admin = Add-SetupControl $settings 'TextBox' 'Admin password' 18
     $admin.UseSystemPasswordChar = $true
-    $admin.Text = ConvertFrom-PrivateValue $prefs.admin_password
+    $admin.Text = Read-ProfilePrivateValue $prefs.admin_password
     $pass = Add-SetupControl $settings 'TextBox' 'Audience passphrase' 89
-    $pass.Text = ConvertFrom-PrivateValue $prefs.audience_passphrase
+    if (-not $access.replaceUnreadable) { $pass.Text = $audience.passphrase }
     $soniox = Add-SetupControl $settings 'TextBox' 'Soniox project key (Japan)' 160
     $soniox.UseSystemPasswordChar = $true
-    $soniox.Text = ConvertFrom-PrivateValue $prefs.soniox_key
+    $soniox.Text = Read-ProfilePrivateValue $prefs.soniox_key
     $verify = Add-SetupButton $settings 'Check key' 22 225 130
     $console = Add-SetupButton $settings 'Soniox Console' 162 225 150
     $console.Add_Click({ Start-Process 'https://console.soniox.com/' })
@@ -85,6 +82,9 @@ function Show-BoothSettings {
     })
     $status = [Windows.Forms.Label]::new()
     $status.SetBounds(22, 394, 555, 61)
+    if ($access.replaceUnreadable) {
+        $status.Text = 'This Windows profile cannot open the old audience passphrase. Enter a replacement.'
+    }
     $settings.Controls.Add($status)
     $keyTest = @{ process = $null; result = $null }
     $keyTimer = [Windows.Forms.Timer]::new()
@@ -110,20 +110,24 @@ function Show-BoothSettings {
     })
     $save = Add-SetupButton $settings 'Save booth settings' 22 459 205
     $save.Add_Click({
+        $audienceConfirmed = $false
         try {
-            if (-not $admin.Text -or -not $pass.Text -or -not $soniox.Text) { throw 'Complete all three access fields.' }
+            if (-not $admin.Text -or -not $soniox.Text) { throw 'Enter the Admin password and Soniox project key.' }
+            $pass.Text = $pass.Text.Trim()
+            if (-not $pass.Text -or $pass.Text.Length -gt 128) { throw 'Enter an audience passphrase of up to 128 characters.' }
             $recordings = [IO.Path]::GetFullPath($folder.Text)
             Assert-RecordingDirectory $recordings
             $signing = $prefs.signing_secret
-            if (-not $signing) {
+            if (-not (Read-ProfilePrivateValue $signing)) {
                 $raw = [Guid]::NewGuid().ToString('N') + [Guid]::NewGuid().ToString('N')
                 $signing = ConvertTo-SecureString $raw -AsPlainText -Force | ConvertFrom-SecureString
             }
             $invitationKey = $prefs.invitation_key
-            if (-not $invitationKey) { $invitationKey = New-PrivateInvitationKey }
-            Write-JsonFile $PrivateSettings @{
+            if (-not (Read-ProfilePrivateValue $invitationKey)) {
+                $invitationKey = if (-not $env:HARMONI_INVITATION_KEYS) { New-PrivateInvitationKey }
+            }
+            $updated = @{
                 admin_password = ConvertTo-SecureString $admin.Text -AsPlainText -Force | ConvertFrom-SecureString
-                audience_passphrase = ConvertTo-SecureString $pass.Text -AsPlainText -Force | ConvertFrom-SecureString
                 soniox_key = ConvertTo-SecureString $soniox.Text -AsPlainText -Force | ConvertFrom-SecureString
                 signing_secret = $signing
                 invitation_key = $invitationKey
@@ -131,9 +135,24 @@ function Show-BoothSettings {
                 recordings_directory = $recordings
                 audio_device = $prefs.audio_device
             }
+            $action = 'set-passphrase'
+            if ($access.replaceUnreadable) {
+                $message = 'Replace the saved audience passphrase? Readers will need the new passphrase to reconnect.'
+                if ([Windows.Forms.MessageBox]::Show($settings, $message, 'Replace audience passphrase', 'YesNo') -ne 'Yes') { return }
+                $action = 'replace-unreadable-passphrase'
+            }
+            $saved = Invoke-BoothAudiencePassphrase $action $pass.Text
+            if ($saved.state -ne 'ready') { throw 'Audience access changed. Reopen booth settings and try again.' }
+            $audienceConfirmed = $true
+            $access.replaceUnreadable = $false
+            Write-JsonFile $PrivateSettings $updated
             $settings.Close()
         }
-        catch { $status.Text = $_.Exception.Message }
+        catch {
+            $status.Text = if ($audienceConfirmed) {
+                'Audience passphrase saved. Other booth settings were not saved. Check profile permissions and retry.'
+            } else { $_.Exception.Message }
+        }
     })
     $keyTimer.Start()
     try { [void]$settings.ShowDialog($form) }

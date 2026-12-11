@@ -5,6 +5,7 @@ import json
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+import time
 import wave
 
 from fastapi.testclient import TestClient
@@ -231,3 +232,94 @@ def test_live_production_refuses_new_rehearsal(rehearsal_client: TestClient) -> 
         assert socket.receive_json() == {
             "type": "error", "detail": "End the live service before starting a private rehearsal.",
         }
+
+
+def test_mixer_meter_reports_current_levels_without_starting_a_rehearsal(
+    rehearsal_client: TestClient, upstream_runs: list[UpstreamRun],
+) -> None:
+    token = get_access_token(rehearsal_client)
+    main.session_state.audio_device_index = None
+    services_before = main.store.services()
+
+    async def frames(levels: tuple[float, ...]) -> None:
+        main.session_state.audio_input_levels = levels
+        main.session_state.audio_last_received_ts = time.time()
+
+    with rehearsal_client.websocket_connect("/ws/listen") as audience:
+        audience.send_json({"token": main.session_state.admin_token})
+        assert audience.receive_json()["caption_state"] == "standby"
+        with rehearsal_client.websocket_connect("/ws/admin/rehearsal") as meter:
+            meter.send_json({"access_token": token, "source": {"type": "mixer"}, "meter_only": True})
+            assert meter.receive_json() == {"type": "meter", "signal": "waiting", "level": 0, "levels": []}
+            rehearsal_client.portal.call(frames, (0.0, 0.0))
+            assert meter.receive_json()["signal"] == "quiet"
+            rehearsal_client.portal.call(frames, (0.18, 0.65))
+            assert meter.receive_json() == {"type": "meter", "signal": "moving", "level": 0.65, "levels": [0.18, 0.65]}
+            meter.send_json({"type": "stop"})
+            with pytest.raises(WebSocketDisconnect) as disconnect:
+                meter.receive_json()
+            assert disconnect.value.code == 1000
+        public_caption = {"tokens": [{"text": "The public stream stayed open", "is_final": True}]}
+        rehearsal_client.portal.call(main.manager.broadcast, public_caption)
+        assert audience.receive_json() == public_caption
+
+    assert not main.session_state.soniox_activated
+    assert main.session_state.rehearsal_queue is None
+    assert main.store.services() == services_before
+    assert upstream_runs == []
+
+
+def test_recording_meter_is_private_and_does_not_advance_the_rehearsal_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    rehearsal_client: TestClient,
+    upstream_runs: list[UpstreamRun],
+) -> None:
+    contents = write_sample(monkeypatch, tmp_path)
+    token = get_access_token(rehearsal_client)
+    source = {"type": "file", "sample_id": "test sermon.wav"}
+    with rehearsal_client.websocket_connect("/ws/admin/rehearsal") as meter:
+        meter.send_json({"access_token": token, "source": source, "meter_only": True})
+        assert meter.receive_json()["level"] == 17 / 32768
+        assert meter.receive_json()["level"] > 0
+        meter.send_json({"type": "stop"})
+        with pytest.raises(WebSocketDisconnect) as disconnect:
+            meter.receive_json()
+        assert disconnect.value.code == 1000
+    assert upstream_runs == []
+
+    with rehearsal_client.websocket_connect("/ws/admin/rehearsal") as rehearsal:
+        rehearsal.send_json({"access_token": token, "source": source})
+        captions = []
+        while True:
+            try:
+                captions.append(rehearsal.receive_json())
+            except WebSocketDisconnect as disconnect:
+                assert disconnect.code == 1000
+                break
+    assert captions[-1]["caption_state"] == "ended"
+    assert len(upstream_runs) == 1
+    assert b"".join(upstream_runs[0].chunks) == contents
+
+
+def test_mixer_meter_rejects_reader_access_and_stops_when_production_is_live(rehearsal_client: TestClient) -> None:
+    with rehearsal_client.websocket_connect("/ws/admin/rehearsal") as meter:
+        meter.send_json({"access_token": main.session_state.admin_token, "source": {"type": "mixer"}, "meter_only": True})
+        with pytest.raises(WebSocketDisconnect) as disconnect:
+            meter.receive_json()
+        assert disconnect.value.code == 1008
+
+    token = get_access_token(rehearsal_client)
+    main.session_state.audio_device_index = None
+
+    async def go_live() -> None:
+        main.session_state.soniox_activated = True
+
+    with rehearsal_client.websocket_connect("/ws/admin/rehearsal") as meter:
+        meter.send_json({"access_token": token, "source": {"type": "mixer"}, "meter_only": True})
+        assert meter.receive_json()["type"] == "meter"
+        rehearsal_client.portal.call(go_live)
+        with pytest.raises(WebSocketDisconnect) as disconnect:
+            while True:
+                meter.receive_json()
+        assert disconnect.value.code == 1000

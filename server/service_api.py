@@ -234,7 +234,7 @@ class _AttemptLimit:
 
 
 def make_service_router(
-    store: ServiceStore, verify_admin: Callable, get_passphrase: Callable[[], str | None],
+    store: ServiceStore, verify_admin: Callable, get_passphrase: Callable[[], str | None] | None,
     get_run_id: Callable[[], str], *, clip_provider: ClipProvider | None = None,
     resolve_suggestion: SuggestionResolver | None = None, verifier_base_url: str = VERIFIER_BASE_URL,
     invitation_authority: InvitationAuthority | None = None,

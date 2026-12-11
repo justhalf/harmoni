@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { generateSrt, readCaptionBatch, selectSrtSpans } from './captionStream';
 import type { CaptionSpan, CaptionToken } from './captionStream';
+import useTranscriptScroll from './useTranscriptScroll';
 import { ACTION, FOCUS, type Appearance } from '../serviceDesk';
 
 export type CaptionState = 'standby' | 'starting' | 'live' | 'reconnecting' | 'ended';
@@ -112,7 +113,6 @@ export default function LiveTranscription({
     });
     const [options, setOptions] = useState(false);
     const [selected, setSelected] = useState<string | null>(null);
-    const [following, setFollowing] = useState(true);
     const [cacheCleared, setCacheCleared] = useState(false);
     const refreshSnapshot = useRef(false);
     const openSpan = useRef<CaptionSpan | null>(null);
@@ -120,8 +120,10 @@ export default function LiveTranscription({
     const stopBeforeOpen = useRef(false);
     const displayMenu = useRef<HTMLDivElement>(null);
     const menuTrigger = useRef<HTMLButtonElement>(null);
-    const scroller = useRef<HTMLDivElement>(null);
-    const autoPosition = useRef(0);
+    const transcriptService = snapshot?.serviceId ?? startedAt;
+    const scroll = useTranscriptScroll(transcriptService, visible);
+
+    useEffect(() => setSelected(null), [transcriptService]);
 
     useEffect(() => {
         if (!snapshot?.passages) return;
@@ -190,8 +192,6 @@ export default function LiveTranscription({
                         setStartedAt(currentStart.current);
                         clearPartial();
                         setSpans(previous => previous.filter(span => span.sessionStartedAt === currentStart.current));
-                        setSelected(null);
-                        setFollowing(true);
                     }
                     if (state !== 'live') clearPartial();
                     if (isRehearsal && payload.detail) setError(payload.detail);
@@ -295,34 +295,6 @@ export default function LiveTranscription({
         : connection === 'reconnecting' ? 'Preview reconnecting'
             : isRehearsal && !rehearsalSource ? 'Ready to rehearse' : 'Opening preview');
 
-    useLayoutEffect(() => {
-        const target = scroller.current;
-        if (!target || !visible || !following || target.contains(document.activeElement)) return;
-        target.scrollTop = target.scrollHeight;
-        autoPosition.current = target.scrollTop;
-    }, [visible, following, newest, rows.length, interim.id, interim.en, fontSize]);
-
-    useEffect(() => {
-        const target = scroller.current;
-        if (!target || !following || !visible || !('ResizeObserver' in window)) return;
-        const observer = new ResizeObserver(() => {
-            if (target.contains(document.activeElement)) return;
-            target.scrollTop = target.scrollHeight;
-            autoPosition.current = target.scrollTop;
-        });
-        observer.observe(target);
-        return () => observer.disconnect();
-    }, [following, visible]);
-
-    const jumpToLive = () => {
-        setFollowing(true);
-        setSelected(null);
-        const target = scroller.current;
-        if (!target) return;
-        target.scrollTop = target.scrollHeight;
-        autoPosition.current = target.scrollTop;
-    };
-
     const downloadSrt = (language: 'en' | 'orig') => {
         const text = generateSrt(currentSpans, language);
         if (!text) return;
@@ -365,10 +337,11 @@ export default function LiveTranscription({
                     {options && <div id={`${headingId}-options`} className="absolute right-0 top-full z-10 mt-2 grid w-[min(17rem,calc(100vw-3rem))] gap-2 rounded-xl border border-harmoni-border bg-harmoni-inset p-3 shadow-lg">
                         <p className="text-sm font-bold">Text size</p>
                         <div role="group" aria-label="Text size" className="grid grid-cols-3 gap-1">
-                            {(['small', 'regular', 'large'] as const).map(size => <button key={size} type="button" aria-pressed={fontSize === size} className={`${ACTION} px-1 capitalize aria-pressed:border-harmoni-gold`} onClick={() => {
+                            {(['small', 'regular', 'large'] as const).map(size => <button key={size} type="button" aria-pressed={fontSize === size}
+                                className={`${ACTION} gap-1 px-1 capitalize aria-pressed:border-harmoni-primary aria-pressed:bg-harmoni-primary aria-pressed:font-bold aria-pressed:text-harmoni-on-primary aria-pressed:hover:bg-harmoni-primary`} onClick={() => {
                                 setFontSize(size);
                                 localStorage.setItem('adminFontSize', size);
-                            }}>{size}</button>)}
+                            }}><span aria-hidden="true" className={fontSize === size ? undefined : 'invisible'}>✓</span>{size}</button>)}
                         </div>
                         {onAppearanceChange && <label className="grid gap-1 text-sm font-bold">Appearance<select value={appearance} className={ACTION} onChange={event => onAppearanceChange(event.target.value as Appearance)}>
                             <option value="system">System</option><option value="day">Day</option><option value="night">Night</option>
@@ -382,16 +355,11 @@ export default function LiveTranscription({
             <div className={`${PAIR} hidden px-3 py-2 text-xs font-bold text-harmoni-muted min-[700px]:grid sm:px-4`} aria-hidden="true">
                 <span>Capture</span><span>Indonesian · source</span><span>English · translation</span>
             </div>
-            <div ref={scroller} role="region" aria-label="Bilingual transcript" tabIndex={0}
-                className={`max-h-[min(62dvh,38rem)] min-h-[13rem] overflow-y-auto [overflow-anchor:none] ${FOCUS}`}
-                onScroll={event => {
-                    const element = event.currentTarget;
-                    if (Math.abs(element.scrollTop - autoPosition.current) < 1) return;
-                    autoPosition.current = element.scrollTop;
-                    setFollowing(element.scrollHeight - element.scrollTop - element.clientHeight < 24);
-                }}>
+            <div ref={scroll.scroller} role="region" aria-label="Bilingual transcript" tabIndex={0}
+                className={`relative max-h-[min(62dvh,38rem)] min-h-[min(13rem,62dvh)] overflow-y-auto overscroll-y-contain [overflow-anchor:none] ${FOCUS}`}
+                onScroll={scroll.onScroll} onWheel={scroll.onWheel} onTouchStart={scroll.onTouchStart} onTouchMove={scroll.onTouchMove} onKeyDown={scroll.onKeyDown}>
                 {!rows.length && !interim.id && !interim.en && <p className="p-4 text-sm text-harmoni-muted">{captionState === 'live' ? 'Waiting for speech.' : 'Indonesian and English captions will appear here.'}</p>}
-                {rows.map(row => <div key={row.id}
+                {rows.map(row => <div key={row.id} data-caption-row={row.id}
                     className={`${PAIR} border-t border-harmoni-divider px-3 py-2.5 sm:px-4 ${row.id === newest ? 'border-l-2 border-l-harmoni-accent bg-harmoni-inset' : ''}`}>
                     <div className="flex items-center gap-2 text-xs text-harmoni-muted min-[700px]:flex-col min-[700px]:items-start min-[700px]:gap-1">
                         <span>{elapsed(row.start_ms)}</span>{row.id === newest && <strong className="text-harmoni-gold">Newest</strong>}
@@ -404,12 +372,16 @@ export default function LiveTranscription({
                         <div className="grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-2 min-[700px]:block">
                         <span className="text-xs font-semibold text-harmoni-muted min-[700px]:sr-only">EN</span>
                         {!row.en ? <span className="text-sm text-harmoni-muted">English pending</span> : !row.orig ? row.en :
-                            <button type="button" aria-expanded={selected === row.id} className={`max-w-full break-words text-left underline underline-offset-2 ${row.changed?.includes('en') ? 'decoration-harmoni-gold decoration-2' : 'decoration-harmoni-divider'} ${FOCUS}`} onClick={() => {
-                                setFollowing(false);
-                                setSelected(previous => previous === row.id ? null : row.id);
-                            }} onKeyDown={event => { if (event.key === 'Escape') setSelected(null); }}>{row.en}</button>}
+                            <button type="button" aria-expanded={selected === row.id} aria-controls={selected === row.id ? `${headingId}-original` : undefined}
+                                className={`max-w-full break-words text-left underline underline-offset-2 ${row.changed?.includes('en') ? 'decoration-harmoni-gold decoration-2' : 'decoration-harmoni-divider'} ${FOCUS}`} onClick={() => {
+                                    if (selected === row.id) setSelected(null);
+                                    else {
+                                        scroll.reveal();
+                                        setSelected(row.id);
+                                    }
+                                }} onKeyDown={event => { if (event.key === 'Escape') setSelected(null); }}>{row.en}</button>}
                         </div>
-                        {selected === row.id && <p lang="id" className="mt-2 rounded border border-harmoni-divider bg-harmoni-inset p-2 text-sm"><strong className="mr-2">Indonesian source</strong>{row.orig}</p>}
+                        {selected === row.id && <p ref={scroll.detail} id={`${headingId}-original`} lang="id" className="mt-2 rounded border border-harmoni-divider bg-harmoni-inset p-2 text-sm"><strong lang="en" className="mr-2">Original Indonesian</strong>{row.orig}</p>}
                     </div>
                 </div>)}
                 {(interim.id || interim.en) && <div className={`${PAIR} border-t border-harmoni-divider px-3 py-2 text-harmoni-muted sm:px-4`}>
@@ -418,7 +390,10 @@ export default function LiveTranscription({
                     <p lang="en" className={`break-words ${fontClasses[fontSize]}`}><span className="mr-2 text-xs min-[700px]:sr-only">EN</span>{interim.en || 'English pending'}</p>
                 </div>}
             </div>
-            {!following && <div className="border-t border-harmoni-divider p-2 text-right"><button type="button" onClick={jumpToLive} className={ACTION}>Jump to live</button></div>}
+            {!scroll.following && <div className="border-t border-harmoni-divider p-2 text-right"><button type="button" onClick={() => {
+                setSelected(null);
+                scroll.jumpToLive();
+            }} className={ACTION}>Jump to live</button></div>}
         </section>
     );
 }

@@ -14,6 +14,8 @@ interface VisualizerProps {
 
 const SAMPLE_RATE = 16000;
 const NYQUIST = SAMPLE_RATE / 2;
+const MAX_MONITOR_LEAD_SECONDS = 0.25;
+const MAX_MONITOR_SOURCES = 32;
 const METER_STATUS = {
     connecting: 'Connecting audio meter…',
     reconnecting: 'Reconnecting audio meter…',
@@ -56,8 +58,12 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
         try {
             audioContext = new AudioContextClass({ sampleRate: SAMPLE_RATE });
         } catch {
-            setMeterStatus('unavailable');
-            return;
+            try {
+                audioContext = new AudioContextClass();
+            } catch {
+                setMeterStatus('unavailable');
+                return;
+            }
         }
         setMeterStatus('connecting');
         const output = audioContext.createGain();
@@ -82,9 +88,23 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
         let lastFrame = -Infinity;
         let lastLevel = -Infinity;
         let nextStartTime = 0;
+        const scheduled = new Set<AudioBufferSourceNode>();
+
+        const clearPlayback = () => {
+            for (const source of scheduled) {
+                source.onended = null;
+                source.stop();
+                source.disconnect();
+            }
+            scheduled.clear();
+            nextStartTime = 0;
+        };
 
         const resumeOnInteraction = () => {
-            if (audioContext.state === 'suspended') void audioContext.resume().catch(() => {});
+            if (audioContext.state === 'suspended') {
+                clearPlayback();
+                void audioContext.resume().catch(() => {});
+            }
         };
         document.addEventListener('click', resumeOnInteraction);
 
@@ -119,7 +139,7 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
                 authenticationRetried = false;
                 if (audioContext.state !== 'running') return;
 
-                const buffer = audioContext.createBuffer(monitoredChannels, samplesPerChannel, audioContext.sampleRate);
+                const buffer = audioContext.createBuffer(monitoredChannels, samplesPerChannel, SAMPLE_RATE);
                 for (let channel = 0; channel < monitoredChannels; channel++) {
                     const samples = buffer.getChannelData(channel);
                     for (let i = 0; i < samplesPerChannel; i++) {
@@ -127,16 +147,25 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
                     }
                 }
 
+                const playbackTime = audioContext.currentTime;
+                if (nextStartTime + buffer.duration > playbackTime + MAX_MONITOR_LEAD_SECONDS || scheduled.size >= MAX_MONITOR_SOURCES) {
+                    clearPlayback();
+                }
                 const source = audioContext.createBufferSource();
                 source.buffer = buffer;
                 source.connect(splitter);
-                const playbackTime = audioContext.currentTime;
-                if (nextStartTime < playbackTime || nextStartTime > playbackTime + 0.3) nextStartTime = playbackTime;
+                source.onended = () => {
+                    scheduled.delete(source);
+                    source.disconnect();
+                };
+                scheduled.add(source);
+                nextStartTime = Math.max(nextStartTime, playbackTime);
                 source.start(nextStartTime);
                 nextStartTime += buffer.duration;
             };
 
             ws.onclose = async (event) => {
+                clearPlayback();
                 lastFrame = -Infinity;
                 setLevels([]);
                 if (event.code !== 1008) {
@@ -243,12 +272,13 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
                     context.beginPath();
                     context.strokeStyle = channel === 0 ? palette.level : palette.accent;
                     context.lineWidth = 2;
-                    data.forEach((level, i) => {
-                        const x = offset + i * channelWidth / data.length;
-                        const y = axisY - level * (axisY - 4) / 255;
+                    const bins = Math.min(data.length, Math.ceil(data.length * SAMPLE_RATE / audioContext.sampleRate));
+                    for (let i = 0; i < bins; i++) {
+                        const x = offset + i * channelWidth / bins;
+                        const y = axisY - data[i] * (axisY - 4) / 255;
                         if (i === 0) context.moveTo(x, y);
                         else context.lineTo(x, y);
-                    });
+                    }
                     context.stroke();
                 }
 
@@ -277,6 +307,7 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
             ws.onmessage = null;
             ws.onerror = null;
             ws.close();
+            clearPlayback();
             void audioContext.close();
             gainRef.current = null;
         };

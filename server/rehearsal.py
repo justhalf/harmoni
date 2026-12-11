@@ -1,4 +1,4 @@
-"""Private, one-shot sample playback for the administrator who starts it."""
+"""Private input metering and bilingual rehearsal for the signed-in operator."""
 
 import asyncio
 from dataclasses import dataclass
@@ -10,14 +10,14 @@ from typing import Literal
 from uuid import uuid4
 
 from fastapi import WebSocket, WebSocketDisconnect
-import numpy as np
 from pydantic import BaseModel
 
-from audio_samples import AudioSample, open_audio_sample, play_audio_sample_once
+from audio_samples import AudioSample, audio_peaks, open_audio_sample, play_audio_sample_once
 from models import ActiveSession, CaptionState, CaptionStatus
 from soniox_client import translate_rehearsal_audio, translate_rehearsal_sample
 
 logger = logging.getLogger("harmoni")
+METER_INTERVAL = 0.15
 
 
 class RehearsalRequest(BaseModel):
@@ -37,6 +37,7 @@ class FileSource(BaseModel):
 class PrivateRehearsalRequest(BaseModel):
     access_token: str
     source: MixerSource | FileSource
+    meter_only: bool = False
 
 
 class RehearsalError(Exception):
@@ -96,6 +97,66 @@ async def _wait_for_stop(websocket: WebSocket) -> None:
             return
 
 
+def _meter_message(levels: tuple[float, ...], signal: str | None = None) -> dict[str, object]:
+    level = max(levels, default=0.0)
+    return {"type": "meter", "level": level, "levels": levels,
+            "signal": signal or ("moving" if level > 0.008 else "quiet")}
+
+
+async def run_rehearsal_meter(websocket: WebSocket, filename: str | None, session: ActiveSession) -> None:
+    """Preview the selected source without creating a translation or recording run."""
+    async def monitor() -> None:
+        if filename is None:
+            started_at = time.monotonic()
+            while not session.soniox_activated:
+                if session.audio_device_index == -1 or isinstance(session.audio_device_index, str):
+                    raise RehearsalError("Select an available booth mixer to preview its level.")
+                signal = None
+                levels = session.audio_input_levels
+                if not levels or time.time() - session.audio_last_received_ts > 2:
+                    signal = "unavailable" if session.audio_last_received_ts or time.monotonic() - started_at > 2 else "waiting"
+                    levels = ()
+                await websocket.send_json(_meter_message(levels, signal))
+                await asyncio.sleep(METER_INTERVAL)
+            return
+
+        if session.soniox_activated:
+            return
+        sample = await _open_sample(filename)
+        try:
+            last_update = 0.0
+            channels = sample.stream.getnchannels()
+            while not session.soniox_activated:
+                pass_started = time.monotonic()
+                async for chunk in play_audio_sample_once(sample):
+                    if session.soniox_activated:
+                        return
+                    now = time.monotonic()
+                    if now - last_update >= METER_INTERVAL:
+                        await websocket.send_json(_meter_message(audio_peaks(chunk, channels)))
+                        last_update = now
+                await asyncio.sleep(max(0, METER_INTERVAL - (time.monotonic() - pass_started)))
+        finally:
+            sample.close()
+
+    checks = asyncio.create_task(monitor())
+    controls = asyncio.create_task(_wait_for_stop(websocket))
+    try:
+        done, _ = await asyncio.wait((checks, controls), return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+        await websocket.close()
+    except WebSocketDisconnect:
+        pass
+    except RehearsalError as error:
+        await websocket.send_json({"type": "error", "detail": str(error)})
+        await websocket.close()
+    finally:
+        for task in (checks, controls):
+            task.cancel()
+        await asyncio.gather(checks, controls, return_exceptions=True)
+
+
 async def run_private_rehearsal(
     websocket: WebSocket, filename: str | None, *,
     live_connecting: bool, session: ActiveSession | None = None,
@@ -126,12 +187,8 @@ async def run_private_rehearsal(
         nonlocal meter_at
         async for chunk in chunks:
             now = time.monotonic()
-            if now - meter_at >= 0.15:
-                channel_samples = np.frombuffer(chunk, dtype="<i2").reshape(-1, channels)
-                levels = (np.abs(channel_samples.astype(np.int32)).max(axis=0) / 32768).tolist()
-                level = max(levels)
-                await send({"type": "meter", "level": level, "levels": levels,
-                            "signal": "moving" if level > 0.008 else "quiet"})
+            if now - meter_at >= METER_INTERVAL:
+                await send(_meter_message(audio_peaks(chunk, channels)))
                 meter_at = now
             yield chunk
 
@@ -144,7 +201,9 @@ async def run_private_rehearsal(
         async def chunks() -> AsyncIterator[bytes]:
             while True:
                 try:
-                    yield await asyncio.wait_for(queue.get(), 3)
+                    chunk = await asyncio.wait_for(queue.get(), 3)
+                    queue.task_done()
+                    yield chunk
                 except TimeoutError as error:
                     raise RehearsalError("The booth mixer stopped delivering audio. Check the selected input.") from error
 

@@ -53,6 +53,8 @@ describe('Verifier access', () => {
         const { mount, request } = harness();
         const first = mount();
         await screen.findByText('Awaiting invitation acceptance');
+        expect(within(screen.getByRole('region', { name: 'Verifiers Dashboard' })).getByRole('link', { name: 'Open verifier view' }))
+            .toHaveAttribute('href', 'https://verifier.example.test');
         first.unmount();
 
         expect(new URL(window.location.href).searchParams.get('verifier_service')).toBe('s1');

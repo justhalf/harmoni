@@ -25,7 +25,7 @@ class Utterance:
 
     def add_source(self, token: dict) -> None:
         self.id_parts.append(token["text"])
-        self.gap |= len(token.get("_audio_ranges", ())) > 1
+        self.gap |= bool(token.get("_audio_gap")) or len(token.get("_audio_ranges", ())) > 1
         if (start := token.get("start_ms")) is not None:
             self.start_ms = min(self.start_ms, start) if self.start_ms is not None else start
         if (end := token.get("end_ms")) is not None:

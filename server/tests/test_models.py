@@ -1,7 +1,10 @@
 """Unit tests for models.py — ActiveSession and ConnectionManager."""
-import pytest
+import asyncio
 from unittest.mock import AsyncMock
 
+import pytest
+
+import models
 from models import ActiveSession, ConnectionManager
 
 
@@ -102,6 +105,34 @@ class TestConnectionManager:
 
         assert alive_ws in manager.active_connections
         assert dead_ws not in manager.active_connections
+
+    @pytest.mark.asyncio
+    async def test_slow_browser_receives_reconnect_without_blocking_healthy_delivery(self, manager, monkeypatch):
+        monkeypatch.setattr(models, "BROWSER_SEND_TIMEOUT_SECONDS", 0.05)
+        healthy_delivered = asyncio.Event()
+        healthy = AsyncMock()
+        slow = AsyncMock()
+        await manager.connect(healthy)
+        await manager.connect(slow)
+
+        async def slow_send(_message):
+            await asyncio.Event().wait()
+
+        async def healthy_send(_message):
+            healthy_delivered.set()
+
+        slow.send_json.side_effect = slow_send
+        healthy.send_json.side_effect = healthy_send
+        first, second = {"type": "fixture", "event": 1}, {"type": "fixture", "event": 2}
+        delivery = asyncio.create_task(manager.broadcast(first))
+        await asyncio.wait_for(healthy_delivered.wait(), 1)
+        assert not delivery.done()
+        await asyncio.wait_for(delivery, 1)
+        await manager.broadcast(second)
+
+        assert slow not in manager.active_connections
+        assert [call.args[0] for call in healthy.send_json.await_args_list] == [first, second]
+        assert slow.close.await_args.kwargs["code"] == 1013
 
     @pytest.mark.asyncio
     async def test_kick_unauthorized_closes_all_clients(self, manager):

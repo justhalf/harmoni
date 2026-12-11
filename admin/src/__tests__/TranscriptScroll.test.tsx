@@ -1,0 +1,100 @@
+import { fireEvent, render, screen, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import LiveTranscription from '../components/LiveTranscription';
+import type { Passage } from '../components/LiveTranscription';
+
+const captions = (count: number): Passage[] => Array.from({ length: count }, (_, index) => ({
+    passage_id: `passage-${index + 1}`,
+    id: `Baris ${index + 1}.`,
+    en: `Line ${index + 1}.`,
+    revision: 1,
+}));
+
+function geometry(pane: HTMLElement) {
+    let top = 0;
+    const rowHeight = (element: Element) => (element.textContent?.includes('Long correction') ? 140 : 80) + (element.querySelector('[id$="-original"]') ? 96 : 0);
+    const height = () => Array.from(pane.children).reduce((sum, row) => sum + rowHeight(row), 0);
+    const offset = (element: Element) => {
+        let y = -pane.scrollTop;
+        for (const row of pane.children) {
+            if (row === element) break;
+            y += rowHeight(row);
+        }
+        return y;
+    };
+    Object.defineProperties(pane, {
+        clientHeight: { get: () => 160 },
+        scrollHeight: { get: height },
+        scrollTop: {
+            get: () => top,
+            set: (value: number) => { top = Math.max(0, Math.min(value, height() - pane.clientHeight)); },
+        },
+    });
+    const nativeBounds = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+        if (this === pane) return new DOMRect(0, 0, 320, 160);
+        if (this.dataset.captionRow) return new DOMRect(0, offset(this), 320, rowHeight(this));
+        if (this.id.endsWith('-original') && this.closest('[data-caption-row]')) {
+            return new DOMRect(0, offset(this.closest('[data-caption-row]')!) + 80, 320, 88);
+        }
+        return nativeBounds.call(this);
+    });
+}
+
+afterEach(() => vi.restoreAllMocks());
+
+describe('caption preview scroll', () => {
+    it('holds the first visible row through streaming, polling and height changes until Jump to live', () => {
+        const snapshot = (passages: Passage[], serviceId = 'KU1') => <LiveTranscription snapshot={{ serviceId, passages }} />;
+        const { rerender } = render(snapshot(captions(12)));
+        const pane = screen.getByRole('region', { name: 'Bilingual transcript' });
+        geometry(pane);
+        rerender(snapshot(captions(13)));
+        expect(pane.scrollTop).toBe(13 * 80 - 160);
+
+        // A poll can render after the browser moved the scrollbar but before its scroll event.
+        pane.scrollTop = 320;
+        rerender(snapshot(captions(14)));
+        expect(pane.scrollTop).toBe(320);
+        const earlier = within(pane).getByRole('button', { name: 'Line 5.' });
+        const before = earlier.closest('[data-caption-row]')!.getBoundingClientRect().top;
+
+        const corrected = captions(15);
+        corrected[0] = { ...corrected[0], en: 'Long correction before the reading location.', revision: 2 };
+        rerender(snapshot(corrected));
+        expect(pane.scrollTop).toBe(380);
+        expect(earlier.closest('[data-caption-row]')!.getBoundingClientRect().top).toBe(before);
+
+        fireEvent.click(screen.getByRole('button', { name: 'Jump to live' }));
+        expect(pane.scrollTop).toBe(pane.scrollHeight - pane.clientHeight);
+        expect(pane).toHaveFocus();
+        expect(screen.queryByRole('button', { name: 'Jump to live' })).not.toBeInTheDocument();
+
+        rerender(snapshot(captions(3), 'KU2'));
+        expect(pane.scrollTop).toBe(80);
+    });
+
+    it('reveals the original below the last line without scrolling for an unrelated poll', () => {
+        const snapshot = (passages: Passage[]) => <LiveTranscription snapshot={{ serviceId: 'KU1', passages }} />;
+        const { rerender } = render(snapshot(captions(12)));
+        const pane = screen.getByRole('region', { name: 'Bilingual transcript' });
+        geometry(pane);
+        rerender(snapshot(captions(13)));
+        const last = within(pane).getByRole('button', { name: 'Line 13.' });
+
+        fireEvent.click(last);
+
+        expect(last).toHaveAttribute('aria-expanded', 'true');
+        const detail = document.getElementById(last.getAttribute('aria-controls') ?? '');
+        expect(detail).toHaveTextContent('Original IndonesianBaris 13.');
+        expect(detail?.getBoundingClientRect().top).toBeGreaterThanOrEqual(0);
+        expect(detail?.getBoundingClientRect().bottom).toBeLessThanOrEqual(pane.clientHeight);
+
+        const readingTop = pane.scrollTop;
+        rerender(snapshot(captions(14)));
+        expect(pane.scrollTop).toBe(readingTop);
+        expect(last).toHaveAttribute('aria-expanded', 'true');
+        fireEvent.keyDown(last, { key: 'Escape' });
+        expect(last).toHaveAttribute('aria-expanded', 'false');
+    });
+});

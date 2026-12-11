@@ -23,6 +23,7 @@ const sizeOptions = [
 ] as const;
 
 const optionStyle = `min-h-10 rounded-lg px-2 py-1 text-sm font-semibold aria-pressed:bg-paper-raised aria-pressed:text-ink aria-pressed:shadow-sm dark:aria-pressed:bg-surface-raised dark:aria-pressed:text-ivory ${focusRing}`;
+const sizeStyle = `flex min-h-10 items-center justify-center gap-1 rounded-lg px-1 py-1 text-sm aria-pressed:bg-[var(--harmoni-primary)] aria-pressed:font-bold aria-pressed:text-[var(--harmoni-on-primary)] ${focusRing}`;
 
 export default function DisplaySettings({ fontSize, onFontSizeChange, isDarkMode, onThemeChange, speechAvailable, ttsVolume, onVolumeChange, voices, selectedVoiceURI, onVoiceChange, onClose }: DisplaySettingsProps) {
     return (
@@ -37,7 +38,9 @@ export default function DisplaySettings({ fontSize, onFontSizeChange, isDarkMode
                 <legend className="mb-2 text-xs font-semibold text-muted-light dark:text-muted">Caption size</legend>
                 <div className="grid grid-cols-3 gap-1 rounded-xl bg-paper p-1 dark:bg-navy">
                     {sizeOptions.map(({ value, label }) => (
-                        <button key={value} type="button" className={optionStyle} aria-pressed={fontSize === value} onClick={() => onFontSizeChange(value)}>{label}</button>
+                        <button key={value} type="button" className={sizeStyle} aria-pressed={fontSize === value} onClick={() => onFontSizeChange(value)}>
+                            <span aria-hidden="true" className={fontSize === value ? undefined : 'invisible'}>✓</span>{label}
+                        </button>
                     ))}
                 </div>
             </fieldset>

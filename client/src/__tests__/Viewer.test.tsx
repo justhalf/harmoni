@@ -128,6 +128,26 @@ describe('service-aware Viewer', () => {
         expect(fetcher.mock.calls.some(([, init]) => String(init?.body).includes('"join":true'))).toBe(true);
     });
 
+    it('opens the original for the newest English line above the persistent dock', async () => {
+        fixture();
+        render(<Viewer />);
+        await screen.findByRole('button', { name: passage.en });
+        await waitFor(() => expect(ReaderSocket.connections[0]?.send).toHaveBeenCalled());
+        const last = { ...passage, passage_id: 'last', order: 2, en: 'Do not lose hope.', id: 'Jangan putus asa.' };
+        stream({ type: 'passage.added', service_id: service.service_id, cursor: 4, passage: last });
+        const transcript = screen.getByRole('region', { name: 'English caption transcript' });
+        const dock = screen.getByRole('group', { name: 'Reading controls' });
+        const trigger = within(transcript).getByRole('button', { name: last.en });
+        fireEvent.click(trigger);
+
+        const sheet = screen.getByRole('dialog', { name: 'Selected passage' });
+        expect(within(sheet).getByText(last.id)).toBeVisible();
+        expect(transcript).not.toContainElement(sheet);
+        expect(dock).not.toContainElement(sheet);
+        fireEvent.click(within(sheet).getByRole('button', { name: 'Close selected passage' }));
+        expect(trigger).toHaveFocus();
+    });
+
     it('does not send or queue a report when opening, toggling or closing the composer', async () => {
         const fetcher = fixture();
         render(<Viewer />);

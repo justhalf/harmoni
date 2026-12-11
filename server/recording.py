@@ -16,10 +16,16 @@ from typing import BinaryIO
 from uuid import uuid4
 import wave
 
+import numpy as np
+import soxr
+
 
 logger = logging.getLogger("harmoni")
 RECORDING_FLUSH_INTERVAL = 2.0
 MAX_CLIP_SECONDS = 45
+# Keep the WAV payload inside the archive audio attachment limit.
+MAX_CLIP_BYTES = 4 * 1024 * 1024
+MAX_CLIP_SAMPLE_RATE = 48000
 
 
 def recording_root() -> Path:
@@ -229,52 +235,121 @@ def recover_recordings(service_id: str | set[str] | None = None, *, recheck_read
             _write_manifest(manifest, {**entry, "state": "failed", "error": "Original PCM source could not be verified."})
 
 
-def passage_clip(service_id: str, ranges: list[dict], context_seconds: float = 0) -> tuple[bytes, str] | None:
-    segments = {entry["segment_id"]: (path.with_suffix(""), entry) for path, entry in _manifests()
-                if entry.get("service_id") == service_id}
-    pcm = bytearray()
-    output_format = None
+@dataclass(frozen=True)
+class ClipSegment:
+    path: Path
+    rate: int
+    channels: int
+    readable: int
+    start: int
+    end: int
+
+    def read(self, start: int, end: int) -> bytes:
+        frame_width = self.channels * 2
+        with self.path.open("rb") as source:
+            source.seek(start * frame_width)
+            data = source.read((end - start) * frame_width)
+        return data[:len(data) - len(data) % frame_width]
+
+
+def _clip_segments(service_id: str, ranges: list[dict]) -> tuple[list[ClipSegment], bool]:
+    sources = {entry.get("segment_id"): (path.with_suffix(""), entry) for path, entry in _manifests()
+               if entry.get("service_id") == service_id}
+    bounds: dict[str, tuple[int, int]] = {}
     partial = False
-    for index, interval in enumerate(ranges):
-        selected = segments.get(interval.get("segment_id"))
-        if not selected:
+    for interval in ranges:
+        segment_id = interval.get("segment_id")
+        start, end = interval.get("start_frame"), interval.get("end_frame")
+        if not isinstance(segment_id, str) or not isinstance(start, int) or not isinstance(end, int) or end <= start or start < 0:
             partial = True
             continue
-        path, entry = selected
-        rate, channels = entry["sample_rate"], entry["channels"]
-        if output_format and output_format != (rate, channels):
+        first, last = bounds.get(segment_id, (start, end))
+        # Token ranges leave gaps between words. The same raw capture segment is
+        # continuous, so replay the source between the first and last mapped frames.
+        bounds[segment_id] = min(first, start), max(last, end)
+
+    segments = []
+    for segment_id, (start, end) in bounds.items():
+        try:
+            path, entry = sources[segment_id]
+            rate, channels = int(entry["sample_rate"]), int(entry["channels"])
+            if rate <= 0 or channels <= 0:
+                raise ValueError("Invalid PCM format.")
+            readable = min(int(entry["frames"]), path.stat().st_size // (channels * 2))
+            if readable <= start:
+                partial = True
+                continue
+            segments.append(ClipSegment(path, rate, channels, readable, start, end))
+            partial |= end > readable
+        except (OSError, KeyError, TypeError, ValueError):
             partial = True
-            continue
-        size = channels * 2
-        context_frames = int(min(2, max(0, context_seconds)) * rate)
-        core_start = interval["start_frame"]
-        core_end = interval["end_frame"]
-        start = max(0, core_start - (context_frames if index == 0 else 0))
-        end = core_end + (context_frames if index == len(ranges) - 1 else 0)
-        remaining = MAX_CLIP_SECONDS * rate - len(pcm) // size
-        if remaining <= 0:
+    return segments, partial
+
+
+def _clip_pcm(data: bytes, segment: ClipSegment, rate: int, channels: int) -> bytes:
+    if segment.rate == rate and segment.channels == channels:
+        return data
+    samples = np.frombuffer(data, dtype="<i2").reshape(-1, segment.channels)
+    if segment.channels == 1 and channels == 2:
+        samples = np.repeat(samples, 2, axis=1)
+    elif segment.channels > 2:
+        buses = [samples[:, offset::2] for offset in (0, 1)]
+        # Multichannel capture has no speaker-position metadata. Fold adjacent
+        # channel pairs into stereo, ignoring digitally silent inputs.
+        folded = []
+        for bus in buses:
+            audible = bus[:, np.any(bus != 0, axis=0)]
+            folded.append(audible.mean(axis=1) if audible.shape[1] else np.zeros(len(bus)))
+        samples = np.column_stack(folded)
+    if segment.rate != rate:
+        samples = soxr.resample(samples.astype(np.float32), segment.rate, rate)
+    return np.clip(np.rint(samples), -32768, 32767).astype("<i2").tobytes()
+
+
+def passage_clip(service_id: str, ranges: list[dict], context_seconds: float = 0) -> tuple[bytes, str] | None:
+    segments, partial = _clip_segments(service_id, ranges)
+    if not segments:
+        return None
+    rate = min(MAX_CLIP_SAMPLE_RATE, max(segment.rate for segment in segments))
+    channels = min(2, max(segment.channels for segment in segments))
+    frame_width = channels * 2
+    remaining = min(MAX_CLIP_SECONDS * rate, (MAX_CLIP_BYTES - 44) // frame_width)
+    context = min(2.0, max(0.0, context_seconds))
+    core_frames = sum(
+        round((min(segment.end, segment.readable) - segment.start) * rate / segment.rate)
+        for segment in segments
+    )
+    context_budget = max(0, remaining - core_frames)
+    pcm = bytearray()
+    for index, segment in enumerate(segments):
+        if not remaining:
             partial = True
             break
+        context_frames = min(round(context * segment.rate), context_budget * segment.rate // rate)
+        start = max(0, segment.start - context_frames) if index == 0 else segment.start
+        context_budget -= round((segment.start - start) * rate / segment.rate)
+        context_frames = min(round(context * segment.rate), context_budget * segment.rate // rate)
+        end = segment.end + context_frames if index == len(segments) - 1 else segment.end
+        stop = min(end, segment.readable, start + remaining * segment.rate // rate)
+        if stop <= start:
+            partial = True
+            continue
         try:
-            with path.open("rb") as source:
-                readable = min(entry["frames"], path.stat().st_size // size)
-                stop = min(end, readable, start + remaining)
-                if stop <= start:
-                    partial = True
-                    continue
-                source.seek(start * size)
-                data = source.read((stop - start) * size)
-                pcm.extend(data)
-            output_format = rate, channels
-            partial |= stop < core_end or len(data) != (stop - start) * size
+            data = segment.read(start, stop)
         except OSError:
             partial = True
-    if not pcm or not output_format:
+            continue
+        partial |= stop < segment.end or len(data) != (stop - start) * segment.channels * 2
+        if data:
+            converted = _clip_pcm(data, segment, rate, channels)[:remaining * frame_width]
+            pcm.extend(converted)
+            remaining -= len(converted) // frame_width
+    if not pcm:
         return None
     output = io.BytesIO()
     with wave.open(output, "wb") as wav:
-        wav.setframerate(output_format[0])
-        wav.setnchannels(output_format[1])
+        wav.setframerate(rate)
+        wav.setnchannels(channels)
         wav.setsampwidth(2)
         wav.writeframes(pcm)
     return output.getvalue(), "partial" if partial else "ready"

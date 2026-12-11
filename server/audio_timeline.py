@@ -1,6 +1,7 @@
 """Map provider audio offsets to the exact PCM accepted by each connection."""
 
 from bisect import bisect_right
+from collections import deque
 from dataclasses import dataclass
 
 
@@ -33,8 +34,9 @@ class AudioTimeline:
     """One monotonically ordered map per provider connection.
 
     Consecutive frames from one segment collapse into a single interval.
-    Skipped queue frames start a new interval; their silent gap remains in
-    subtitle time and is never attributed to the passage clip.
+    Skipped queue frames start a new interval and are never assigned to token
+    times. A clip can still play captured audio between mapped words in the
+    same recording segment.
     """
 
     def __init__(self, sample_rate: int, channels: int = 1) -> None:
@@ -43,6 +45,12 @@ class AudioTimeline:
         self.frame_count = 0
         self.intervals: list[SentInterval] = []
         self.starts: list[int] = []
+        self._gaps: deque[int] = deque()
+
+    def mark_gap(self) -> None:
+        """Mark omitted capture frames at their boundary in the provider clock."""
+        if not self._gaps or self._gaps[-1] != self.frame_count:
+            self._gaps.append(self.frame_count)
 
     def sent(self, chunk: bytes) -> None:
         offset = self.frame_count
@@ -66,11 +74,18 @@ class AudioTimeline:
         for key in ("start_ms", "end_ms"):
             if isinstance(token.get(key), int):
                 token[key] += fallback_ms
-        if first_ms is None or last_ms is None or not self.starts:
+        if first_ms is None or last_ms is None:
             return token
 
         start = first_ms * self.sample_rate // 1000
         end = max(start + 1, (last_ms * self.sample_rate + 999) // 1000)
+        if (token.get("is_final") and token.get("translation_status") != "translation"
+                and token.get("text") not in ("<end>", "<fin>")):
+            while self._gaps and self._gaps[0] < end:
+                self._gaps.popleft()
+                token["_audio_gap"] = True
+        if not self.starts:
+            return token
         index = max(0, bisect_right(self.starts, start) - 1)
         ranges = []
         start_time = end_time = None

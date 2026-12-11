@@ -1,13 +1,18 @@
 """Regression coverage for the Soniox WebSocket authentication migration."""
 import asyncio
 import json
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 
 import pytest
 from soniox import AsyncSonioxClient
+from soniox.realtime.async_stt import AsyncRealtimeSTTSession
 from websockets.asyncio.server import ServerConnection, serve
 
+from audio_buffer import LIVE_AUDIO_MAX_CHUNKS, LiveAudioBuffer
+from audio_timeline import CapturedChunk
+from live_passages import LivePassages
 from models import ActiveSession, ConnectionManager
 import soniox_client
 
@@ -23,9 +28,10 @@ async def run_translation_with_fixture(
     handle_connection: Callable[[ServerConnection], Awaitable[None]],
     finish_requested: asyncio.Event | None = None,
     opening: bytes = b"",
-) -> AsyncIterator[asyncio.Queue[bytes]]:
+    audio_queue: LiveAudioBuffer | None = None,
+) -> AsyncIterator[asyncio.Queue]:
     session.soniox_activated = True
-    audio_queue: asyncio.Queue[bytes] = asyncio.Queue()
+    audio_queue = audio_queue if audio_queue is not None else asyncio.Queue()
     if opening:
         audio_queue.put_nowait(opening)
 
@@ -139,3 +145,120 @@ async def test_finish_publishes_last_captions_without_reconnecting(
         assert final["finished"] is True
         assert final["tokens"][1]["text"] == "Amen."
         assert broadcasts.empty()
+
+
+async def test_idle_soniox_sends_keepalive_json_resumes_audio_then_finishes(
+    monkeypatch: pytest.MonkeyPatch, session: ActiveSession, manager: ConnectionManager,
+) -> None:
+    monkeypatch.setattr(soniox_client, "KEEPALIVE_SECONDS", 0.02)
+    finish_requested = asyncio.Event()
+    stood_idle = asyncio.Event()
+    messages: asyncio.Queue[dict] = asyncio.Queue()
+    monkeypatch.setattr(manager, "broadcast", messages.put)
+    silence = b"\x00\x00" * 32
+    speech = b"\x01\x00" * 32
+
+    async def provider(websocket: ServerConnection) -> None:
+        await websocket.recv()  # Session configuration
+        for _ in range(3):
+            assert json.loads(await websocket.recv()) == {"type": "keepalive"}
+        stood_idle.set()
+        assert await websocket.recv() == silence
+        assert await websocket.recv() == speech
+        assert await websocket.recv() == ""
+        await websocket.send(json.dumps({"finished": True, "tokens": []}))
+
+    async with run_translation_with_fixture(monkeypatch, session, manager, provider, finish_requested) as queue:
+        assert (await asyncio.wait_for(messages.get(), 1))["caption_state"] == "live"
+        await asyncio.wait_for(stood_idle.wait(), 1)
+        queue.put_nowait(silence)
+        queue.put_nowait(speech)
+        finish_requested.set()
+        assert (await asyncio.wait_for(messages.get(), 1))["finished"]
+        assert messages.empty()
+
+
+async def test_prolonged_backlog_only_sends_fresh_audio_and_marks_exact_passage(
+    monkeypatch: pytest.MonkeyPatch, session: ActiveSession, manager: ConnectionManager,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    messages: asyncio.Queue[dict] = asyncio.Queue()
+    monkeypatch.setattr(manager, "broadcast", messages.put)
+    buffer = LiveAudioBuffer()
+    finish_requested = asyncio.Event()
+    session.audio_device_framerate = 1000
+    now = time.monotonic()
+    for position in range(84_375):  # 90 minutes of 1024-frame packets at 16 kHz
+        buffer.offer(b"\x00\x00", now - 2.0)
+    assert buffer.qsize() == LIVE_AUDIO_MAX_CHUNKS
+    latest = CapturedChunk(b"\x01\x00" * 100, "real-segment", 950, 1000, 1, 6000)
+    buffer.offer(latest, now)
+
+    async def provider(websocket: ServerConnection) -> None:
+        await websocket.recv()
+        assert await websocket.recv() == bytes(latest)
+        await websocket.send(json.dumps({"tokens": [
+            {"text": "Amin.", "is_final": True, "language": "id", "translation_status": "original",
+             "start_ms": 5, "end_ms": 90},
+            {"text": "Amen.", "is_final": True, "language": "en", "translation_status": "translation"},
+            {"text": "<end>", "is_final": True},
+        ]}))
+        assert await websocket.recv() == ""
+        await websocket.send(json.dumps({"finished": True, "tokens": []}))
+
+    async with run_translation_with_fixture(monkeypatch, session, manager, provider, finish_requested,
+                                            audio_queue=buffer):
+        assert (await asyncio.wait_for(messages.get(), 1))["caption_state"] == "live"
+        payload = await asyncio.wait_for(messages.get(), 1)
+        passage, = LivePassages().observe(payload)
+        assert passage.id_text == "Amin."
+        assert passage.en_text == "Amen."
+        assert passage.gap is True
+        assert (passage.start_ms, passage.end_ms) == (6005, 6090)
+        assert passage.audio_ranges == [{"segment_id": "real-segment", "start_frame": 955, "end_frame": 1040}]
+        assert "84375 delayed audio chunks" in caplog.text
+        finish_requested.set()
+        assert (await asyncio.wait_for(messages.get(), 1))["finished"]
+        await asyncio.wait_for(buffer.join(), 1)
+
+
+async def test_stalled_provider_send_reconnects_and_accepts_new_audio(
+    monkeypatch: pytest.MonkeyPatch, session: ActiveSession, manager: ConnectionManager,
+) -> None:
+    monkeypatch.setattr(soniox_client, "SEND_TIMEOUT_SECONDS", 0.035)
+    monkeypatch.setattr(soniox_client, "RETRY_DELAY_SECONDS", 0.015)
+    original_send = AsyncRealtimeSTTSession.send_byte_chunk
+    messages: asyncio.Queue[dict] = asyncio.Queue()
+    new_audio = asyncio.Event()
+    finish_requested = asyncio.Event()
+    connections = 0
+    monkeypatch.setattr(manager, "broadcast", messages.put)
+
+    async def stalled_send(stream: AsyncRealtimeSTTSession, chunk: bytes) -> None:
+        if chunk == b"stalled":
+            await asyncio.Event().wait()
+        await original_send(stream, chunk)
+
+    monkeypatch.setattr(AsyncRealtimeSTTSession, "send_byte_chunk", stalled_send)
+
+    async def provider(websocket: ServerConnection) -> None:
+        nonlocal connections
+        connections += 1
+        await websocket.recv()
+        if connections == 1:
+            await websocket.wait_closed()
+            return
+        assert await websocket.recv() == b"fresh"
+        new_audio.set()
+        assert await websocket.recv() == ""
+        await websocket.send(json.dumps({"finished": True, "tokens": []}))
+
+    async with run_translation_with_fixture(monkeypatch, session, manager, provider, finish_requested, b"stalled") as queue:
+        assert (await asyncio.wait_for(messages.get(), 1))["caption_state"] == "live"
+        assert (await asyncio.wait_for(messages.get(), 1))["caption_state"] == "reconnecting"
+        queue.put_nowait(b"fresh")
+        assert (await asyncio.wait_for(messages.get(), 1))["caption_state"] == "live"
+        await asyncio.wait_for(new_audio.wait(), 1)
+        finish_requested.set()
+        assert (await asyncio.wait_for(messages.get(), 1))["finished"]
+        assert connections == 2

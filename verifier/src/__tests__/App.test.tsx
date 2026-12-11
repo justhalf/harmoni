@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import App from '../App';
-import type { Changes, Correction, Passage } from '../api';
+import type { Changes, Correction, Passage, ReviewCase } from '../api';
 
 const service = { service_id: 'ku1-service', name: 'KU1', day: '2026-12-11', state: 'live' };
 const assignment = { assignment_id: 'maya-ku1', verifier_id: 'maya', name: 'Maya', service };
@@ -243,10 +243,14 @@ describe('Live corrections', () => {
 });
 
 describe('Private review', () => {
+    const openFlag: ReviewCase = {
+        case_id: 'report-1', source: 'audience', version: 2, state: 'open', passage_id: passage.passage_id,
+        observed_revision: 1, created_at: 1_797_000_000, counts: { passage: 1, id: 1, en: 1, both: 1 }, current: passage,
+    };
+
     it('shows exclusive reporting groups and resolves a case with its reviewed version', async () => {
         let resolved = false;
-        const reports = [{ case_id: 'report-1', source: 'audience', version: 2, state: 'open', passage_id: passage.passage_id,
-            observed_revision: 1, created_at: 1_797_000_000, counts: { passage: 1, id: 1, en: 1, both: 1 }, current: passage }];
+        const reports = [openFlag];
         const fetcher = mockServer((path) => {
             if (path === `${rootPath}/flags`) return json({ cases: resolved ? [] : reports });
             if (path === `${rootPath}/flags/report-1/disposition`) {
@@ -256,7 +260,7 @@ describe('Private review', () => {
         });
         render(<App />);
         await screen.findByRole('button', { name: /Paulus menulis/ });
-        fireEvent.click(screen.getByRole('button', { name: 'Review queue' }));
+        fireEvent.click(await screen.findByRole('button', { name: 'Review queue (1)' }));
         fireEvent.click(await screen.findByRole('button', { name: 'Open flag' }));
         const details = within(screen.getByRole('region', { name: 'Private flag details' }));
         expect(details.getByText('4 reporting browsers')).toBeInTheDocument();
@@ -266,6 +270,64 @@ describe('Private review', () => {
         const [, options] = fetcher.mock.calls.find(([path]) => String(path).endsWith('/disposition'))!;
         expect(JSON.parse(String(options?.body))).toMatchObject({ state: 'resolved', version: 2 });
         expect(await screen.findByText('Flag resolved.')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Review queue (0)' })).toBeInTheDocument();
         expect(fetcher.mock.calls.some(([path]) => path === correctionPath)).toBe(false);
+    });
+
+    it('counts open flag cases and focuses the editor inside the flag chosen', async () => {
+        const second: ReviewCase = { ...openFlag, case_id: 'report-2', source: 'verifier', counts: undefined };
+        const resolved: ReviewCase = { ...openFlag, case_id: 'closed', state: 'resolved' };
+        mockServer((path) => {
+            if (path === `${rootPath}/flags`) return json({ cases: [openFlag, second, resolved] });
+            if (path === `${rootPath}/editorial`) {
+                return json({ draft: null, suggestions: [{ suggestion_id: 's1', passage_id: passage.passage_id,
+                    base_revision: 1, state: 'open', changes: { en: 'Peace.' } }] });
+            }
+        });
+        render(<App />);
+        expect(await screen.findByRole('button', { name: 'Review queue (2)' })).toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: 'Review queue (2)' }));
+        expect(await screen.findByRole('button', { name: 'Open suggestion' })).toBeInTheDocument();
+        const [firstCard, secondCard] = screen.getAllByRole('article');
+        const open = within(secondCard).getByRole('button', { name: 'Open flag' });
+        fireEvent.click(open);
+        expect(open).toHaveAttribute('aria-expanded', 'true');
+        fireEvent.click(within(secondCard).getByRole('button', { name: 'Edit passage' }));
+        const field = within(secondCard).getByRole('textbox', { name: 'Indonesian (ID)' });
+        expect(field).toHaveFocus();
+        expect(within(firstCard).queryByRole('textbox')).not.toBeInTheDocument();
+        fireEvent.keyDown(field, { key: 'Escape' });
+        expect(open).toHaveFocus();
+        expect(open).toHaveAttribute('aria-expanded', 'false');
+        expect(screen.getByRole('button', { name: 'Review queue (2)' })).toBeInTheDocument();
+    });
+
+    it.each(['before', 'after'])('clears a dismissal when changing views %s the response', async (timing) => {
+        let dismissed = false;
+        let confirmDismissal: (response: Response) => void = () => { throw new Error('Dismissal not requested'); };
+        mockServer((path) => {
+            if (path === `${rootPath}/flags`) return json({ cases: dismissed ? [] : [openFlag] });
+            if (path === `${rootPath}/flags/report-1/disposition`) {
+                return new Promise<Response>((resolve) => { confirmDismissal = resolve; });
+            }
+        });
+        render(<App />);
+        fireEvent.click(await screen.findByRole('button', { name: 'Review queue (1)' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Open flag' }));
+        const dismiss = await screen.findByRole('button', { name: 'Dismiss flag' });
+        await waitFor(() => expect(dismiss).toBeEnabled());
+        fireEvent.click(dismiss);
+        if (timing === 'before') fireEvent.click(screen.getByRole('button', { name: 'All passages' }));
+        await act(async () => {
+            dismissed = true;
+            confirmDismissal(json({ state: 'dismissed' }));
+        });
+        if (timing === 'after') {
+            expect(await screen.findByText('Flag dismissed.')).toBeInTheDocument();
+            fireEvent.click(screen.getByRole('button', { name: 'All passages' }));
+        }
+        expect(screen.queryByText('Flag dismissed.')).not.toBeInTheDocument();
+        fireEvent.click(await screen.findByRole('button', { name: 'Review queue (0)' }));
+        expect(screen.queryByText('Flag dismissed.')).not.toBeInTheDocument();
     });
 });

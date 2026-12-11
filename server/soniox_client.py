@@ -11,6 +11,7 @@ from soniox import AsyncSonioxClient
 from soniox.realtime.async_stt import AsyncRealtimeSTTSession
 from soniox.types import RealtimeSTTConfig, TranslationConfig
 
+from audio_buffer import LIVE_AUDIO_MAX_AGE_SECONDS, QueuedAudio
 from audio_samples import AudioSample, play_audio_sample_once
 from audio_timeline import AudioTimeline
 from models import ActiveSession, ConnectionManager
@@ -20,6 +21,8 @@ logger = logging.getLogger("harmoni")
 load_dotenv()
 SONIOX_API_KEY = os.getenv("SONIOX_API_KEY", "missing_key")
 RETRY_DELAY_SECONDS = 5
+KEEPALIVE_SECONDS = 5.0
+SEND_TIMEOUT_SECONDS = 2.0
 
 
 def _translation_config(sample_rate: int, channels: int) -> RealtimeSTTConfig:
@@ -141,10 +144,28 @@ async def _stream_captions(
     close_input: Callable[[], Awaitable[None]] | None = None,
 ) -> bool:
     async def send_audio() -> None:
-        async for chunk in chunks:
-            await stream.send_byte_chunk(chunk)
-            if timeline is not None:
-                timeline.sent(chunk)
+        iterator = aiter(chunks)
+        reading = asyncio.ensure_future(anext(iterator))
+        try:
+            while True:
+                ready, _ = await asyncio.wait((reading,), timeout=KEEPALIVE_SECONDS)
+                if not ready:
+                    # Preserve the pending read while Soniox has no PCM to consume.
+                    async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
+                        await stream.keep_alive()
+                    continue
+                try:
+                    chunk = reading.result()
+                except StopAsyncIteration:
+                    return
+                async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
+                    await stream.send_byte_chunk(chunk)
+                if timeline is not None:
+                    timeline.sent(chunk)
+                reading = asyncio.ensure_future(anext(iterator))
+        finally:
+            reading.cancel()
+            await asyncio.gather(reading, return_exceptions=True)
 
     async def receive_text() -> bool:
         async for event in stream.receive_events():
@@ -239,48 +260,70 @@ async def translate_rehearsal_audio(
 
 
 async def soniox_translation_task(
-    audio_queue: asyncio.Queue[bytes],
+    audio_queue: asyncio.Queue[QueuedAudio | bytes],
     manager: ConnectionManager,
     session: ActiveSession,
     finish_requested: asyncio.Event | None = None,
 ) -> None:
     """Maintain the upstream connection for a single active service."""
     finish_requested = finish_requested if finish_requested is not None else asyncio.Event()
+    last_sequence = 0
 
-    async def queued_audio() -> AsyncIterator[bytes]:
-        while chunk := await audio_queue.get():
-            yield chunk
+    async def queued_audio(timeline: AudioTimeline) -> AsyncIterator[bytes]:
+        nonlocal last_sequence
+        last_expired = last_sequence
+        while True:
+            chunk = await audio_queue.get()
+            audio_queue.task_done()
+            if not chunk:
+                if last_expired > last_sequence:
+                    logger.warning("Live captions skipped %d delayed audio chunks at End.", last_expired - last_sequence)
+                return
+            if isinstance(chunk, QueuedAudio):
+                if time.monotonic() - chunk.captured_at > LIVE_AUDIO_MAX_AGE_SECONDS:
+                    last_expired = chunk.sequence
+                    continue
+                missed = chunk.sequence - last_sequence - 1
+                if missed > 0:
+                    timeline.mark_gap()
+                    logger.warning("Live captions skipped %d delayed audio chunks.", missed)
+                last_sequence = chunk.sequence
+                yield chunk.pcm
+            else:
+                yield chunk
 
     async def close_input() -> None:
         # The producer is paused. A FIFO marker lets the in-flight send and all
         # accepted frames finish before Soniox receives its end-of-stream.
         await audio_queue.put(b"")
 
+    async def wait_to_retry() -> None:
+        try:
+            await asyncio.wait_for(finish_requested.wait(), RETRY_DELAY_SECONDS)
+        except TimeoutError:
+            pass
+
     async with _make_soniox_client() as client:
-        connected_before = False
-        while True:
+        while not finish_requested.is_set():
             if session.audio_device_index == -1:
-                await asyncio.sleep(RETRY_DELAY_SECONDS)
+                await wait_to_retry()
                 continue
 
             try:
                 logger.info("Connecting to Soniox...")
                 config = _translation_config(session.audio_device_framerate, session.audio_device_channels)
                 async with client.realtime.stt.connect(config=config) as stream:
-                    # Start already emptied standby audio. Preserve the opening
-                    # words during the first handshake, but catch up on reconnect.
-                    if connected_before:
-                        while not audio_queue.empty():
-                            audio_queue.get_nowait()
-                    connected_before = True
+                    if finish_requested.is_set():
+                        return
                     offset_ms = int((time.time() - session.session_start_ts) * 1000) if session.session_start_ts else 0
+                    timeline = AudioTimeline(session.audio_device_framerate, session.audio_device_channels)
 
                     session.soniox_connected = True
                     session.soniox_reconnecting = False
                     await manager.broadcast(session.caption_status_message())
                     await _stream_captions(
-                        stream, queued_audio(), manager.broadcast, offset_ms, finish_requested,
-                        timeline=AudioTimeline(session.audio_device_framerate, session.audio_device_channels),
+                        stream, queued_audio(timeline), manager.broadcast, offset_ms, finish_requested,
+                        timeline=timeline,
                         close_input=close_input,
                     )
             except Exception as error:
@@ -291,4 +334,4 @@ async def soniox_translation_task(
             session.soniox_connected = False
             session.soniox_reconnecting = True
             await manager.broadcast(session.caption_status_message())
-            await asyncio.sleep(RETRY_DELAY_SECONDS)
+            await wait_to_retry()

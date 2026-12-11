@@ -39,6 +39,16 @@ def as_pcm16(raw_frames: bytes, sample_width: int) -> bytes:
     return raw_frames
 
 
+def audio_peaks(pcm: bytes, channels: int) -> tuple[float, ...]:
+    """Return normalized Int16 peaks for the complete frames in this audio chunk."""
+    frame_bytes = channels * 2
+    end = len(pcm) - len(pcm) % frame_bytes
+    if end == 0:
+        return ()
+    samples = np.frombuffer(memoryview(pcm)[:end], dtype="<i2").reshape(-1, channels)
+    return tuple((np.abs(samples.astype(np.int32)).max(axis=0) / 32768).tolist())
+
+
 async def play_audio_sample_once(sample: AudioSample) -> AsyncIterator[bytes]:
     """Yield one real-time pass over a sample, starting at its first frame."""
     audio = sample.stream
