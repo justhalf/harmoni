@@ -83,6 +83,29 @@ const generateId = () => {
     return Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
 };
 
+const captionBoundary = (): TextSpan => ({ id: generateId(), en: '', orig: '', isLineBreak: true });
+
+function appendCaptions(previous: TextSpan[], incoming: TextSpan[]): TextSpan[] {
+    const next = [...previous];
+    for (const span of incoming) {
+        const last = next[next.length - 1];
+        if (!last || last.isLineBreak || last.isSystemMessage) {
+            if (!span.isLineBreak) next.push(span);
+        } else if (span.isLineBreak) {
+            next.push(span);
+        } else {
+            next[next.length - 1] = {
+                ...last,
+                en: last.en + span.en,
+                orig: last.orig + span.orig,
+                start_ms: last.start_ms ?? span.start_ms,
+                end_ms: span.end_ms ?? last.end_ms,
+            };
+        }
+    }
+    return next;
+}
+
 // --- HOOKS ---
 
 // WAKE LOCK HOOK (Lesson #10):
@@ -149,7 +172,7 @@ export default function App() {
     const [draftTextOrig, setDraftTextOrig] = useState('');
     const [spans, setSpans] = useState<TextSpan[]>([]);
     const [draftTextEn, setDraftTextEn] = useState('');
-    const [selectedSpan, setSelectedSpan] = useState<TextSpan | null>(null);
+    const [selectedSpanId, setSelectedSpanId] = useState<string | null>(null);
     const [followingLive, setFollowingLive] = useState(true);
     const [showMoreBelow, setShowMoreBelow] = useState(false);
 
@@ -233,8 +256,10 @@ export default function App() {
 
     const ttsBufferRef = useRef('');
 
-    // Buffer for Original words arriving before English chunks
-    const pendingOrigRef = useRef('');
+    const stopReadingCaptions = useCallback(() => {
+        ttsBufferRef.current = '';
+        window.speechSynthesis?.cancel();
+    }, []);
 
     const scrollRefEn = useRef<HTMLDivElement>(null);
     const scrollRefOrig = useRef<HTMLDivElement>(null);
@@ -306,12 +331,12 @@ export default function App() {
     }, []);
 
     const closeExcerpt = useCallback(() => {
-        setSelectedSpan(null);
+        setSelectedSpanId(null);
         excerptTriggerRef.current?.focus({ preventScroll: true });
     }, []);
 
     useEffect(() => {
-        if (!isDisplayMenuOpen && !selectedSpan) return;
+        if (!isDisplayMenuOpen && !selectedSpanId) return;
         const handleKey = (event: KeyboardEvent) => {
             if (event.key !== 'Escape') return;
             if (isDisplayMenuOpen) closeSettings();
@@ -328,22 +353,20 @@ export default function App() {
             document.removeEventListener('keydown', handleKey);
             document.removeEventListener('pointerdown', handlePointer);
         };
-    }, [isDisplayMenuOpen, selectedSpan, closeSettings, closeExcerpt]);
+    }, [isDisplayMenuOpen, selectedSpanId, closeSettings, closeExcerpt]);
 
     const hasLoadedFromStorageRef = useRef(false);
 
-    // Initial load from localStorage
-    useEffect(() => {
-        if (!sessionToken) return; // Do not load into state while on login screen
-        if (hasLoadedFromStorageRef.current) return; // Only do this once
+    const restoreSavedCaptions = useCallback((nextService: number | null | undefined) => {
+        if (hasLoadedFromStorageRef.current) return;
         hasLoadedFromStorageRef.current = true;
 
         const saved = localStorage.getItem(STORAGE_KEY);
         if (saved) {
             try {
                 const { expiry, lastSaved, sessionStartedAt, spans: savedSpans } = JSON.parse(saved);
-                if (typeof sessionStartedAt === 'number') serviceStartedAt.current = sessionStartedAt;
-                if (Date.now() < expiry) {
+                if (Date.now() < expiry && (nextService === undefined || (nextService !== null && sessionStartedAt === nextService))) {
+                    if (typeof sessionStartedAt === 'number') serviceStartedAt.current = sessionStartedAt;
                     const filteredSpans = savedSpans.filter((s: TextSpan) => !s.isSystemMessage);
 
                     if (filteredSpans.length > 0) {
@@ -368,7 +391,7 @@ export default function App() {
                 localStorage.removeItem(STORAGE_KEY);
             }
         }
-    }, [sessionToken]);
+    }, []);
 
     // Save to localStorage on change
     useEffect(() => {
@@ -405,11 +428,10 @@ export default function App() {
         const wsUrl = `${wsHost}//${window.location.host}/ws/listen`;
         const ws = new WebSocket(wsUrl);
         let reconnectTimeout: number | undefined;
+        let socketConfirmed = false;
 
         ws.onopen = () => {
             ws.send(JSON.stringify({ token: sessionToken, is_admin: false }));
-            setConnectionState('connected');
-            setErrorMsg('');
         };
 
         ws.onmessage = (event) => {
@@ -422,13 +444,15 @@ export default function App() {
                     const activated = payload.soniox_activated === true;
                     const connected = payload.soniox_connected === true;
                     const nextService = payload.session_started_at;
-                    if (activated && typeof nextService === 'number' && nextService !== serviceStartedAt.current) {
+                    restoreSavedCaptions(nextService);
+                    if (nextService !== undefined && nextService !== serviceStartedAt.current) {
                         setSpans([]);
-                        setSelectedSpan(null);
+                        setSelectedSpanId(null);
                         localStorage.removeItem(STORAGE_KEY);
                         serviceStartedAt.current = nextService;
                         serviceWasActive.current = false;
                         serviceWasLive.current = false;
+                        stopReadingCaptions();
                         followLatest();
                     }
 
@@ -450,50 +474,44 @@ export default function App() {
 
                     serviceWasActive.current = activated;
                     if (nextState === 'live') serviceWasLive.current = true;
+                    if (nextState === 'reconnecting' && serviceWasLive.current) {
+                        setSpans(previous => appendCaptions(previous, [captionBoundary()]));
+                    }
                     if (!activated) serviceWasLive.current = false;
                     if (nextState !== 'live') {
                         setDraftTextEn('');
                         setDraftTextOrig('');
-                        pendingOrigRef.current = '';
                         ttsBufferRef.current = '';
+                        if (nextState === 'reconnecting') stopReadingCaptions();
                     }
+                    socketConfirmed = true;
+                    setConnectionState('connected');
+                    setErrorMsg('');
                     setHasConnectedOnce(true);
                     setCaptionState(nextState);
                     return;
                 }
 
-                if (payload.tokens && Array.isArray(payload.tokens)) {
-                    // Separate containers for this chunk tick
+                if (socketConfirmed && Array.isArray(payload.tokens)) {
                     const incomingSpans: TextSpan[] = [];
-                    let newDraftOrig = '';
-                    let newDraftEn = '';
-                    let currentSpanEn = '';
-                    let minStartMs: number | undefined = undefined;
-                    let maxEndMs: number | undefined = undefined;
+                    let draftOrig = '';
+                    let draftEn = '';
+                    let finalized: TextSpan | undefined;
 
-                    payload.tokens.forEach((token) => {
-                        // Per user request, STRICT routing based on Soniox doc status
-                        const isTranslation = token.translation_status === 'translation' || token.translation_status === 'none';
-                        const isOriginal = token.translation_status === 'original' || token.translation_status === 'none' || token.translation_status === undefined;
+                    const flushFinal = () => {
+                        if (finalized) incomingSpans.push(finalized);
+                        finalized = undefined;
+                    };
 
-                        // Capture timestamps from any final token
-                        if (token.is_final) {
-                            if (token.start_ms !== undefined && token.start_ms !== null) {
-                                minStartMs = minStartMs === undefined ? token.start_ms : Math.min(minStartMs, token.start_ms);
-                            }
-                            if (token.end_ms !== undefined && token.end_ms !== null) {
-                                maxEndMs = maxEndMs === undefined ? token.end_ms : Math.max(maxEndMs, token.end_ms);
-                            }
-                        }
-
-                        // Handle <end> marker spacing explicitly as a layout block rather than \n text
-                        // This prevents highlight bugs and popovers attaching to invisible space
-                        if (token.text === '<end>') {
+                    for (const token of payload.tokens) {
+                        if (token.text === '<end>' || token.text === '<fin>') {
                             if (token.is_final) {
-                                // Flush TTS buffer if enabled
+                                flushFinal();
+                                incomingSpans.push(captionBoundary());
                                 const tts = ttsSettingsRef.current;
-                                if (tts.enabled && ttsBufferRef.current.trim()) {
-                                    const utterance = new SpeechSynthesisUtterance(ttsBufferRef.current.trim());
+                                const text = ttsBufferRef.current.trim();
+                                if (tts.enabled && text && speechAvailable) {
+                                    const utterance = new SpeechSynthesisUtterance(text);
                                     utterance.lang = 'en';
                                     utterance.volume = tts.volume;
                                     const voice = tts.voices.find(v => v.voiceURI === tts.voiceURI);
@@ -501,99 +519,42 @@ export default function App() {
                                     window.speechSynthesis.speak(utterance);
                                 }
                                 ttsBufferRef.current = '';
-
-                                // Flush anything currently in the buffer before adding the break
-                                if (currentSpanEn || pendingOrigRef.current) {
-                                    incomingSpans.push({
-                                        id: generateId(),
-                                        en: currentSpanEn,
-                                        orig: pendingOrigRef.current,
-                                        start_ms: minStartMs,
-                                        end_ms: maxEndMs
-                                    });
-                                    currentSpanEn = '';
-                                    pendingOrigRef.current = '';
-                                    minStartMs = undefined;
-                                    maxEndMs = undefined;
-                                }
-                                incomingSpans.push({ id: generateId(), en: '', orig: '', isLineBreak: true });
                             }
-                            return; // Skip normal text processing for <end>
+                            continue;
                         }
+
+                        const isTranslation = token.translation_status === 'translation' || token.translation_status === 'none';
+                        const isOriginal = token.translation_status !== 'translation';
 
                         if (token.is_final) {
+                            finalized ??= { id: generateId(), en: '', orig: '' };
                             if (isTranslation) {
-                                // Accumulate translation text within this frame
-                                currentSpanEn += token.text;
+                                finalized.en += token.text;
                                 if (ttsSettingsRef.current.enabled) ttsBufferRef.current += token.text;
                             }
-                            if (isOriginal) {
-                                // Accumulate original text to be attached to the upcoming translation
-                                pendingOrigRef.current += token.text;
+                            if (isOriginal) finalized.orig += token.text;
+                            if (token.start_ms != null) {
+                                finalized.start_ms = Math.min(finalized.start_ms ?? token.start_ms, token.start_ms);
+                            }
+                            if (token.end_ms != null) {
+                                finalized.end_ms = Math.max(finalized.end_ms ?? token.end_ms, token.end_ms);
                             }
                         } else {
-                            if (isTranslation) newDraftEn += token.text;
-                            if (isOriginal) newDraftOrig += token.text;
+                            if (isTranslation) draftEn += token.text;
+                            if (isOriginal) draftOrig += token.text;
                         }
-                    });
-
-                    // Flush any remaining English text at the end of the frame
-                    if (currentSpanEn) {
-                        incomingSpans.push({
-                            id: generateId(),
-                            en: currentSpanEn,
-                            orig: pendingOrigRef.current,
-                            start_ms: minStartMs,
-                            end_ms: maxEndMs
-                        });
-                        pendingOrigRef.current = '';
                     }
 
-                    // Update UI states
-                    setDraftTextOrig(pendingOrigRef.current + newDraftOrig);
+                    // Speech and translation are independent token streams within one utterance.
+                    // WebSocket packet boundaries do not tell us where an excerpt ends.
+                    flushFinal();
+                    if (incomingSpans.length > 0) setSpans(previous => appendCaptions(previous, incomingSpans));
+                    setDraftTextEn(draftEn);
+                    setDraftTextOrig(draftOrig);
 
-                    if (incomingSpans.length > 0) {
-                        setSpans(prev => {
-                            const newSpans = [...prev];
-
-                            incomingSpans.forEach(newSpan => {
-                                if (newSpans.length === 0) {
-                                    newSpans.push(newSpan);
-                                    return;
-                                }
-
-                                const last = newSpans[newSpans.length - 1];
-
-                                // Consolidate consecutive spans IF AND ONLY IF they share the exact same Original context
-                                // meaning they belong to the same translation block.
-                                // Linebreaks are never consolidated with text.
-                                if (!newSpan.isLineBreak && !last.isLineBreak &&
-                                    ((last.orig === newSpan.orig && newSpan.orig !== '') ||
-                                        (last.orig === '' && newSpan.orig === ''))) {
-
-                                    newSpans[newSpans.length - 1] = {
-                                        ...last,
-                                        en: last.en + newSpan.en,
-                                        end_ms: newSpan.end_ms ?? last.end_ms
-                                    };
-                                } else {
-                                    // Differing context or it's a linebreak -> push as distinct span
-                                    newSpans.push(newSpan);
-                                }
-                            });
-
-                            return newSpans;
-                        });
-                    }
-
-                    setDraftTextEn(newDraftEn);
-
-                    // Handle auto-scroll or "more below" indicator
                     if (shouldAutoScrollRef.current) {
-                        // We are actively anchored to bottom; the useEffect will handle DOM scrolling.
                         setShowMoreBelow(false);
-                    } else if (newDraftEn || newDraftOrig || incomingSpans.length > 0) {
-                        // We are scrolling up, and new text arrived. Emphasize More Below.
+                    } else if (draftEn || draftOrig || incomingSpans.length > 0) {
                         setShowMoreBelow(true);
                     }
                 }
@@ -611,10 +572,10 @@ export default function App() {
             setCaptionState(null);
             setDraftTextEn('');
             setDraftTextOrig('');
-            pendingOrigRef.current = '';
-            ttsBufferRef.current = '';
+            stopReadingCaptions();
+            if (serviceWasLive.current) setSpans(previous => appendCaptions(previous, [captionBoundary()]));
             if (event.code === 1008) {
-                setSelectedSpan(null);
+                setSelectedSpanId(null);
                 setIsTtsEnabled(false);
                 setIsDisplayMenuOpen(false);
                 setHasConnectedOnce(false);
@@ -641,7 +602,7 @@ export default function App() {
             window.clearTimeout(reconnectTimeout);
             releaseWakeLock();
         };
-    }, [sessionToken, reconnectTrigger, requestWakeLock, releaseWakeLock, followLatest]);
+    }, [sessionToken, reconnectTrigger, requestWakeLock, releaseWakeLock, followLatest, restoreSavedCaptions, stopReadingCaptions, speechAvailable]);
 
     // Pre-validate token via HTTP before attempting WebSocket connection
     const validateToken = async (token: string) => {
@@ -681,6 +642,8 @@ export default function App() {
         ? captionState
         : connectionState === 'error' || hasConnectedOnce ? 'reconnecting' : 'connecting';
     const status = captionStatus[activeState];
+    const visibleSpans = hasConnectedOnce ? spans : [];
+    const selectedSpan = visibleSpans.find(span => span.id === selectedSpanId);
 
     return (
         <main
@@ -705,7 +668,7 @@ export default function App() {
                         <div ref={scrollRefEn} onScroll={handleScroll} role="region" aria-label="English caption transcript" tabIndex={0} className={`min-h-0 flex-1 overflow-y-auto overscroll-contain rounded-b-2xl sm:rounded-b-3xl ${focusRing}`}>
                             <CaptionStream
                                 language="en"
-                                spans={spans}
+                                spans={visibleSpans}
                                 draft={draftTextEn}
                                 emptyTitle={status.title}
                                 emptyDescription={status.description}
@@ -714,7 +677,7 @@ export default function App() {
                                 onSelect={(span, trigger) => {
                                     excerptTriggerRef.current = trigger;
                                     setIsDisplayMenuOpen(false);
-                                    setSelectedSpan(current => current?.id === span.id ? null : span);
+                                    setSelectedSpanId(current => current === span.id ? null : span.id);
                                 }}
                             />
                         </div>
@@ -741,7 +704,7 @@ export default function App() {
                                 <h2 id="original-captions" className="text-sm font-semibold sm:text-base">Original Indonesian</h2>
                             </header>
                             <div ref={scrollRefOrig} onScroll={handleScroll} role="region" aria-label="Original Indonesian transcript" tabIndex={0} className={`min-h-0 flex-1 overflow-y-auto overscroll-contain rounded-b-2xl sm:rounded-b-3xl ${focusRing}`}>
-                                <CaptionStream language="id" spans={spans} draft={draftTextOrig} emptyTitle="Indonesian speech will appear here" sizeClass={originalSizeClasses[fontSize]} />
+                                <CaptionStream language="id" spans={visibleSpans} draft={draftTextOrig} emptyTitle="Indonesian speech will appear here" sizeClass={originalSizeClasses[fontSize]} />
                             </div>
                         </section>
                     )}
@@ -776,7 +739,7 @@ export default function App() {
                         aria-controls={isDisplayMenuOpen ? 'caption-settings' : undefined}
                         className={buttonStyle}
                         onClick={() => {
-                            setSelectedSpan(null);
+                            setSelectedSpanId(null);
                             setIsDisplayMenuOpen(current => !current);
                         }}
                     >

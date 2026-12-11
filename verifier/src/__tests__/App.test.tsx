@@ -208,6 +208,91 @@ describe('Token Prompt', () => {
         expect(screen.getByText('Next service caption')).toBeInTheDocument();
     });
 
+    it('keeps both panels at the reviewed caption until More Below is selected', async () => {
+        vi.spyOn(globalThis, 'fetch')
+            .mockResolvedValueOnce({ ok: true, json: async () => ({ status: 'online' }) } as Response)
+            .mockResolvedValueOnce({ ok: true, json: async () => ({ valid: true }) } as Response);
+
+        render(<App />);
+
+        const input = screen.getByPlaceholderText(/enter passphrase/i);
+        await waitFor(() => expect(input).toBeEnabled());
+        fireEvent.change(input, { target: { value: 'sample-passphrase' } });
+        fireEvent.click(screen.getByText('Connect to Stream'));
+        await waitFor(() => expect(MockWebSocket.latest?.send).toHaveBeenCalled());
+
+        const english = screen.getByRole('region', { name: 'English caption transcript' });
+        const original = screen.getByRole('region', { name: 'Original Indonesian transcript' });
+        let panelHeight = 500;
+        for (const panel of [english, original]) {
+            vi.spyOn(panel, 'scrollHeight', 'get').mockImplementation(() => panelHeight);
+            vi.spyOn(panel, 'clientHeight', 'get').mockReturnValue(200);
+            let top = 0;
+            Object.defineProperty(panel, 'scrollTop', {
+                get: () => top,
+                set: (value: number) => { top = Math.min(value, panelHeight - 200); },
+            });
+        }
+
+        const socket = MockWebSocket.latest!;
+        const emitFinalCaption = (text: string) => socket.emit({
+            tokens: [{ text, is_final: true, translation_status: 'none' }],
+        });
+
+        socket.emit({ type: 'status', caption_state: 'live', session_started_at: 1 });
+        emitFinalCaption('First caption');
+        expect(english.scrollTop).toBe(300);
+        expect(original.scrollTop).toBe(300);
+
+        original.scrollTop = 100;
+        fireEvent.scroll(original);
+        expect(english.scrollTop).toBe(100);
+
+        panelHeight = 550;
+        emitFinalCaption('More captions');
+        expect(original.scrollTop).toBe(100);
+        expect(english.scrollTop).toBe(100);
+
+        const jump = screen.getByRole('button', { name: 'More Below' });
+        expect(english).not.toContainElement(jump);
+        fireEvent.click(jump);
+        expect(english.scrollTop).toBe(350);
+        expect(original.scrollTop).toBe(350);
+        expect(screen.queryByRole('button', { name: 'More Below' })).not.toBeInTheDocument();
+    });
+
+    it('shows finalized Indonesian before its English packet and keeps repeated utterances', async () => {
+        vi.spyOn(globalThis, 'fetch')
+            .mockResolvedValueOnce({ ok: true, json: async () => ({ status: 'online' }) } as Response)
+            .mockResolvedValueOnce({ ok: true, json: async () => ({ valid: true }) } as Response);
+
+        render(<App />);
+        const input = screen.getByPlaceholderText(/enter passphrase/i);
+        await waitFor(() => expect(input).toBeEnabled());
+        fireEvent.change(input, { target: { value: 'sample-passphrase' } });
+        fireEvent.click(screen.getByText('Connect to Stream'));
+        await waitFor(() => expect(MockWebSocket.latest?.send).toHaveBeenCalled());
+
+        const socket = MockWebSocket.latest!;
+        const source = { text: 'Amin.', translation_status: 'original', is_final: true };
+        const translation = { text: 'Amen.', translation_status: 'translation', is_final: true };
+        const original = screen.getByRole('region', { name: 'Original Indonesian transcript' });
+        const english = screen.getByRole('region', { name: 'English caption transcript' });
+
+        socket.emit({ type: 'status', caption_state: 'live', session_started_at: 1 });
+        socket.emit({ tokens: [source] });
+        expect(original).toHaveTextContent('Amin.');
+
+        socket.emit({ tokens: [translation, { text: '<fin>', is_final: true }] });
+        socket.emit({ tokens: [source, translation, { text: '<end>', is_final: true }] });
+        expect(original.textContent).toBe('Amin.Amin.');
+        expect(english.textContent).toBe('Amen.Amen.');
+
+        socket.emit({ tokens: [{ ...source, text: 'Firman Tuhan.' }] });
+        socket.emit({ type: 'status', caption_state: 'reconnecting', session_started_at: 1 });
+        expect(original).toHaveTextContent('Firman Tuhan.');
+    });
+
     it('disables input when server is offline', async () => {
         vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Network error'));
 

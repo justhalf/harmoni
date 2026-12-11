@@ -179,7 +179,7 @@ describe('live caption viewer', () => {
         MockWebSocket.connections = [];
     });
 
-    it('keeps captions during recovery and clears them for a new service', async () => {
+    const join = async () => {
         vi.spyOn(globalThis, 'fetch').mockResolvedValue({
             ok: true,
             json: () => Promise.resolve({ valid: true }),
@@ -191,8 +191,11 @@ describe('live caption viewer', () => {
         fireEvent.change(input, { target: { value: 'service-passphrase' } });
         fireEvent.click(screen.getByRole('button', { name: 'Open live captions' }));
         await waitFor(() => expect(MockWebSocket.connections[0]?.send).toHaveBeenCalledTimes(1));
-        const socket = MockWebSocket.connections[0];
-        const send = (payload: object) => act(() => socket.onmessage?.({ data: JSON.stringify(payload) }));
+        return (payload: object) => act(() => MockWebSocket.connections[0].onmessage?.({ data: JSON.stringify(payload) }));
+    };
+
+    it('keeps captions during recovery and clears them for a new service', async () => {
+        const send = await join();
 
         // Old servers still send only the two status flags.
         send({ type: 'status', soniox_activated: false, soniox_connected: false });
@@ -227,5 +230,62 @@ describe('live caption viewer', () => {
         expect(screen.queryByText('Good morning.')).toBeNull();
         expect(screen.queryByText('Selamat pagi.')).toBeNull();
         expect(MockWebSocket.connections).toHaveLength(1);
+    });
+
+    it('shows a single live excerpt when original and English tokens arrive across multiple frames', async () => {
+        const send = await join();
+        send({ type: 'status', soniox_activated: true, soniox_connected: true, caption_state: 'live', session_started_at: 100 });
+        fireEvent.click(screen.getByRole('button', { name: 'Original' }));
+        const original = screen.getByRole('region', { name: 'Original Indonesian transcript' });
+
+        send({ tokens: [
+            { text: 'Kasihilah sesamamu', translation_status: 'original', is_final: true },
+            { text: 'Love your neighbour', translation_status: 'translation', is_final: false },
+        ] });
+        expect(within(original).getByText('Kasihilah sesamamu')).toBeVisible();
+        expect(screen.getByText('Love your neighbour')).toBeVisible();
+
+        send({ tokens: [
+            { text: 'Love your neighbour', translation_status: 'translation', is_final: true },
+        ] });
+        fireEvent.click(screen.getByRole('button', { name: 'Love your neighbour' }));
+        send({ tokens: [
+            { text: ' seperti dirimu sendiri.', translation_status: 'original', is_final: true },
+            { text: ' as yourself.', translation_status: 'translation', is_final: true },
+            { text: '<end>', translation_status: 'none', is_final: true },
+        ] });
+
+        expect(screen.getByRole('button', { name: 'Love your neighbour as yourself.' })).toHaveAttribute('aria-expanded', 'true');
+        expect(within(screen.getByRole('complementary')).getByText('Kasihilah sesamamu seperti dirimu sendiri.')).toBeVisible();
+
+        send({ tokens: [
+            { text: 'Damai bagimu.', translation_status: 'original', is_final: true },
+            { text: 'Peace', translation_status: 'translation', is_final: false },
+        ] });
+        send({ type: 'status', soniox_activated: true, soniox_connected: false, caption_state: 'reconnecting', session_started_at: 100 });
+        expect(within(original).getByText('Damai bagimu.')).toBeVisible();
+        expect(screen.queryByText('Peace')).toBeNull();
+    });
+
+    it.each([
+        { name: 'the same', service: 100, visible: true },
+        { name: 'a different', service: 200, visible: false },
+    ])('only restores cached captions after confirming $name ended service', async ({ service, visible }) => {
+        localStorage.setItem('harmoni-transcription-v1', JSON.stringify({
+            expiry: Date.now() + 100000,
+            lastSaved: Date.now(),
+            sessionStartedAt: 100,
+            spans: [{ id: 'old', en: 'Previous service.', orig: 'Ibadah sebelumnya.' }],
+        }));
+        const send = await join();
+        expect(screen.queryByText('Previous service.')).toBeNull();
+
+        send({ type: 'status', soniox_activated: false, soniox_connected: false, caption_state: 'ended', session_started_at: service });
+        expect(screen.getByRole('status')).toHaveTextContent('Service ended');
+        if (visible) {
+            expect(screen.getByText('Previous service.')).toBeVisible();
+        } else {
+            expect(screen.queryByText('Previous service.')).toBeNull();
+        }
     });
 });

@@ -54,7 +54,8 @@ export default function CaptionStream({ language, spans, draft, emptyTitle, empt
     const paragraphs = useMemo(() => groupParagraphs(spans, language), [spans, language]);
     const lastIndex = paragraphs.length - 1;
     const lastSpan = spans[spans.length - 1];
-    const draftStartsParagraph = !lastSpan || lastSpan.isLineBreak || lastSpan.isSystemMessage;
+    const draftStartsParagraph = !lastSpan || lastSpan.isLineBreak || lastSpan.isSystemMessage ||
+        !(language === 'en' ? lastSpan.en : lastSpan.orig);
     const draftText = draft ? <span className="text-muted-light dark:text-muted">{draft}</span> : null;
 
     if (!paragraphs.length && !draft) {

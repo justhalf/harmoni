@@ -10,17 +10,17 @@
  * - activePopoverIdRef (useRef): Prevents stale closures in scroll/resize handlers.
  *   React state (activePopover) can be stale inside event handlers registered in
  *   useEffect. The ref always holds the latest ID. See Lesson #9 pattern.
- * - isAutoScrolling ref: Distinguishes auto-scroll (from new text) vs manual scroll.
- *   Manual scroll dismisses the popover; auto-scroll simply repositions it.
+ * - Keep both panes at the live edge until the operator scrolls back.
  * - overflow-hidden on grid: Prevents the Original text box from growing in height
  *   as new streamed text arrives. Both panels scroll internally instead.
- * - SRT export: Uses start_ms/end_ms from Soniox when available, with fallback
- *   timestamp estimation based on text length.
+ * - SRT export: Use the current service timeline and source speech timestamps.
  * - mousedown dismiss: Uses document-level mousedown (not click) to dismiss the
  *   popover before React's synthetic click phase, ensuring instant response.
  */
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
+import { generateSrt, readCaptionBatch, selectSrtSpans } from './captionStream';
+import type { CaptionSpan as TextSpan, CaptionToken } from './captionStream';
 
 export type CaptionState = 'standby' | 'starting' | 'live' | 'reconnecting' | 'ended';
 
@@ -29,6 +29,8 @@ export interface BroadcastEvent {
     soniox_activated?: boolean;
     soniox_connected?: boolean;
     caption_state?: CaptionState;
+    session_started_at?: number | null;
+    tokens?: CaptionToken[];
     active_clients?: number;
     active_admins?: number;
     audio_device_index?: number | string | null;
@@ -41,16 +43,6 @@ interface LiveTranscriptionProps {
 }
 
 type FontSize = 'small' | 'regular' | 'large';
-
-interface TextSpan {
-    id: string;
-    orig: string;
-    en: string;
-    start_ms?: number;
-    end_ms?: number;
-    isLineBreak?: boolean;
-    isSystemMessage?: boolean;
-}
 
 export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscriptionProps) {
     const [connectionState, setConnectionState] = useState<'idle' | 'connecting' | 'connected' | 'error'>('idle');
@@ -94,12 +86,13 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
     // --- Transcription data state ---
     // spans: finalized text segments with IDs, original text, English text, and timestamps.
     // draftTextEn/draftTextOrig: in-progress text from Soniox (not yet finalized).
-    // pendingOrigRef: accumulates original-language tokens that arrive before their
-    // corresponding English translation token, ensuring they're paired correctly.
+    // Keep a segment open across messages until Soniox marks its end.
     const [spans, setSpans] = useState<TextSpan[]>([]);
     const [draftTextEn, setDraftTextEn] = useState<string>('');
     const [draftTextOrig, setDraftTextOrig] = useState<string>('');
-    const pendingOrigRef = useRef<string>('');
+    const openSpanRef = useRef<TextSpan | null>(null);
+    const sessionStartedAtRef = useRef<number>(undefined);
+    const [sessionStartedAt, setSessionStartedAt] = useState<number>();
 
     // --- Popover state ---
     // activePopover: React state for rendering (contains id + orig text).
@@ -111,7 +104,6 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
     const activePopoverIdRef = useRef<string | null>(null);
     const [popoverRect, setPopoverRect] = useState<DOMRect | null>(null);
 
-    const wsRef = useRef<WebSocket | null>(null);
     const scrollRefEn = useRef<HTMLDivElement>(null);
     const scrollRefOrig = useRef<HTMLDivElement>(null);
 
@@ -122,8 +114,8 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
 
     // Determines if we should force scroll-to-bottom on the next layout paint.
     const shouldAutoScrollRef = useRef(true);
-    // Tracks the user's manual scroll position to toggle `shouldAutoScrollRef`
-    const lastScrollTopRef = useRef(0);
+    // Record programmatic writes so the resulting scroll event is not mistaken for review.
+    const scrollPositions = useRef({ en: 0, orig: 0 });
     // Determines if the "More Below" button should be shown
     const [showMoreBelow, setShowMoreBelow] = useState(false);
 
@@ -132,44 +124,11 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
 
     const generateId = () => Math.random().toString(36).substring(2, 11);
 
+    const exportSpans = selectSrtSpans(spans, sessionStartedAt);
+
     const downloadSrt = (lang: 'en' | 'orig') => {
-        if (spans.length === 0) return;
-
-        let srtContent = '';
-        let index = 1;
-
-        let fallbackMs = 0; // Fallback for purely visual spans without timestamps (e.g., lines breaks or Soniox skipping them)
-
-        for (const span of spans) {
-            if (span.isLineBreak) {
-                fallbackMs += 1000;
-                continue;
-            }
-
-            const text = lang === 'en' ? span.en : span.orig;
-            if (!text.trim() || text === '<end>' || span.isSystemMessage) continue;
-
-            const startMs = span.start_ms ?? fallbackMs;
-            const endMs = span.end_ms ?? (startMs + Math.max(1000, text.length * 50));
-
-            fallbackMs = endMs + 500;
-
-            const formatTime = (ms: number) => {
-                const date = new Date(ms);
-                const MathFloorHours = Math.floor(ms / 3600000);
-                const UTCHours = String(MathFloorHours).padStart(2, '0');
-                const UTCMinutes = String(date.getUTCMinutes()).padStart(2, '0');
-                const UTCSeconds = String(date.getUTCSeconds()).padStart(2, '0');
-                const UTCMilliseconds = String(date.getUTCMilliseconds()).padStart(3, '0');
-                return `${UTCHours}:${UTCMinutes}:${UTCSeconds},${UTCMilliseconds}`;
-            };
-
-            srtContent += `${index}\n`;
-            srtContent += `${formatTime(startMs)} --> ${formatTime(endMs)}\n`;
-            srtContent += `${text}\n\n`;
-            index++;
-        }
-
+        const srtContent = generateSrt(exportSpans, lang);
+        if (!srtContent) return;
         const blob = new Blob([srtContent], { type: 'text/plain' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -202,84 +161,59 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
         setPopoverRect(rect);
     };
 
+    const setScrollPosition = (panel: 'en' | 'orig', top: number) => {
+        const scroller = panel === 'en' ? scrollRefEn.current : scrollRefOrig.current;
+        if (!scroller) return;
+        scroller.scrollTop = top;
+        scrollPositions.current[panel] = scroller.scrollTop;
+    };
+
     const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
         const target = e.currentTarget;
-        const isEn = target === scrollRefEn.current;
-        const other = isEn ? scrollRefOrig.current : scrollRefEn.current;
-
+        const isEnglish = target === scrollRefEn.current;
+        const panel = isEnglish ? 'en' : 'orig';
         const { scrollTop, scrollHeight, clientHeight } = target;
-        const fadeThreshold = 200; // pixels to full fade
 
-        // We only drive transparency and "more below" from the English box's scroll state
-        if (isEn) {
-            if (scrollHeight <= clientHeight + 10) {
-                setTopAlpha(1.0);
-            } else {
-                let opacity = 1.0 - (scrollTop / fadeThreshold);
-                if (opacity < 0.2) opacity = 0.2;
-                else if (opacity > 1.0) opacity = 1.0;
-                setTopAlpha(opacity);
-            }
-
-            const atBottom = scrollHeight - scrollTop - clientHeight < 50;
-
-            // This is a USER-driven scroll event.
-            // If we are actively force-scrolling via rAF, ignore these events so we don't accidentally turn off auto-scroll.
-            if (!shouldAutoScrollRef.current || atBottom) {
-                // If scrollTop decreased, user scrolled up → disable auto-scroll.
-                if (scrollTop < lastScrollTopRef.current - 5) {
-                    shouldAutoScrollRef.current = false;
-                }
-                // If user scrolled back to the bottom → re-enable auto-scroll.
-                if (atBottom) {
-                    shouldAutoScrollRef.current = true;
-                    setShowMoreBelow(false);
-                }
-            }
-
-            lastScrollTopRef.current = scrollTop;
+        if (isEnglish) {
+            const opacity = scrollHeight <= clientHeight + 10 ? 1 : Math.max(0.2, 1 - scrollTop / 200);
+            setTopAlpha(opacity);
         }
 
-        // Sync scroller for the OTHER box
-        if (other && !shouldAutoScrollRef.current) {
-            const scrollRatio = scrollTop / (scrollHeight - clientHeight || 1);
-            const otherHeight = other.scrollHeight;
-            const otherClient = other.clientHeight;
-            other.scrollTop = scrollRatio * (otherHeight - otherClient);
+        if (Math.abs(scrollTop - scrollPositions.current[panel]) < 1) {
+            updatePopoverPosition();
+            return;
         }
 
-        if (activePopoverIdRef.current) {
-            if (!shouldAutoScrollRef.current) {
-                // Manual user scroll -> dismiss
-                activePopoverIdRef.current = null;
-                setActivePopover(null);
-                setPopoverRect(null);
-            } else {
-                updatePopoverPosition();
-            }
+        scrollPositions.current[panel] = scrollTop;
+        const scrollableHeight = scrollHeight - clientHeight;
+        const atBottom = scrollableHeight - scrollTop < 32;
+        shouldAutoScrollRef.current = atBottom;
+        setShowMoreBelow(!atBottom);
+
+        const other = isEnglish ? scrollRefOrig.current : scrollRefEn.current;
+        if (other) {
+            const ratio = atBottom ? 1 : scrollTop / (scrollableHeight || 1);
+            setScrollPosition(isEnglish ? 'orig' : 'en', ratio * (other.scrollHeight - other.clientHeight));
         }
+
+        activePopoverIdRef.current = null;
+        setActivePopover(null);
+        setPopoverRect(null);
     };
 
-    const scrollToBottom = (behavior: ScrollBehavior = 'smooth') => {
+    const scrollToBottom = () => {
         shouldAutoScrollRef.current = true;
         setShowMoreBelow(false);
-        const scrollOptsEn = { top: scrollRefEn.current?.scrollHeight, behavior };
-        const scrollOptsOrig = { top: scrollRefOrig.current?.scrollHeight, behavior };
-
-        scrollRefEn.current?.scrollTo(scrollOptsEn);
-        scrollRefOrig.current?.scrollTo(scrollOptsOrig);
+        setScrollPosition('en', scrollRefEn.current?.scrollHeight ?? 0);
+        setScrollPosition('orig', scrollRefOrig.current?.scrollHeight ?? 0);
     };
-
-    const initialScrollDoneRef = useRef(false);
-
-
 
     // Update position whenever activePopover changes, or on window resize
     useEffect(() => {
         const handleResize = () => {
             updatePopoverPosition();
             if (shouldAutoScrollRef.current) {
-                scrollToBottom('auto');
+                scrollToBottom();
             }
         };
         window.addEventListener('resize', handleResize);
@@ -371,27 +305,12 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
 
 
 
-    // Auto-scroll layout effect
-    useEffect(() => {
-        // If the user hasn't explicitly scrolled up, anchor to the bottom.
+    useLayoutEffect(() => {
         if (shouldAutoScrollRef.current) {
-            const frameId = requestAnimationFrame(() => {
-                if (!initialScrollDoneRef.current && spans.length > 0) {
-                    initialScrollDoneRef.current = true;
-                }
-
-                if (scrollRefEn.current) {
-                    scrollRefEn.current.scrollTop = scrollRefEn.current.scrollHeight;
-                }
-                if (scrollRefOrig.current) {
-                    scrollRefOrig.current.scrollTop = scrollRefOrig.current.scrollHeight;
-                }
-
-                updatePopoverPosition();
-            });
-            return () => cancelAnimationFrame(frameId);
+            scrollToBottom();
+            updatePopoverPosition();
         }
-    }, [spans, draftTextEn, draftTextOrig, window.innerHeight]);
+    }, [spans, draftTextEn, draftTextOrig, fontSize]);
 
     useEffect(() => {
         if (!sessionToken) return;
@@ -400,151 +319,66 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
         const wsHost = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const wsUrl = `${wsHost}//${window.location.host}/ws/listen`;
         const ws = new WebSocket(wsUrl);
-        wsRef.current = ws;
 
         ws.onopen = () => {
             ws.send(JSON.stringify({ token: sessionToken, is_admin: true }));
             setErrorMsg('');
         };
 
+        const clearPending = () => {
+            openSpanRef.current = null;
+            setDraftTextEn('');
+            setDraftTextOrig('');
+        };
+
         ws.onmessage = (event) => {
-
             try {
-                const payload = JSON.parse(event.data);
+                const payload: BroadcastEvent = JSON.parse(event.data);
+                onEvent?.(payload);
 
-                // Forward all arbitrary server payloads upward for global dashboard awareness
-                if (onEvent) {
-                    onEvent(payload);
-                }
-
-                // Handle server-push status updates
                 if (payload.type === 'status') {
                     setConnectionState('connected');
                     setHasConnectedOnce(true);
                     const fallbackState = payload.soniox_activated ? (payload.soniox_connected ? 'live' : 'starting') : 'standby';
-                    setCaptionState(payload.caption_state ?? fallbackState);
-                    if (payload.caption_state && payload.caption_state !== 'live') {
-                        setDraftTextEn('');
-                        setDraftTextOrig('');
-                        pendingOrigRef.current = '';
+                    const nextState = payload.caption_state ?? fallbackState;
+                    setCaptionState(nextState);
+
+                    const nextSession = payload.session_started_at;
+                    if (typeof nextSession === 'number' && nextSession !== sessionStartedAtRef.current) {
+                        clearPending();
+                        sessionStartedAtRef.current = nextSession;
+                        setSessionStartedAt(nextSession);
+                        const boundary: TextSpan = { id: generateId(), orig: '', en: '', isLineBreak: true };
+                        setSpans(previous => {
+                            const last = previous[previous.length - 1];
+                            return last && !last.isLineBreak && !last.isSystemMessage
+                                ? [...previous, boundary]
+                                : previous;
+                        });
                     }
+
+                    if (nextState !== 'live') clearPending();
                     return;
                 }
 
-                if (payload.type === 'health') {
-                    return; // Bubbled up to AdminApp, ignore inside transcription
-                }
+                if (!Array.isArray(payload.tokens)) return;
+                const batch = readCaptionBatch(
+                    payload.tokens,
+                    openSpanRef.current,
+                    sessionStartedAtRef.current,
+                    generateId,
+                );
+                openSpanRef.current = batch.openSpan;
+                setDraftTextOrig(batch.draftOrig);
+                setDraftTextEn(batch.draftEn);
 
-                if (payload.tokens && Array.isArray(payload.tokens)) {
-                    // Separate containers for this chunk tick
-                    const incomingSpans: TextSpan[] = [];
-                    let newDraftOrig = '';
-                    let newDraftEn = '';
-                    let currentSpanEn = '';
-                    let minStartMs: number | undefined = undefined;
-                    let maxEndMs: number | undefined = undefined;
-
-                    payload.tokens.forEach((token: any) => {
-                        const isTranslation = token.translation_status === 'translation' || token.translation_status === 'none';
-                        const isOriginal = token.translation_status === 'original' || token.translation_status === 'none' || token.translation_status === undefined;
-
-                        if (token.is_final) {
-                            if (token.start_ms !== undefined && token.start_ms !== null) {
-                                minStartMs = minStartMs === undefined ? token.start_ms : Math.min(minStartMs, token.start_ms);
-                            }
-                            if (token.end_ms !== undefined && token.end_ms !== null) {
-                                maxEndMs = maxEndMs === undefined ? token.end_ms : Math.max(maxEndMs, token.end_ms);
-                            }
-                        }
-
-                        if (token.text === '<end>') {
-                            if (token.is_final) {
-                                if (currentSpanEn || pendingOrigRef.current) {
-                                    incomingSpans.push({
-                                        id: generateId(),
-                                        en: currentSpanEn,
-                                        orig: pendingOrigRef.current,
-                                        start_ms: minStartMs,
-                                        end_ms: maxEndMs
-                                    });
-                                    currentSpanEn = '';
-                                    pendingOrigRef.current = '';
-                                    minStartMs = undefined;
-                                    maxEndMs = undefined;
-                                }
-                                incomingSpans.push({ id: generateId(), en: '', orig: '', isLineBreak: true });
-                            }
-                            return;
-                        }
-
-                        if (token.is_final) {
-                            if (isTranslation) {
-                                currentSpanEn += token.text;
-                            }
-                            if (isOriginal) {
-                                pendingOrigRef.current += token.text;
-                            }
-                        } else {
-                            if (isTranslation) newDraftEn += token.text;
-                            if (isOriginal) newDraftOrig += token.text;
-                        }
+                if (batch.spans.length > 0) {
+                    setSpans(previous => {
+                        const last = previous[previous.length - 1];
+                        return last?.id === batch.spans[0].id
+                            ? [...previous.slice(0, -1), ...batch.spans]
+                            : [...previous, ...batch.spans];
                     });
-
-                    // Flush any remaining English text at the end of the frame
-                    if (currentSpanEn) {
-                        incomingSpans.push({
-                            id: generateId(),
-                            en: currentSpanEn,
-                            orig: pendingOrigRef.current,
-                            start_ms: minStartMs,
-                            end_ms: maxEndMs
-                        });
-                        pendingOrigRef.current = '';
-                    }
-
-                    // Update UI states
-                    setDraftTextOrig(newDraftOrig);
-
-                    if (incomingSpans.length > 0) {
-                        setSpans(prev => {
-                            const newSpans = [...prev];
-
-                            incomingSpans.forEach(newSpan => {
-                                if (newSpans.length === 0) {
-                                    newSpans.push(newSpan);
-                                    return;
-                                }
-
-                                const last = newSpans[newSpans.length - 1];
-
-                                if (!newSpan.isLineBreak && !last.isLineBreak &&
-                                    ((last.orig === newSpan.orig && newSpan.orig !== '') ||
-                                        (last.orig === '' && newSpan.orig === ''))) {
-
-                                    newSpans[newSpans.length - 1] = {
-                                        ...last,
-                                        en: last.en + newSpan.en,
-                                        end_ms: newSpan.end_ms ?? last.end_ms
-                                    };
-                                } else {
-                                    newSpans.push(newSpan);
-                                }
-                            });
-
-                            return newSpans;
-                        });
-                    }
-
-                    setDraftTextEn(newDraftEn);
-
-                    // Handle auto-scroll or "more below" indicator
-                    if (shouldAutoScrollRef.current) {
-                        // We are actively anchored to bottom; the useEffect will handle DOM scrolling.
-                        setShowMoreBelow(false);
-                    } else if (newDraftEn || incomingSpans.length > 0) {
-                        // We are scrolling up, and new text arrived. Emphasize More Below.
-                        setShowMoreBelow(true);
-                    }
                 }
             } catch (err) {
                 console.error("Failed to parse token payload", err);
@@ -553,6 +387,7 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
 
         ws.onclose = (event) => {
             setConnectionState('error');
+            clearPending();
             if (event.code === 1008) {
                 setErrorMsg('Preview access expired.');
             } else {
@@ -569,6 +404,8 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
         };
 
         return () => {
+            ws.onopen = null;
+            ws.onmessage = null;
             ws.onclose = null;
             ws.onerror = null;
             ws.close();
@@ -598,7 +435,11 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
         setSpans([]);
         setDraftTextEn('');
         setDraftTextOrig('');
-        pendingOrigRef.current = '';
+        openSpanRef.current = null;
+        activePopoverIdRef.current = null;
+        setActivePopover(null);
+        setPopoverRect(null);
+        scrollToBottom();
         setIsDisplayMenuOpen(false);
     };
 
@@ -662,8 +503,8 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
                                 <button type="button" onClick={() => setIsDarkMode(!isDarkMode)} className={controlClass}>
                                     {isDarkMode ? 'Use light theme' : 'Use dark theme'}
                                 </button>
-                                <button type="button" onClick={() => downloadSrt('en')} className={controlClass}>Download English (.srt)</button>
-                                <button type="button" onClick={() => downloadSrt('orig')} className={controlClass}>Download Indonesian (.srt)</button>
+                                <button type="button" onClick={() => downloadSrt('en')} disabled={!exportSpans.some(span => !span.isSystemMessage && span.en.trim())} className={`${controlClass} disabled:opacity-50`}>Download English (.srt)</button>
+                                <button type="button" onClick={() => downloadSrt('orig')} disabled={!exportSpans.some(span => !span.isSystemMessage && span.orig.trim())} className={`${controlClass} disabled:opacity-50`}>Download Indonesian (.srt)</button>
                                 <button type="button" onClick={clearPreview} className={controlClass}>Clear saved preview</button>
                             </div>
                         </div>
@@ -686,7 +527,7 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
                         aria-label="English transcript"
                         tabIndex={0}
                         onScroll={handleScroll}
-                        className={`overflow-y-auto overflow-x-hidden break-words leading-relaxed font-sans outline-offset-2 focus-visible:outline focus-visible:outline-1 focus-visible:outline-harmoni-gold scrollbar-thin scrollbar-thumb-slate-600 scrollbar-track-transparent pr-2 flex-1 relative transition-colors duration-200 ${getFontSizeClass()} ${isDarkMode ? 'text-harmoni-ivory' : 'text-slate-800'}`}
+                        className={`overflow-y-auto overflow-x-hidden [overflow-anchor:none] break-words leading-relaxed font-sans outline-offset-2 focus-visible:outline focus-visible:outline-1 focus-visible:outline-harmoni-gold scrollbar-thin scrollbar-thumb-slate-600 scrollbar-track-transparent pr-2 flex-1 relative transition-colors duration-200 ${getFontSizeClass()} ${isDarkMode ? 'text-harmoni-ivory' : 'text-slate-800'}`}
                         style={{
                             WebkitMaskImage: `linear-gradient(to bottom, rgba(0,0,0,${topAlpha.toFixed(2)}) 0%, rgba(0,0,0,1) 30%)`,
                             maskImage: `linear-gradient(to bottom, rgba(0,0,0,${topAlpha.toFixed(2)}) 0%, rgba(0,0,0,1) 30%)`,
@@ -825,7 +666,7 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
                             className="absolute bottom-4 left-1/2 z-40 -translate-x-1/2"
                         >
                             <button
-                                onClick={() => scrollToBottom('smooth')}
+                                onClick={scrollToBottom}
                                 className={`flex min-h-11 min-w-max items-center space-x-2 rounded-full border px-4 py-2 shadow-lg focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-harmoni-gold ${isDarkMode ? 'border-harmoni-gold bg-harmoni-gold text-harmoni-shell hover:bg-amber-200' : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'}`}
                             >
                                 <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -850,7 +691,7 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
                         aria-label="Indonesian transcript"
                         tabIndex={0}
                         onScroll={handleScroll}
-                        className={`overflow-y-auto overflow-x-hidden break-words leading-relaxed font-sans outline-offset-2 focus-visible:outline focus-visible:outline-1 focus-visible:outline-harmoni-gold scrollbar-thin scrollbar-thumb-slate-600 scrollbar-track-transparent pr-2 flex-1 transition-colors duration-200 ${getFontSizeClass()} ${isDarkMode ? 'text-harmoni-ivory' : 'text-slate-800'}`}
+                        className={`overflow-y-auto overflow-x-hidden [overflow-anchor:none] break-words leading-relaxed font-sans outline-offset-2 focus-visible:outline focus-visible:outline-1 focus-visible:outline-harmoni-gold scrollbar-thin scrollbar-thumb-slate-600 scrollbar-track-transparent pr-2 flex-1 transition-colors duration-200 ${getFontSizeClass()} ${isDarkMode ? 'text-harmoni-ivory' : 'text-slate-800'}`}
                         style={{
                             WebkitMaskImage: `linear-gradient(to bottom, rgba(0,0,0,${topAlpha.toFixed(2)}) 0%, rgba(0,0,0,1) 30%)`,
                             maskImage: `linear-gradient(to bottom, rgba(0,0,0,${topAlpha.toFixed(2)}) 0%, rgba(0,0,0,1) 30%)`,
