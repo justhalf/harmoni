@@ -40,6 +40,7 @@ interface HostStatus {
     interim?: { id?: string; en?: string } | null;
     recording?: Recording | null;
     recordings?: Recording[];
+    handoff?: { text: string; eligibility: string; audio: string };
     active_clients?: number;
     active_admins?: number;
     audio_live?: boolean;
@@ -610,6 +611,11 @@ export default function AdminApp() {
                             <dl className="mt-2 grid grid-cols-2 gap-y-1 text-sm">
                                 <dt className="text-harmoni-muted">Caption provider</dt><dd className={statusColor}>{statusLabel}</dd>
                                 <dt className="text-harmoni-muted">Recording</dt><dd>{recordingLabel(record?.state)}</dd>
+                                {status?.service?.state === 'ended' && status.handoff && <>
+                                    <dt className="text-harmoni-muted">Hosted transcript</dt><dd>{status.handoff.text}</dd>
+                                    <dt className="text-harmoni-muted">Hosted reader access</dt><dd>{status.handoff.eligibility}</dd>
+                                    <dt className="text-harmoni-muted">Hosted verifier clips</dt><dd>{status.handoff.audio}</dd>
+                                </>}
                                 <dt className="text-harmoni-muted">Connections</dt><dd>{reachable ? `${listeners} ${listeners === 1 ? 'listener' : 'listeners'} · ${admins} ${admins === 1 ? 'admin' : 'admins'}` : 'Unavailable'}</dd>
                             </dl>
                             {status?.input?.last_frame_at != null && <p className="mt-2 text-xs text-harmoni-muted">Last audio frame {formatSingaporeTime(status.input.last_frame_at)}</p>}

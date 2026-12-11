@@ -44,6 +44,20 @@ def test_delayed_translation_uses_its_original_passage_id():
     assert translation.en_text == "Let us pray."
 
 
+def test_translations_with_early_endpoints_stay_paired_through_final_flush():
+    passages = LivePassages()
+
+    def tokens(status: str, *words: str) -> dict:
+        return {"tokens": [{"text": word, "is_final": True, "translation_status": status} for word in words]}
+
+    passages.observe(tokens("translation", "Peace.", "<end>", "Amen.", "<end>"))
+    first, = passages.observe(tokens("original", "Damai.", "<end>", "Amin."))
+    last, = passages.flush()
+    assert [(p.id_text, p.en_text) for p in (first, last)] == [("Damai.", "Peace."), ("Amin.", "Amen.")]
+    assert first.passage_id != last.passage_id
+    assert passages.flush() == []
+
+
 def test_live_correction_replays_to_same_service_and_local_controls_keep_scope(monkeypatch, tmp_path):
     session = ActiveSession(admin_token="runtime-integration-passphrase")
     monkeypatch.setattr(main, "session_state", session)
@@ -53,6 +67,7 @@ def test_live_correction_replays_to_same_service_and_local_controls_keep_scope(m
     monkeypatch.setattr(main.app.state, "hosting_draining", False, raising=False)
     monkeypatch.setenv("HARMONI_RECORDINGS_DIR", str(tmp_path))
     monkeypatch.setattr(recording.shutil, "which", lambda _: None)
+    monkeypatch.setattr(main.store, "close_due_days", lambda: [])
 
     async def no_hardware(*_args):
         return
@@ -130,8 +145,36 @@ def test_live_correction_replays_to_same_service_and_local_controls_keep_scope(m
             subtitle = admin.get(subtitle_path, headers=credentials)
             assert subtitle.status_code == 200 and "00:00:00,100" in subtitle.text and wording in subtitle.text
         snapshot = admin.get("/api/local/status", headers=local).json()
-        command = {"run_id": snapshot["run_id"], "expected_sequence": snapshot["sequence"],
-                   "command_id": uuid4().hex, "command": "skip_ku2"}
-        result = admin.post("/api/local/commands", headers=local, json=command)
-        assert result.status_code == 200 and result.json()["local_safe"], result.text
-        assert admin.post("/api/local/commands", headers=local, json=command).json() == result.json()
+        first_export, = tmp_path.rglob("*.wav")
+        expected_audio = first_export.read_bytes()
+        second = admin.post("/api/admin/services", json={"name": "KU2"}, headers=credentials).json()["service_id"]
+        second_start = {**start, "service_id": second, "action_id": uuid4().hex, "expected_sequence": snapshot["sequence"]}
+        assert admin.post("/api/admin/session/toggle", headers=credentials, json=second_start).status_code == 200
+        assert admin.post("/api/admin/session/toggle", headers=credentials, json=end).json()["service"]["service_id"] == sid
+        assert session.soniox_activated and session.current_service_id == second
+        admin.portal.call(publish_sample)
+
+        current = admin.get("/api/local/status", headers=local).json()
+        command = {"run_id": current["run_id"], "expected_sequence": current["sequence"], "service_id": second,
+                   "command_id": uuid4().hex, "command": "emergency_end", "public_admin_failed": True, "local_admin_failed": True}
+        accepted = admin.post("/api/local/commands", headers=local, json=command)
+        assert accepted.status_code == 200 and accepted.json()["requires_drain"], accepted.text
+        assert admin.post("/api/local/commands", headers=local, json=command).json() == accepted.json()
+
+        first_export.unlink()
+        original = first_export.with_suffix(".pcm")
+        offline = original.rename(original.with_suffix(".offline"))
+        drain = {"run_id": current["run_id"], "service_id": second, "command": "drain",
+                 "resume_command_id": command["command_id"], "command_id": uuid4().hex,
+                 "expected_sequence": accepted.json()["sequence"]}
+        result = admin.post("/api/local/commands", headers=local, json=drain)
+        assert result.status_code == 200 and not result.json()["local_safe"], result.text
+        assert result.json()["state"] == "interrupted"
+        offline.rename(original)
+        (original.parent / "another-day.pcm.json").write_text('{"service_id":"unrelated","state":"failed"}')
+        retry = {**drain, "command_id": uuid4().hex, "expected_sequence": result.json()["sequence"]}
+        recovered = admin.post("/api/local/commands", headers=local, json=retry)
+        assert recovered.status_code == 200 and recovered.json()["local_safe"], recovered.text
+        assert first_export.read_bytes() == expected_audio
+        assert {row["service_name"] for row in recovered.json()["recordings"]} == {"KU1", "KU2"}
+        assert admin.get(f"/api/local/commands/{command['command_id']}", headers=local).json()["local_safe"]

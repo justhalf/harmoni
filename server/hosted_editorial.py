@@ -279,27 +279,37 @@ class HostedStore:
     def _apply_changes(
         self, connection: sqlite3.Connection, service_id: str, draft_id: str, actor: str,
         base_revision: int, changes: list[dict[str, Any]], *, case_id: str | None = None,
-        case_version: int | None = None,
+        case_version: int | None = None, suggestion_passage_id: str | None = None,
     ) -> dict[str, Any]:
         draft = self._draft(connection, service_id, draft_id)
         if draft["published_edition_id"] or draft["revision"] != base_revision:
             raise HostedError(409, {"message": "The draft has changed.", "draft": _draft_payload(draft)})
         passages = json.loads(draft["passages"])
         by_id = {passage["passage_id"]: passage for passage in passages}
+        patches: dict[str, dict[str, str]] = {}
         for change in changes:
-            passage = by_id.get(change["passage_id"])
+            patches.setdefault(change["passage_id"], {}).update({key: change[key] for key in ("id", "en") if key in change})
+        edited = set()
+        for passage_id, patch in patches.items():
+            passage = by_id.get(passage_id)
             if passage is None:
                 raise HostedError(404, "Passage unavailable.")
-            changed = [key for key in ("id", "en") if key in change and passage[key] != change[key]]
+            changed = [key for key in patch if passage[key] != patch[key]]
             if changed:
+                edited.add(passage_id)
                 for key in changed:
-                    passage[key] = change[key]
+                    passage[key] = patch[key]
                 passage["revision"] += 1
                 passage["changed"] = changed
                 passage["origin"] = "verifier"
                 passage["translation_pending"] = not passage["en"]
+        if not edited:
+            raise HostedError(422, "Change at least one passage before saving the draft.")
+        if suggestion_passage_id is not None and suggestion_passage_id not in edited:
+            raise HostedError(409, "This edit does not change the suggested passage.")
         if case_id is not None:
-            self._resolve_draft_case(connection, service_id, actor, case_id, case_version, draft_id, base_revision + 1)
+            self.services.resolve_flag_in_draft(connection, service_id, actor, case_id, case_version,
+                                                draft_id, base_revision + 1, edited)
         connection.execute(
             "UPDATE hosted_drafts SET passages=?, revision=revision+1, updated_by=? WHERE draft_id=?",
             (canonical_json(passages), actor, draft_id),
@@ -319,32 +329,23 @@ class HostedStore:
             previous = action_receipt(connection, service_id, "edit-draft", actor, action_id, payload)
             if previous is not None:
                 return previous
+            suggestion = None
             if suggestion_id is not None:
                 suggestion = connection.execute(
                     "SELECT passage_id, state FROM hosted_suggestions WHERE service_id=? AND suggestion_id=?",
                     (service_id, suggestion_id),
                 ).fetchone()
-                if suggestion is None or suggestion["state"] != "open" or not any(
-                    change["passage_id"] == suggestion["passage_id"] for change in changes
-                ):
+                if suggestion is None or suggestion["state"] != "open":
                     raise HostedError(409, "This suggestion is no longer available for this edit.")
             result = self._apply_changes(connection, service_id, draft_id, actor, base_revision, changes,
-                                         case_id=case_id, case_version=case_version)
+                                         case_id=case_id, case_version=case_version,
+                                         suggestion_passage_id=suggestion["passage_id"] if suggestion else None)
             if suggestion_id is not None:
                 connection.execute(
                     """UPDATE hosted_suggestions SET state='accepted',decided_by=?,decided_at=?,decision_revision=?
                        WHERE suggestion_id=?""", (actor, int(time.time()), result["revision"], suggestion_id),
                 )
             return save_action(connection, service_id, "edit-draft", actor, action_id, payload, result)
-
-    def _resolve_draft_case(
-        self, connection: sqlite3.Connection, service_id: str, actor: str, case_id: str,
-        case_version: int | None, draft_id: str, draft_revision: int,
-    ) -> None:
-        # The service store owns the canonical flags table and its version checks.
-        self.services.resolve_flag_in_draft(
-            connection, service_id, actor, case_id, case_version, draft_id, draft_revision,
-        )
 
     def publish(
         self, service_id: str, token: str | None, draft_id: str, base_revision: int, action_id: str,

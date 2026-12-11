@@ -135,6 +135,7 @@ interface Props {
     liveText?: Passage;
     draft?: Draft;
     ready: boolean;
+    livePaused: boolean;
     canWrite: boolean;
     canAdjudicate: boolean;
     editorial: boolean;
@@ -161,7 +162,7 @@ interface Props {
     onUndo: () => void;
 }
 
-export default function PassageEditor({ serviceId, passage, liveText, draft, ready, canWrite, canAdjudicate, editorial, editorialRevision, busy, panel, notice, report, suggestion, receipt, undoAvailable, backToLive, onClose, onEdit, onUpdate, onReconcileReport, onReapply, onDiscard, onSave, onFlag, onDisposition, onUseSuggestion, onNextReport, onUndo }: Props) {
+export default function PassageEditor({ serviceId, passage, liveText, draft, ready, livePaused, canWrite, canAdjudicate, editorial, editorialRevision, busy, panel, notice, report, suggestion, receipt, undoAvailable, backToLive, onClose, onEdit, onUpdate, onReconcileReport, onReapply, onDiscard, onSave, onFlag, onDisposition, onUseSuggestion, onNextReport, onUndo }: Props) {
     const title = useId();
     const draftChanges = draft && changedFields(draft.base, draft.edited);
     const dirty = Boolean(draftChanges?.id !== undefined || draftChanges?.en !== undefined);
@@ -281,7 +282,9 @@ export default function PassageEditor({ serviceId, passage, liveText, draft, rea
             {onNextReport && <button className={`${secondary} justify-self-start`} type="button" disabled={busy} onClick={onNextReport}>Next flag</button>}
             {notice && <p className="break-words text-sm" role="status">{notice}</p>}
             {draft && !ready && <p role="status" className="text-sm">Draft on this device. Reconnect to check the current revision.</p>}
-            {draft && ready && !canWrite && <p role="status" className="text-sm">Live publishing is closed. Your draft is on this device for post-service review.</p>}
+            {draft && ready && !canWrite && <p role="status" className="text-sm">{livePaused
+                ? 'Publishing is paused. Your draft stays on this device until the booth is ready.'
+                : 'Live publishing is closed. Your draft is on this device for post-service review.'}</p>}
         </div>
         {draft && <div className="flex flex-wrap gap-2 border-t border-[var(--harmoni-divider)] p-3 pb-[max(.75rem,env(safe-area-inset-bottom))]">
             <button className={primary} type="button" disabled={busy || !ready || (!draft.pending && (!canWrite || !dirty || changedSinceDraft || changedReport))}

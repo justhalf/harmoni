@@ -53,6 +53,7 @@ export interface FeedEvents {
 export interface LiveStatus {
     status: 'standby' | 'starting' | 'live' | 'reconnecting' | 'error' | 'ended';
     interim: Bilingual;
+    storage_pending?: boolean;
 }
 
 export interface Correction {

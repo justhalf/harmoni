@@ -68,6 +68,8 @@ $timelineHeading.AutoSize = $true
 $timelineHeading.Font = [Drawing.Font]::new('Segoe UI Semibold', 15)
 $timeline.Controls.Add($timelineHeading)
 $statusHeading = [Windows.Forms.Label]::new()
+$compactStatusFont = [Drawing.Font]::new('Segoe UI Semibold', 31)
+$wideStatusFont = [Drawing.Font]::new('Segoe UI Semibold', 38)
 $statusHeading.AccessibleRole = 'StaticText'
 $viewport.Controls.Add($statusHeading)
 $instruction = [Windows.Forms.Label]::new()
@@ -135,7 +137,7 @@ function Get-Palette {
 }
 
 function Open-Admin([switch]$Local) {
-    if ($Local -or ($ui.status.routes.admin.local -eq 'ready' -and $ui.status.routes.admin.public -eq 'unavailable')) {
+    if ($Local -or ($ui.status.routes.admin.local -eq 'ready' -and $ui.status.routes.admin.public -ne 'ready')) {
         Start-Process "http://127.0.0.1:$($site.hosts.admin.local_port)/"
     } else {
         Start-Process "https://$($site.hosts.admin.hostname)/"
@@ -171,7 +173,8 @@ function Confirm-Action([string]$Action) {
         return
     }
     $live = $state.state -in @('starting', 'live', 'reconnecting', 'ending')
-    if ($live -and $Action -ne 'emergency_end') {
+    $resumeEmergency = $Action -eq 'drain' -and $ui.status.pending_command.command -eq 'emergency_end'
+    if ($live -and $Action -ne 'emergency_end' -and -not $resumeEmergency) {
         $guard = New-BoothDialog "$($state.service_name) in progress" 245
         $text = [Windows.Forms.Label]::new()
         $text.Text = "End $($state.service_name) in Admin before stopping Harmoni."
@@ -239,58 +242,97 @@ function Show-ComponentStatus {
     }
     [void][Windows.Forms.MessageBox]::Show(($text -join [Environment]::NewLine), 'Component status')
 }
-function Show-ProblemReport {
-    $report = New-BoothDialog 'Report a problem' 560
-    $details = [Windows.Forms.TextBox]::new()
-    $details.Multiline = $true
-    $details.ReadOnly = $true
-    $details.ScrollBars = 'Vertical'
-    $details.SetBounds(22, 23, 555, 123)
-    $report.Controls.Add($details)
-    if (-not $ui.report) {
-        $reportId = [Guid]::NewGuid().ToString('N').Substring(0, 10)
-        $ui.report = @{
-            id = $reportId
-            time = [DateTime]::UtcNow.ToString('u')
-            phase = $ui.status.phase
-            viewer = $ui.status.routes.viewer.public
-            admin = $ui.status.routes.admin.public
-            verifier = $ui.status.routes.verifier.public
-            revision = $release.revision
-        }
+function New-SupportReport([string]$Action, [string]$Failure) {
+    $status = $ui.status
+    $service = $status.snapshot.service_name
+    if (-not $service) { $service = 'Standby' }
+    elseif ($service -notin @('KU1', 'KU2', 'Christmas', 'Maundy Thursday')) { $service = 'Custom service' }
+    $time = [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromHours(8)).ToString('dd MMM yyyy HH:mm')
+    $routes = foreach ($role in @('admin', 'viewer', 'verifier')) {
+        $route = $status.routes.$role
+        if ($route) { "$role local $($route.local), public $($route.public)" }
+        else { "$role unchecked" }
     }
+    # Share only the controller's known, operator-facing outcomes. Arbitrary
+    # exception text can contain a private folder, account name or endpoint.
+    $reason = switch -Regex ($Failure) {
+        '^An existing listener owns' { 'A required port already has a listener.'; break }
+        '^The public connector could not start' { 'The public connector could not start.'; break }
+        '^Recording export is pending' { 'Recording export needs recovery. Keep the booth PC on.'; break }
+        '^The host or service changed' { 'The service changed before the command was confirmed.'; break }
+        '^The previous runtime is still closing' { 'The previous runtime is still saving audio.'; break }
+        '^A local web route failed' { 'A local web route failed its run or build check.'; break }
+        '^The private runtime did not confirm' { 'The local runtime did not confirm readiness.'; break }
+        default { if ($Failure) { "The $Action action could not be confirmed." } else { 'Operator requested a check.' } }
+    }
+    $id = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    return @{
+        id = $id; run = $status.snapshot.run_id; action = $Action; retry = ''; resolved = $false
+        message = "GPBB Harmoni - $service - $time SGT - $id. $reason $($routes -join '. ')."
+        details = "Host $($status.phase). Last confirmed service state: $($status.snapshot.state). Recording: $($status.snapshot.recording.state). Release: $($release.revision)."
+    }
+}
+
+function Show-ProblemReport {
+    $report = New-BoothDialog 'Report a problem' 625
     $record = $ui.report
-    $details.Text = "Harmoni report $($record.id)`r`n$($record.time) UTC - host $($record.phase)`r`nViewer: $($record.viewer); Admin: $($record.admin); Verifier: $($record.verifier)`r`nRelease: $($record.revision)"
-    $short = "GPBB Harmoni support report $($record.id). Host $($record.phase). Please check with the booth operator."
+    if (-not $record) { $record = New-SupportReport 'status' $ui.status.error }
+    $short = ($record.message + ' ' + $record.retry).Trim()
+    $preview = Add-SetupControl $report 'TextBox' 'Message for maintainer' 12
+    $preview.Multiline = $true
+    $preview.ReadOnly = $true
+    $preview.ScrollBars = 'Vertical'
+    $preview.SetBounds(22, 41, 555, 85)
+    $preview.Text = $short
     $picture = [Windows.Forms.PictureBox]::new()
-    $picture.SetBounds(22, 155, 249, 249)
+    $picture.SetBounds(22, 136, 245, 245)
     $picture.SizeMode = 'Zoom'
-    $picture.AccessibleName = 'Scan to prepare a WhatsApp message on your phone'
+    $picture.AccessibleName = 'Scan to prepare the previewed WhatsApp message'
     $report.Controls.Add($picture)
     $reportState = [Windows.Forms.Label]::new()
-    $reportState.SetBounds(294, 165, 280, 216)
+    $reportState.SetBounds(280, 145, 295, 118)
+    $reportState.Text = 'Copy the message or photograph the preview.'
     $report.Controls.Add($reportState)
-    $image = Join-Path ([IO.Path]::GetTempPath()) ("harmoni-" + $record.id + '.png')
+    $details = Add-SetupButton $report 'Technical details' 280 275 190
+    $details.Add_Click({ [void][Windows.Forms.MessageBox]::Show($record.details, 'Technical details') })
+    $note = Add-SetupControl $report 'TextBox' 'Local note (optional)' 390
+    $note.MaxLength = 180
+    $directory = Join-Path $OperatorRoot 'reports'
+    $savedPath = Join-Path $directory ($record.id + '.txt')
+    $copy = Add-SetupButton $report 'Copy message' 22 474 143
+    $copy.Add_Click({ [Windows.Forms.Clipboard]::SetText($short) })
+    $save = Add-SetupButton $report 'Save report' 174 474 152
+    $open = Add-SetupButton $report 'Open saved report' 335 474 215
+    $saved = [Windows.Forms.Label]::new()
+    $saved.SetBounds(22, 531, 555, 45)
+    $report.Controls.Add($saved)
+    $writeReport = {
+        try {
+            [void][IO.Directory]::CreateDirectory($directory)
+            [IO.File]::WriteAllLines($savedPath, [string[]]@($short, $record.details, $note.Text))
+            $saved.Text = 'Saved on this PC.'
+            $open.Enabled = $true
+        } catch {
+            $saved.Text = 'Could not save. The message is still available to copy or photograph.'
+            $open.Enabled = $false
+        }
+    }
+    $save.Add_Click($writeReport)
+    $open.Add_Click({ if (Test-Path -LiteralPath $savedPath -PathType Leaf) { Start-Process -FilePath $savedPath } })
+    if (Test-Path -LiteralPath $savedPath -PathType Leaf) {
+        try { $lines = [IO.File]::ReadAllLines($savedPath); if ($lines.Length -ge 3) { $note.Text = $lines[2] } } catch { }
+    }
+    & $writeReport
+    $image = Join-Path ([IO.Path]::GetTempPath()) ("harmoni-" + [Guid]::NewGuid().ToString('N') + '.png')
     try {
         $helper = Start-AudioHelper 'qr' @{ file = $image; message = $short }
-        [void]$helper.WaitForExit(2000)
-        $helper.Dispose()
-        if (Test-Path -LiteralPath $image) {
-            $picture.Image = [Drawing.Image]::FromFile($image)
-            $reportState.Text = "Ready to send on your phone.`r`nScan the code, choose the maintainer chat, review the message and send it.`r`n`r`nPhoto fallback: $short"
-        } else { $reportState.Text = "Photo fallback: $short" }
-    } catch { $reportState.Text = "Photo fallback: $short" }
-    $copy = Add-SetupButton $report 'Copy message' 22 425 152
-    $copy.Add_Click({ [Windows.Forms.Clipboard]::SetText($short) })
-    $save = Add-SetupButton $report 'Save report' 183 425 165
-    $save.Add_Click({
         try {
-            $directory = Join-Path $OperatorRoot 'reports'
-            [void][IO.Directory]::CreateDirectory($directory)
-            [IO.File]::WriteAllText((Join-Path $directory ($record.id + '.txt')), $details.Text)
-            $reportState.Text += "`r`nSaved on this PC."
-        } catch { $reportState.Text += "`r`nCould not save. Use the phone or Copy message." }
-    })
+            if ($helper.WaitForExit(5000) -and $helper.ExitCode -eq 0 -and (Test-Path -LiteralPath $image -PathType Leaf)) {
+                $picture.Image = [Drawing.Image]::FromFile($image)
+                $reportState.Text = 'Ready to send on your phone. Scan, choose the maintainer chat, review the message and send.'
+            } elseif (-not $helper.HasExited) { $helper.Kill(); $helper.WaitForExit() }
+        } finally { $helper.Dispose() }
+    } catch { }
     try { [void]$report.ShowDialog($form) }
     finally {
         if ($picture.Image) { $picture.Image.Dispose() }
@@ -320,6 +362,7 @@ Add-MenuAction $maintenance 'Repair installation' {
     Start-Process -FilePath $PowerShellPath -ArgumentList ('-NoProfile -STA -ExecutionPolicy RemoteSigned -File "{0}" -InstallAction Repair' -f $installedSetup)
 }
 Add-MenuAction $maintenance 'Validate site routes' { Invoke-Controller 'routes' }
+Add-MenuAction $maintenance 'Retry public connector' { Invoke-Controller 'retry_connector' }
 Add-MenuAction $maintenance 'Open recording folder in File Explorer' {
     try { Open-RecordingDirectory (Get-RecordingDirectory $site (Read-JsonFile $PrivateSettings)) }
     catch { [void][Windows.Forms.MessageBox]::Show($_.Exception.Message) }
@@ -390,13 +433,23 @@ function Show-Status {
             $next = 'Stop Harmoni to finish the day and check recording and archive results.'
             $main = 'Stop Harmoni'; $mainAction = 'close_day'
             $second = 'Open Harmoni admin dashboard'; $secondAction = 'admin'
-            if ($name -eq 'KU1' -and $stages.Count -eq 6) {
+            if ($name -eq 'KU1' -and $stages.Count -eq 6 -and -not $state.service_day.closed_at) {
                 $current = 3
                 $head = 'Between services'
                 $next = 'Start KU2 from Admin when it actually begins. If KU1 was the only service today, finish here.'
                 $main = 'Open Harmoni admin dashboard'; $mainAction = 'admin'
                 $second = 'Finish after KU1'; $secondAction = 'skip_ku2'
             }
+        } elseif ($state.state -eq 'interrupted') {
+            $head = "$name was interrupted"
+            $next = 'Check its recording and reconcile the service day with a maintainer.'
+        }
+        if ($ui.status.routes.admin.local -eq 'ready' -and $ui.status.routes.admin.public -ne 'ready') {
+            if ($mainAction -eq 'admin') { $main = 'Open local Admin'; $mainAction = 'local' }
+            if ($secondAction -eq 'admin') { $second = 'Open local Admin'; $secondAction = 'local' }
+        }
+        if ($ui.status.error) {
+            $third = 'Retry public connector'; $thirdAction = 'retry_connector'
         }
     }
     if ($phase -eq 'recovery') {
@@ -434,7 +487,7 @@ function Show-Status {
     $statusY = if ($narrow) { 17 } else { $timelineHeight + 24 }
     $controlWidth = if ($sideBySide) { [int]($availableWidth * 0.57) } else { $availableWidth }
     $height = if ($narrow) { 57 } else { 64 }
-    $statusHeading.Font = [Drawing.Font]::new('Segoe UI Semibold', $(if ($narrow) { 31 } else { 38 }))
+    $statusHeading.Font = if ($narrow) { $compactStatusFont } else { $wideStatusFont }
     $statusHeading.Text = $head
     $statusHeading.SetBounds(16, $statusY, $controlWidth, $(if ($narrow) { 88 } else { 101 }))
     $instruction.Text = $next
@@ -451,7 +504,7 @@ function Show-Status {
             $actionY += $height + 9
         }
     }
-    $feedback.Text = $ui.error
+    $feedback.Text = if ($ui.error) { $ui.error } elseif ($phase -eq 'running') { $ui.status.error } else { '' }
     $feedback.SetBounds(16, $actionY, $controlWidth, 53)
     $summaryX = if ($sideBySide) { $controlWidth + 37 } else { 16 }
     $summaryY = if ($sideBySide) { $statusY } else { $actionY + 61 }
@@ -471,9 +524,13 @@ function Show-Status {
             }
             if ($outcome) { $rows += "$recordingName recording - $outcome" }
         }
-        if ($phase -eq 'running' -and $name -eq 'KU1' -and $state.state -eq 'ended' -and $stages.Count -eq 6) { $rows += 'KU2 - Awaiting start' }
-        if ($phase -eq 'running') { $rows += 'Public hosting - Running' }
+        if ($phase -eq 'running' -and $name -eq 'KU1' -and $state.state -eq 'ended' -and $stages.Count -eq 6 -and -not $state.service_day.closed_at) { $rows += 'KU2 - Awaiting start' }
+        if ($phase -eq 'running') {
+            foreach ($role in @('viewer', 'admin', 'verifier')) { $rows += "Public $role - $($ui.status.routes.$role.public)" }
+        }
         if ($state.handoff.text) { $rows += "Hosted transcript - $($state.handoff.text)" }
+        if ($state.handoff.eligibility) { $rows += "Hosted reader access - $($state.handoff.eligibility)" }
+        if ($state.handoff.audio) { $rows += "Hosted verifier clips - $($state.handoff.audio)" }
     }
     $summary.Text = $rows -join "`r`n`r`n"
     $summary.Visible = $rows.Count -gt 0
@@ -532,6 +589,7 @@ foreach ($button in @($primary, $secondary, $alternate)) {
             'admin' { Open-Admin }
             'local' { Open-Admin -Local }
             'start' { Invoke-Controller 'start' }
+            'retry_connector' { Invoke-Controller 'retry_connector' }
             'recover' {
                 $question = 'Check the prior recording with a maintainer before beginning another service. Start a fresh standby run to reconcile the interrupted one?'
                 if ([Windows.Forms.MessageBox]::Show($question, 'Start a recovery run', 'OKCancel') -eq 'OK') { Invoke-Controller 'start' }
@@ -555,8 +613,15 @@ $poll.Add_Tick({
         $ui.job = $null
         try {
             $result = @($finished.worker.EndInvoke($finished.result)) | Select-Object -Last 1
-            if ($finished.worker.HadErrors -or -not $result) { throw 'The local controller is unavailable.' }
+            if ($finished.worker.HadErrors) { throw $finished.worker.Streams.Error[0].Exception.GetBaseException().Message }
+            if (-not $result) { throw 'The local controller is unavailable.' }
             $ui.status = $result
+            if ($ui.status.error -and (-not $ui.report -or $ui.report.run -ne $result.snapshot.run_id -or $ui.report.resolved)) {
+                $ui.report = New-SupportReport $ui.action $ui.status.error
+            } elseif ($ui.report -and $ui.action -in @($ui.report.action, 'routes', 'retry_connector') -and $ui.action -ne 'status') {
+                $ui.report.resolved = -not $result.error
+                $ui.report.retry = "Latest $($ui.action) check: Admin local $($result.routes.admin.local), public $($result.routes.admin.public)."
+            }
             if ($ui.action -ne 'status') { $ui.error = '' }
             if ($ui.status.focus_request -gt $ui.focus) {
                 $ui.focus = $ui.status.focus_request
@@ -573,7 +638,12 @@ $poll.Add_Tick({
                 if ($ui.status.phase -in @('stopped', 'complete')) { Invoke-Controller 'start' }
             }
         } catch {
-            if ($ui.action -ne 'status') { $ui.error = $_.Exception.GetBaseException().Message }
+            $ui.status.fresh = $false
+            $failure = $_.Exception.GetBaseException().Message
+            if ($ui.action -ne 'status') { $ui.error = $failure }
+            if (-not $ui.report -or $ui.report.resolved -or ($ui.action -ne 'status' -and $ui.report.action -ne $ui.action)) {
+                $ui.report = New-SupportReport $ui.action $failure
+            } else { $ui.report.retry = "The latest $($ui.action) check was unconfirmed." }
         }
         finally { $finished.worker.Dispose() }
     }
@@ -586,6 +656,8 @@ try { [void]$form.ShowDialog() }
 finally {
     $poll.Dispose()
     $form.Dispose()
+    $compactStatusFont.Dispose()
+    $wideStatusFont.Dispose()
     $uiMutex.ReleaseMutex()
     $uiMutex.Dispose()
 }

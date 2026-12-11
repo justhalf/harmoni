@@ -36,6 +36,7 @@ function json(body: object, status = 200) {
 }
 
 function fixture(options: {
+    getPassage?: () => Passage;
     getResolution?: (request: { passphrase?: string; service_id?: string; join?: boolean }) => Resolution;
     sendFlag?: (body: { language: string | null; action_id: string; observed_revision: number }) => Response | Promise<Response>;
 } = {}) {
@@ -48,7 +49,7 @@ function fixture(options: {
         if (url === '/health') return json({ status: 'online' });
         if (url.endsWith('/snapshot')) {
             const current = url.includes(nextService.service_id) ? nextService : service;
-            return json({ cursor: 3, service: current, passages: current === service ? [passage] : [] });
+            return json({ cursor: 3, service: current, passages: current === service ? [options.getPassage?.() ?? passage] : [] });
         }
         if (url.endsWith('/flags')) {
             const body = JSON.parse(String(init?.body));
@@ -175,15 +176,18 @@ describe('service-aware Viewer', () => {
         const sendFlag = vi.fn()
             .mockRejectedValueOnce(new Error('Lost response'))
             .mockResolvedValueOnce(json({ receipt_id: 'receipt', language: 'both' }));
-        const fetcher = fixture({ sendFlag });
+        let latest = passage;
+        const fetcher = fixture({ sendFlag, getPassage: () => latest });
         render(<Viewer />);
         const { dialog } = await openFlag();
         fireEvent.click(within(dialog).getByRole('button', { name: 'Indonesian (ID)' }));
         fireEvent.click(within(dialog).getByRole('button', { name: 'English (EN)' }));
         fireEvent.click(within(dialog).getByRole('button', { name: 'Flag for review' }));
         expect(await within(dialog).findByRole('alert')).toHaveTextContent('Flag awaiting connection');
+        latest = { ...passage, revision: 2, en: 'An updated translation.' };
         fireEvent.click(within(dialog).getByRole('button', { name: 'Retry flag' }));
         expect(await screen.findByText('Flag received')).toBeVisible();
+        expect(sendFlag.mock.calls[1][0].observed_revision).toBe(1);
         expect(sendFlag.mock.calls.map(([action]) => action)).toEqual([sendFlag.mock.calls[0][0], sendFlag.mock.calls[0][0]]);
         expect(fetcher.mock.calls.some(([input, init]) => input === '/api/viewer/resolve' && init?.body === JSON.stringify({ service_id: service.service_id }))).toBe(true);
     });

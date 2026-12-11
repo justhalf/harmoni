@@ -1,8 +1,11 @@
 """Shared test fixtures for GPBB Harmoni server tests."""
 import os
 import sys
-import pytest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 # Add server directory to path so we can import modules directly
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -11,6 +14,17 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 os.environ["ADMIN_PASSWORD"] = "test-admin-password"
 
 from models import ActiveSession, ConnectionManager
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    # The app opens its SQLite database during import, before test fixtures run.
+    directory = TemporaryDirectory(prefix="harmoni-tests-")
+    environment = pytest.MonkeyPatch()
+    environment.setenv("HARMONI_DATA_DIR", str(Path(directory.name) / "data"))
+    environment.setenv("HARMONI_RECORDINGS_DIR", str(Path(directory.name) / "recordings"))
+    environment.setenv("HARMONI_ARCHIVE_URL", "")
+    config.add_cleanup(directory.cleanup)
+    config.add_cleanup(environment.undo)
 
 
 @pytest.fixture

@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from hosted_archive import ArchiveTransfer, MAX_WIRE_BYTES, PROTOCOL_VERSION, sign, verify
 from hosted_editorial import HostedError, HostedStore, canonical_json
-from service_api import domain_http_error, verifier_identity, viewer_identity, same_origin
+from service_api import FlagIn, domain_http_error, verifier_identity, viewer_identity, same_origin
 from service_store import DomainError
 
 ID = Annotated[str, Field(min_length=1, max_length=180)]
@@ -168,20 +168,9 @@ class SuggestionDecision(Action):
         return self
 
 
-class HostedFlag(Action):
-    observed_revision: int = Field(ge=1)
+class HostedFlag(FlagIn):
+    action_id: ID
     edition_id: ID | None = None
-    language: Literal["id", "en", "both"] | None = None
-    target: Literal["id", "en", "both"] | list[Literal["id", "en"]] | None = None
-
-    def normalize_language(self) -> Literal["id", "en", "both"] | None:
-        target = self.target
-        if isinstance(target, list):
-            distinct = set(target)
-            target = "both" if len(distinct) == 2 else ("id" if "id" in distinct else ("en" if "en" in distinct else None))
-        if {"target", "language"} <= self.model_fields_set and target != self.language:
-            raise HostedError(422, "Conflicting language selections.")
-        return self.language if "language" in self.model_fields_set else target
 
 
 class Envelope(BaseModel):
@@ -249,7 +238,7 @@ def make_hosted_router(
                         wording = passage["id"], passage["en"]
             return hosted.services.report_flag(
                 viewer_identity(request), service_id, passage_id, content.observed_revision, content.action_id,
-                content.normalize_language(), edition_id=content.edition_id, edition_text=wording,
+                content.language, edition_id=content.edition_id, edition_text=wording,
             )
 
     @router.get(editorial)

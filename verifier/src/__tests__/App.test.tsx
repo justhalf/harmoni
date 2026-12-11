@@ -97,6 +97,20 @@ describe('Verifier assignment', () => {
 });
 
 describe('Live corrections', () => {
+    it('keeps a local draft and pauses publication while the booth saves captions', async () => {
+        const fetcher = mockServer((path) => path === `${rootPath}/live-status`
+            ? json({ status: 'live', storage_pending: true, interim: { id: '', en: '' } }) : undefined);
+        render(<App />);
+        await screen.findAllByText('Saving captions');
+        await openEditor();
+        const field = screen.getByRole('textbox', { name: 'English (EN)' });
+        fireEvent.change(field, { target: { value: 'Peace.' } });
+        expect(field).toHaveValue('Peace.');
+        expect(screen.getByRole('button', { name: 'Publish correction' })).toBeDisabled();
+        expect(screen.getByText(/Your draft stays on this device/)).toBeVisible();
+        expect(fetcher.mock.calls.some(([path]) => path === correctionPath)).toBe(false);
+    });
+
     it.each<[string, Changes]>([
         ['Indonesian-only', { id: 'Paulus menulis kepada jemaat di Filipi.' }],
         ['English-only', { en: 'Paul wrote to the church in Philippi.' }],

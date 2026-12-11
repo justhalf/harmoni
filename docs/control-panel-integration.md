@@ -12,3 +12,5 @@ The signed-in AV user's controller supervises one private Uvicorn worker, dedica
 | Viewer and Verifier | Public reader outcome depends on entitled service and revision. Verifier assignments and source clips use separate, service-scoped authorizations. |
 
 A live or stale session cannot be ended by an ordinary shutdown. A confirmed KU1-only finish records KU2 skipped. A named emergency stop interrupts the current service without closing the service day. The control panel keeps a last confirmed state while checks are stale. It reports local recording outcome separately from hosted acknowledgement. The service-day authority and attendance are derived from accepted transitions and explicit joins.
+
+If the public connector fails while local Admin is healthy, open local Admin to continue operating the service. **Retry public connector** restarts only the dedicated connector and checks the public routes again. After a recording failure, keep the PC on, restore the recording volume and use **Retry recording export**. Recovery checks every production service in the affected day, including KU1 when KU2 was interrupted.

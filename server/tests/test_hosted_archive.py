@@ -195,6 +195,41 @@ def test_suggestion_requires_named_human_and_stays_private(setup):
     assert fixed["passage"]["id"] == "Jangan putus asa."
 
 
+def test_hosted_edit_resolves_only_the_passage_that_changed(setup):
+    booth, _, sender, app, key = setup
+    service_id = start(booth, "KU1")
+    token, _ = assign(booth, service_id, "Maya")
+    reader = booth.issue_reader()
+    booth.resolve_reader(reader)
+    flagged = booth.append_passage(service_id, "Damai.", "Piece.")
+    other = booth.append_passage(service_id, "Amin.", "Amen.")
+    booth.report_flag(reader, service_id, flagged["passage_id"], 1, "flag", "en")
+    end(booth, service_id)
+    sender.scan()
+    with TestClient(app) as client:
+        transfer(sender, client, key)
+        client.cookies.set("harmoni_reader", reader)
+        flags_url = f'/api/viewer/services/{service_id}/passages/{flagged["passage_id"]}/flags'
+        repeated = client.post(flags_url, json={"observed_revision": 1, "action_id": "retry", "language": ["en"]})
+        assert repeated.status_code == 200 and repeated.json()["language"] == "en"
+        hosted = app.state.hosted
+        draft = hosted.open_draft(service_id, token, "open")
+        case, = hosted.services.flag_cases(token, service_id)
+
+        def edit(action: str, changes: list[dict]) -> dict:
+            return hosted.update_draft(service_id, token, draft["draft_id"], draft["revision"], action, changes,
+                                       case_id=case["case_id"], case_version=case["version"])
+
+        with pytest.raises(DomainError, match="flagged passage"):
+            edit("wrong", [{"passage_id": other["passage_id"], "en": "Amen!"}])
+        with pytest.raises(HostedError, match="Change at least one"):
+            edit("same", [{"passage_id": flagged["passage_id"], "en": flagged["en"]}])
+        saved = edit("correct", [{"passage_id": flagged["passage_id"], "en": "Peace."}])
+        assert saved["revision"] == draft["revision"] + 1
+        assert saved["passages"][1]["en"] == "Amen."
+        assert hosted.services.flag_cases(token, service_id)[0]["state"] == "resolved"
+
+
 def test_checkpoint_prevents_new_readers_from_falling_back_during_unconfirmed_live_day(setup):
     booth, source, sender, app, key = setup
     first = booth.prepare_service("First Sunday", run_id="fixture-run", day="2026-11-29")
@@ -219,3 +254,20 @@ def test_checkpoint_prevents_new_readers_from_falling_back_during_unconfirmed_li
         assert client.get(f"/api/viewer/services/{first_id}/snapshot").status_code == 404
         client.cookies.set("harmoni_reader", pinned)
         assert client.get(f"/api/viewer/services/{first_id}/snapshot").status_code == 200
+
+
+def test_day_closure_requires_a_new_eligibility_receipt(setup):
+    booth, _, sender, app, key = setup
+    service_id = start(booth, "KU1")
+    end(booth, service_id)
+    with TestClient(app) as client:
+        sender.scan()
+        transfer(sender, client, key)
+        assert sender.status(service_id)["eligibility"]["state"] == "acknowledged"
+        booth.close_day("fixture-run", booth.status("fixture-run")["sequence"], "close", skip=True)
+        status = sender.status(service_id)
+        assert status["transcript"]["state"] == "acknowledged"
+        assert status["eligibility"]["state"] == "pending"
+        sender.scan()
+        transfer(sender, client, key)
+        assert sender.status(service_id)["eligibility"]["state"] == "acknowledged"

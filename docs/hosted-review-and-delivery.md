@@ -23,6 +23,8 @@ From `server/`, run `python -m uvicorn hosted_main:app_from_environment --factor
 
 ## Transfer a service
 
+When the archive URL and key are configured, day closure gives the uploader up to eight seconds to obtain fresh receipts. Check transcript, reader access and private audio individually in Admin or the Control Panel. A previously acknowledged KU1 transcript can be available while the final-day access update is still pending. The scheduled uploader resumes outstanding work after a timeout or outage.
+
 Start a test KU1, let a test phone join, and accept a named verifier invitation. Settle one pair, such as Indonesian **Paulus menulis kepada jemaat di Filipi.** and English **Paul wrote to the church in Philippi.** End the real test session in Admin. Confirm recording status independently.
 
 On the booth, set `HARMONI_ARCHIVE_URL` to the HTTPS archive ingress and set `HARMONI_ARCHIVE_KEY` to the same approved transfer secret. Use the same `HARMONI_DATA_DIR` and `HARMONI_RECORDINGS_DIR` as the installed booth. To transfer the approved bounded verifier clips, set `HARMONI_ARCHIVE_CLIPS=1`. Then run `python -m hosted_worker upload` from `server/`. Schedule this command while booth hosting is running so service-day changes and later private reports, cancellations and revocations can be mirrored. Run it again after confirmed day closure. If an original recording was restored later, retry clips from that same service with `python -m hosted_worker upload --retry-audio-for SERVICE_ID`.

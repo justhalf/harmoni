@@ -40,7 +40,7 @@ from hosted_api import load_producer_grants, make_hosted_router
 from hosted_archive import ArchiveTransfer
 from hosted_editorial import HostedStore
 from live_passages import LivePassages
-from recording import passage_clip, recording_status, recover_recordings
+from recording import passage_clip, recording_root, recording_status, recover_recordings
 from rehearsal import PrivateRehearsalRequest, RehearsalRequest, run_private_rehearsal, stop_rehearsal_for_live_start
 from service_store import DomainError, ServiceStore
 from service_api import check_write_origin, make_service_router, same_origin, verifier_identity, viewer_identity
@@ -95,7 +95,8 @@ async def lifespan(app: FastAPI):
     app.state.hosting_draining = False
     await asyncio.to_thread(apply_saved_audio_device)
     await asyncio.to_thread(store.reconcile_interrupted, RUN_ID)
-    recovery_task = asyncio.create_task(asyncio.to_thread(recover_local_artifacts))
+    sealed_ids = set(await asyncio.to_thread(store.sealed_service_ids))
+    recovery_task = asyncio.create_task(asyncio.to_thread(recover_local_artifacts, sealed_ids))
     app.state.recovery_task = recovery_task
     cutoff = asyncio.create_task(close_at_cutoff())
     manager.caption_observer = observe_live_captions
@@ -443,7 +444,8 @@ async def _end_durable(service_id: str, action_id: str, expected: int, *, interr
             await asyncio.to_thread(archive_transfer.queue_service, service_id)
         except sqlite3.Error:
             logger.warning("Hosted transfer remains pending for a sealed service.")
-        await asyncio.to_thread(store.close_due_days)
+        if await asyncio.to_thread(store.close_due_days):
+            await attempt_archive_handoff()
     return service
 
 
@@ -485,9 +487,13 @@ async def toggle_session(req: SessionToggleReq) -> dict:
             await _start_capture(service["name"], service_id, service["started_at"])
         outcome = "started" if confirmed and confirmed["service_id"] == service_id and confirmed["state"] == "live" else "no_change"
     else:
-        if not current or current["service_id"] != service_id:
+        receipt = await asyncio.to_thread(store.end_receipt, RUN_ID, service_id, req.action_id, req.expected_sequence)
+        if receipt is not None:
+            service = receipt
+        elif not current or current["service_id"] != service_id or current["run_id"] != RUN_ID:
             raise HTTPException(409, "That service is no longer the current booth service.")
-        service = await _end_durable(service_id, req.action_id, req.expected_sequence)
+        else:
+            service = await _end_durable(service_id, req.action_id, req.expected_sequence)
         outcome = "stopped"
     return {**await service_status(include_passages=False), "status": outcome, "service": service}
 
@@ -652,17 +658,12 @@ async def update_audio_device(req: AudioDeviceUpdateReq):
     await stop_rehearsal_for_live_start()
     # Finish the old upstream before switching the PCM format or starting a new connection.
     resume_translation = getattr(app.state, "soniox_task", None) is not None
+    await stop_audio_ingest()
     if resume_translation:
         await stop_soniox_task(graceful=True)
         session_state.soniox_connected = False
         session_state.soniox_reconnecting = True
         await manager.broadcast(session_state.caption_status_message())
-
-    session_state.stop_audio_ingest = True
-    old_ingest = getattr(app.state, "audio_ingest_task", None)
-    if old_ingest is not None:
-        # PortAudio may be performing a blocking C-level read.
-        await asyncio.shield(asyncio.gather(old_ingest, return_exceptions=True))
 
     session_state.audio_device_index = device_index
     session_state.audio_device_name = device_name
@@ -885,6 +886,32 @@ async def durable_listener(websocket: WebSocket, auth: dict) -> None:
         await asyncio.gather(disconnected, return_exceptions=True)
 
 
+async def attempt_archive_handoff() -> None:
+    if not os.getenv("HARMONI_ARCHIVE_URL") or not os.getenv("HARMONI_ARCHIVE_KEY"):
+        return
+    try:
+        worker = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "hosted_worker", "upload", cwd=Path(__file__).resolve().parent,
+            env={**os.environ, "HARMONI_DATA_DIR": str(DATA_DIR), "HARMONI_RECORDINGS_DIR": str(recording_root())},
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+    except OSError:
+        logger.warning("Archive uploader could not start. The handoff remains queued.")
+        return
+    try:
+        if await asyncio.wait_for(worker.wait(), timeout=8) != 0:
+            logger.warning("Archive handoff remains pending for retry.")
+    except TimeoutError:
+        logger.warning("Archive confirmation timed out. Pending items will resume on retry.")
+    finally:
+        if worker.returncode is None:
+            try:
+                worker.terminate()
+            except ProcessLookupError:
+                pass
+            await worker.wait()
+
+
 async def close_at_cutoff() -> None:
     while True:
         try:
@@ -892,7 +919,9 @@ async def close_at_cutoff() -> None:
                 if pending_end is not None:
                     service_id, action_id, expected, interrupted = pending_end
                     await _end_durable(service_id, action_id, expected, interrupted=interrupted)
-                await asyncio.to_thread(store.close_due_days)
+                closed = await asyncio.to_thread(store.close_due_days)
+            if closed:
+                await attempt_archive_handoff()
         except (sqlite3.Error, DomainError, HTTPException):
             logger.warning("Could not reconcile automatic day closure.")
         await asyncio.sleep(2 if pending_end is not None else 15)
@@ -914,14 +943,10 @@ def export_service_subtitles(service_id: str) -> None:
         logger.warning("Sealed subtitle exports need recovery.")
 
 
-def recover_local_artifacts(service_id: str | None = None, *, recheck_ready: bool = False) -> None:
-    recover_recordings(service_id, recheck_ready=recheck_ready)
-    if service_id:
+def recover_local_artifacts(service_ids: set[str], *, recheck_ready: bool = False) -> None:
+    recover_recordings(service_ids, recheck_ready=recheck_ready)
+    for service_id in service_ids:
         export_service_subtitles(service_id)
-        return
-    for service in store.services():
-        if service["state"] in {"ended", "interrupted"}:
-            export_service_subtitles(service["service_id"])
 
 
 def _booth_snapshot(include_passages: bool) -> dict:
@@ -932,9 +957,13 @@ def _booth_snapshot(include_passages: bool) -> dict:
     state = current["state"] if current else runtime["caption_state"]
     if state == "live":
         state = runtime["caption_state"]
-    records = recording_status()
+    services = sorted(store.services(RUN_ID, include_service_day=True), key=lambda item: item["created_at"])
+    production = {item["service_id"]: item["name"] for item in services if item["state"] != "prepared"}
+    records = [{**item, "service_name": production[item["service_id"]]}
+               for item in recording_status() if item["service_id"] in production]
     service_records = [record for record in records if record["service_id"] == service_id]
-    recording = service_records[-1] if service_records else None
+    priority = {"failed": 5, "recoverable": 4, "recording": 3, "finalizing": 2, "ready": 1}
+    recording = max(service_records, key=lambda row: (priority.get(row["state"], 5), row["started_at"] or 0), default=None)
     if session_state.recording_error:
         recording = {**(recording or {}), "service_id": service_id, "state": "failed",
                      "error": session_state.recording_error}
@@ -949,14 +978,13 @@ def _booth_snapshot(include_passages: bool) -> dict:
     if service_id and current["state"] == "ended":
         archive_status = archive_transfer.status(service_id)
         for kind, external in (("text", "transcript"), ("eligibility", "eligibility"), ("audio", "audio")):
-            receipts[kind] = "received" if archive_status.get(external, {}).get("state") == "acknowledged" else "pending"
+            receipt_state = archive_status[external]["state"]
+            receipts[kind] = {"acknowledged": "received", "pending": "pending", "not_queued": "unavailable"}[receipt_state]
 
     now = time.time()
     service_day = snapshot.get("service_day") or {}
-    services = sorted(store.services(RUN_ID), key=lambda item: item["created_at"])
-    production = {item["service_id"] for item in services if item["state"] != "prepared"}
     recorded = {record["service_id"] for record in records if record["state"] == "ready"}
-    safe = (not session_state.soniox_activated and not session_state.recording_error and production <= recorded
+    safe = (not session_state.soniox_activated and not session_state.recording_error and production.keys() <= recorded
             and not any(record["state"] != "ready" for record in records)
             and (not production or service_day.get("closed_at") is not None or state == "interrupted"))
 
@@ -1029,7 +1057,7 @@ async def verifier_live_status(service_id: str, request: Request) -> dict:
         service = (await asyncio.to_thread(store.snapshot, service_id))["service"]
         status = "ended" if service["state"] in {"ending", "ended", "interrupted"} else "standby"
         interim = {"id": "", "en": ""}
-    return {"status": status, "interim": interim}
+    return {"status": status, "interim": interim, "storage_pending": bool(passage_backlog.get(service_id))}
 
 
 @app.get("/health/probe")
@@ -1107,6 +1135,21 @@ app.include_router(make_service_router(
 app.include_router(make_hosted_router(hosted_store, producer_grants=load_producer_grants()))
 
 
+async def recover_service_day_recordings(service_id: str | None) -> None:
+    await app.state.recovery_task
+    await session_state.drain_exports()
+    services = await asyncio.to_thread(store.services, RUN_ID, include_service_day=True)
+    recoverable = {item["service_id"] for item in services if item["state"] in {"ended", "interrupted"}}
+    if service_id and service_id not in recoverable:
+        raise HTTPException(409, "The recording does not belong to this service day.")
+    await asyncio.to_thread(recover_local_artifacts, recoverable, recheck_ready=True)
+    records = await asyncio.to_thread(recording_status)
+    if any(record["service_id"] == service_id for record in records) and all(
+        record["state"] == "ready" for record in records if record["service_id"] in recoverable
+    ):
+        session_state.recording_error = None
+
+
 @app.post("/api/local/commands", dependencies=[Depends(verify_local)])
 async def local_command(req: LocalCommand) -> dict:
     if req.run_id != RUN_ID:
@@ -1144,7 +1187,7 @@ async def local_command(req: LocalCommand) -> dict:
             elif current["state"] != "interrupted":
                 raise HTTPException(409, "The selected service is not awaiting emergency drain.")
             await stop_audio_ingest()
-            await session_state.drain_exports()
+            await recover_service_day_recordings(req.service_id)
             result = {**await service_status(include_passages=False), "status": "acknowledged",
                       "command_id": original.command_id}
             await asyncio.to_thread(local_journal, original.command_id, original.model_dump_json(), result)
@@ -1154,20 +1197,16 @@ async def local_command(req: LocalCommand) -> dict:
         if req.command in {"close_day", "skip_ku2"}:
             if session_state.soniox_activated:
                 raise HTTPException(409, "End the live service in Admin first.")
-            await asyncio.to_thread(
+            closure = await asyncio.to_thread(
                 store.close_day, RUN_ID, req.expected_sequence, req.command_id, skip=req.command == "skip_ku2",
             )
             app.state.hosting_draining = True
+            if closure["final_service_id"]:
+                await attempt_archive_handoff()
         elif snapshot["sequence"] != req.expected_sequence or session_state.soniox_activated:
             raise HTTPException(409, "Refresh the service state before retrying recording recovery.")
         if req.command == "drain":
-            await app.state.recovery_task
-            await session_state.drain_exports()
-            await asyncio.to_thread(recover_local_artifacts, req.service_id, recheck_ready=True)
-            records = await asyncio.to_thread(recording_status)
-            recovered = [record for record in records if record["service_id"] == req.service_id]
-            if recovered and all(record["state"] == "ready" for record in recovered):
-                session_state.recording_error = None
+            await recover_service_day_recordings(req.service_id)
         else:
             await stop_rehearsal_for_live_start()
             await stop_audio_ingest()

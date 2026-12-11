@@ -422,7 +422,7 @@ class ArchiveTransfer:
 
     def status(self, service_id: str) -> dict[str, dict[str, Any]]:
         result = {}
-        with self.services.connection() as connection:
+        with self.services.transaction(write=False) as connection:
             for component in COMPONENTS:
                 row = connection.execute(
                     """SELECT sequence, acknowledged_at FROM hosted_transfer_messages
@@ -431,4 +431,10 @@ class ArchiveTransfer:
                 timestamp = row["acknowledged_at"] if row else None
                 state = ("acknowledged" if timestamp is not None else "pending") if row else "not_queued"
                 result[component] = {"state": state, "acknowledged_at": timestamp}
+            if connection.execute(
+                "SELECT 1 FROM transfer_outbox WHERE service_id=? AND acknowledged_at IS NULL LIMIT 1", (service_id,),
+            ).fetchone():
+                # A later closure, cancellation or revocation invalidates the
+                # previous eligibility receipt before the uploader's next scan.
+                result["eligibility"] = {"state": "pending", "acknowledged_at": None}
         return result

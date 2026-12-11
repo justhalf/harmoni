@@ -330,6 +330,8 @@ function SubscriptionForm({ service, released }: { service: Service; released: b
                 setError('Enter a valid email address.');
             } else if (failure instanceof ReaderRequestError && [404, 405, 501].includes(failure.status)) {
                 setError('Email delivery is unavailable for this service.');
+            } else if (failure instanceof ReaderRequestError && failure.status === 409) {
+                setError('Email enrollment has closed. Open the released PDF for this service.');
             } else {
                 setError('Email delivery could not be saved. Try again.');
             }
@@ -368,6 +370,7 @@ function SubscriptionForm({ service, released }: { service: Service; released: b
             </div>
         );
     }
+    if (released) return <p className="text-sm">Email enrollment has closed for this edition. You can download the bilingual PDF.</p>;
     return (
         <form onSubmit={send} className="space-y-3 text-sm">
             {result === 'canceled' && <p role="status">Email delivery canceled for {service.name} on {serviceDate(service)}.</p>}
@@ -376,7 +379,7 @@ function SubscriptionForm({ service, released }: { service: Service; released: b
             <input id={emailId} className={readerField} type="email" autoComplete="email" value={email} required onChange={event => setEmail(event.target.value)} />
             <label className={`flex min-h-11 items-center gap-3 rounded ${focusRing}`}>
                 <input type="checkbox" required checked={consent} onChange={event => setConsent(event.target.checked)} className="size-4 accent-[var(--harmoni-primary)]" />
-                Send me this service’s bilingual PDF {released ? '' : 'when it is released'}.
+                Send me this service’s bilingual PDF when it is released.
             </label>
             {error && <p role="alert" className="text-[var(--harmoni-fault)]">{error}</p>}
             <button className={primaryButton} type="submit" disabled={busy}>{busy ? 'Saving…' : 'Save email delivery'}</button>

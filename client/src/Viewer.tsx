@@ -9,8 +9,8 @@ import TokenPrompt from './components/TokenPrompt';
 import { useReaderSpeech } from './hooks/useReaderSpeech';
 import useReaderTranscript, { cachedReaderSnapshot, readerCacheKey } from './hooks/useReaderTranscript';
 import useWakeLock from './hooks/useWakeLock';
-import { readPreference, readerRequest, ReaderRequestError, readTabValue, resolveReader, savePreference, saveTabValue, serviceDate, servicePath } from './readerProtocol';
-import type { Edition, Passage, Resolution, ResolveRequest, Service, Snapshot } from './readerProtocol';
+import { readPreference, ReaderRequestError, readTabValue, resolveReader, savePreference, saveTabValue, serviceDate } from './readerProtocol';
+import type { Passage, Resolution, ResolveRequest, Service } from './readerProtocol';
 
 const resolutionRefresh = 5_000;
 const appearanceKey = 'harmoni-reader-appearance';
@@ -415,14 +415,9 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
     const checkFlag = async () => {
         if (!flag || !serviceId) return false;
         const checked = await resolveReader({ service_id: serviceId });
-        if (checked.service?.service_id !== serviceId || !['live', 'ended'].includes(checked.phase)) return false;
-        if (flag.editionId) {
-            const edition = await readerRequest<Edition>(servicePath(serviceId, 'editions/current'));
-            return edition.edition_id === flag.editionId && edition.passages.some(passage =>
-                passage.passage_id === flag.passage.passage_id && passage.revision === flag.passage.revision);
-        }
-        const snapshot = await readerRequest<Snapshot>(servicePath(serviceId, 'snapshot'));
-        return snapshot.passages.some(passage => passage.passage_id === flag.passage.passage_id && passage.revision === flag.passage.revision);
+        // The flag endpoint validates the revision the reader saw, even if a
+        // newer correction or edition landed while the receipt was in flight.
+        return checked.service?.service_id === serviceId && ['live', 'ended'].includes(checked.phase);
     };
 
     const status: Status = resolution?.phase === 'auth' ? 'auth'

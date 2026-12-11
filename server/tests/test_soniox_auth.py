@@ -22,9 +22,12 @@ async def run_translation_with_fixture(
     manager: ConnectionManager,
     handle_connection: Callable[[ServerConnection], Awaitable[None]],
     finish_requested: asyncio.Event | None = None,
-) -> AsyncIterator[None]:
+    opening: bytes = b"",
+) -> AsyncIterator[asyncio.Queue[bytes]]:
     session.soniox_activated = True
     audio_queue: asyncio.Queue[bytes] = asyncio.Queue()
+    if opening:
+        audio_queue.put_nowait(opening)
 
     async with serve(handle_connection, "127.0.0.1", 0) as server:
         assert server.sockets
@@ -40,7 +43,7 @@ async def run_translation_with_fixture(
             soniox_client.soniox_translation_task(audio_queue, manager, session, finish_requested)
         )
         try:
-            yield
+            yield audio_queue
         finally:
             task.cancel()
             with suppress(asyncio.CancelledError):
@@ -116,6 +119,8 @@ async def test_finish_publishes_last_captions_without_reconnecting(
 
     async def finish_connection(websocket: ServerConnection) -> None:
         await websocket.recv()
+        assert await websocket.recv() == b"opening"
+        assert await websocket.recv() == b"last frames"
         assert await websocket.recv() == ""
         await websocket.send(json.dumps({
             "finished": True,
@@ -125,9 +130,10 @@ async def test_finish_publishes_last_captions_without_reconnecting(
             ],
         }))
 
-    async with run_translation_with_fixture(monkeypatch, session, manager, finish_connection, finish_requested):
+    async with run_translation_with_fixture(monkeypatch, session, manager, finish_connection, finish_requested, b"opening") as queue:
         connected = await asyncio.wait_for(broadcasts.get(), timeout=2)
         assert connected["caption_state"] == "live"
+        queue.put_nowait(b"last frames")
         finish_requested.set()
         final = await asyncio.wait_for(broadcasts.get(), timeout=2)
         assert final["finished"] is True

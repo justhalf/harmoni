@@ -65,6 +65,23 @@ def test_audience_resolution_tracks_live_joins_and_final_service(store):
         store.authorize_reader(first_only, second_id)
 
 
+def test_standby_restart_keeps_ku1_and_cutoff_advances_current_run(store, monkeypatch):
+    monkeypatch.setattr(store, "today", lambda: "2026-12-13")
+    first = end(store, start(store))
+    prepared = store.prepare_service("KU2", run_id="run")
+    store.reconcile_interrupted("restarted")
+    standby = store.status("restarted")
+    assert standby["service"]["service_id"] == first["service_id"]
+    assert store.prepare_service("KU2", run_id="restarted")["service_id"] == prepared["service_id"]
+    assert store.resolve_reader(store.issue_reader())["phase"] == "waiting"
+    closed, = store.close_due_days(now=datetime(2026, 12, 13, 22, 0, tzinfo=SINGAPORE))
+    assert closed["run_id"] == "restarted"
+    assert closed["final_service_id"] == first["service_id"]
+    with pytest.raises(DomainError, match="state changed"):
+        store.close_day("restarted", standby["sequence"], "stale-stop")
+    assert store.close_due_days(now=datetime(2026, 12, 13, 23, 0, tzinfo=SINGAPORE)) == []
+
+
 def test_invitation_acceptance_and_device_revocation_are_separate(store):
     service_id = store.prepare_service("KU1", run_id="run")["service_id"]
     pending = invite(store, service_id)

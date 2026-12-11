@@ -1,5 +1,7 @@
 # Maintainer runbook
 
+Open the [offline component fixtures](../shared/component-fixtures.html) to compare loading, reading, editing, retry and completion states in System, Day and Night appearance.
+
 Keep the current booth inventory and recovery credentials in the private GPBB profile. The [sanitized example](../deploy/windows/site-profile.example.json) documents the profile shape. Record the installed revision, Windows account and architecture, capture device/channel map, recording volume, FFmpeg, nginx ownership and routes, Cloudflare tunnel/DNS ownership, Access rules and rollback copy.
 
 | Surface | Public hostname | Local example | WebSocket |

@@ -34,7 +34,9 @@ export const readerCacheKey = (serviceId: string) => `harmoni-reader-v2:${servic
 
 export function cachedReaderSnapshot(serviceId: string): SavedSnapshot | null {
     const snapshot = readTabValue<SavedSnapshot>(readerCacheKey(serviceId));
-    return snapshot?.service.service_id === serviceId && Date.now() - snapshot.savedAt <= cacheLifetime
+    return snapshot?.service?.service_id === serviceId && Array.isArray(snapshot.passages) &&
+        Number.isSafeInteger(snapshot.cursor) && snapshot.cursor >= 0 &&
+        Number.isFinite(snapshot.savedAt) && Date.now() - snapshot.savedAt <= cacheLifetime
         ? snapshot : null;
 }
 

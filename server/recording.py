@@ -46,10 +46,25 @@ def _manifests() -> list[tuple[Path, dict]]:
     return records
 
 
+def _has_export(manifest: Path, entry: dict) -> bool:
+    name = entry.get("artifact")
+    if not isinstance(name, str) or not name or Path(name).name != name:
+        return False
+    target = manifest.parent / name
+    try:
+        return target.is_file() and target.stat().st_size > 0
+    except OSError:
+        return False
+
+
 def recording_status() -> list[dict]:
-    return [{
-        key: entry.get(key) for key in ("segment_id", "service_id", "state", "artifact", "error", "frames", "started_at")
-    } for _, entry in _manifests()]
+    records = []
+    for manifest, entry in _manifests():
+        record = {key: entry.get(key) for key in ("segment_id", "service_id", "state", "artifact", "error", "frames", "started_at")}
+        if record["state"] == "ready" and not _has_export(manifest, entry):
+            record.update(state="failed", error="Playable export is missing or empty. Retry recording export.")
+        records.append(record)
+    return records
 
 
 @dataclass
@@ -183,12 +198,13 @@ class AudioRecording:
             temporary.unlink(missing_ok=True)
 
 
-def recover_recordings(service_id: str | None = None, *, recheck_ready: bool = False) -> None:
+def recover_recordings(service_id: str | set[str] | None = None, *, recheck_ready: bool = False) -> None:
+    selected = {service_id} if isinstance(service_id, str) else service_id
     for manifest, entry in _manifests():
-        if service_id and entry.get("service_id") != service_id:
+        if selected is not None and entry.get("service_id") not in selected:
             continue
         state = entry.get("state")
-        if state == "ready" and (not recheck_ready or (manifest.parent / (entry.get("artifact") or "")).is_file()):
+        if state == "ready" and (not recheck_ready or _has_export(manifest, entry)):
             continue
         path = manifest.with_suffix("")
         try:

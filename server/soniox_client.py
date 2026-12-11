@@ -138,6 +138,7 @@ async def _stream_captions(
     finish_requested: asyncio.Event,
     finish_timeout: float | None = None,
     timeline: AudioTimeline | None = None,
+    close_input: Callable[[], Awaitable[None]] | None = None,
 ) -> bool:
     async def send_audio() -> None:
         async for chunk in chunks:
@@ -176,9 +177,14 @@ async def _stream_captions(
             task.result()
         if receiver in completed:
             return receiver.result()
-        sender.cancel()
-        await asyncio.gather(sender, return_exceptions=True)
         async with asyncio.timeout(finish_timeout):
+            if finish in completed and not sender.done():
+                if close_input is None:
+                    sender.cancel()
+                    await asyncio.gather(sender, return_exceptions=True)
+                else:
+                    await close_input()
+                    await sender
             await stream.finish()
             return await receiver
     finally:
@@ -242,10 +248,16 @@ async def soniox_translation_task(
     finish_requested = finish_requested if finish_requested is not None else asyncio.Event()
 
     async def queued_audio() -> AsyncIterator[bytes]:
-        while True:
-            yield await audio_queue.get()
+        while chunk := await audio_queue.get():
+            yield chunk
+
+    async def close_input() -> None:
+        # The producer is paused. A FIFO marker lets the in-flight send and all
+        # accepted frames finish before Soniox receives its end-of-stream.
+        await audio_queue.put(b"")
 
     async with _make_soniox_client() as client:
+        connected_before = False
         while True:
             if session.audio_device_index == -1:
                 await asyncio.sleep(RETRY_DELAY_SECONDS)
@@ -255,9 +267,12 @@ async def soniox_translation_task(
                 logger.info("Connecting to Soniox...")
                 config = _translation_config(session.audio_device_framerate, session.audio_device_channels)
                 async with client.realtime.stt.connect(config=config) as stream:
-                    # Discard buffered audio so a reconnect returns to the live edge.
-                    while not audio_queue.empty():
-                        audio_queue.get_nowait()
+                    # Start already emptied standby audio. Preserve the opening
+                    # words during the first handshake, but catch up on reconnect.
+                    if connected_before:
+                        while not audio_queue.empty():
+                            audio_queue.get_nowait()
+                    connected_before = True
                     offset_ms = int((time.time() - session.session_start_ts) * 1000) if session.session_start_ts else 0
 
                     session.soniox_connected = True
@@ -266,6 +281,7 @@ async def soniox_translation_task(
                     await _stream_captions(
                         stream, queued_audio(), manager.broadcast, offset_ms, finish_requested,
                         timeline=AudioTimeline(session.audio_device_framerate, session.audio_device_channels),
+                        close_input=close_input,
                     )
             except Exception as error:
                 logger.warning("Soniox connection dropped (%s).", type(error).__name__)

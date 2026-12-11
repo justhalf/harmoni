@@ -27,6 +27,7 @@ const statuses = {
 function stateLabel(feed: ReturnType<typeof useServiceFeed>) {
     if (feed.state !== 'ready') return statuses[feed.state];
     if (feed.service.state !== 'live') return statuses[feed.service.state];
+    if (feed.live?.storage_pending) return ['Saving captions', 'Publication is paused until the booth saves the pending captions.'];
     return statuses[feed.live?.status ?? 'unconfirmed'];
 }
 
@@ -68,8 +69,9 @@ export default function Workspace({ assignment, appearance, onAppearance, onLeav
     const selected = passages.find((item) => item.passage_id === selectedId) ?? report?.current;
     const ready = feed.state === 'ready';
     const hasEnded = service.state === 'ended' || service.state === 'interrupted';
-    const canWrite = ready && (inEditorial ? Boolean(work.editorial?.draft) : service.state === 'live');
-    const canAdjudicate = ready && (inEditorial ? Boolean(work.editorial?.ready) : service.state === 'live');
+    const liveWritable = service.state === 'live' && Boolean(feed.live) && !feed.live?.storage_pending;
+    const canWrite = ready && (inEditorial ? Boolean(work.editorial?.draft) : liveWritable);
+    const canAdjudicate = ready && (inEditorial ? Boolean(work.editorial?.ready) : liveWritable);
     const latestOrder = feed.passages[feed.passages.length - 1]?.order ?? 0;
     const unread = pausedAt === undefined ? 0 : feed.passages.filter((passage) => passage.order > pausedAt).length;
     const publication = work.published?.receipt.passage.passage_id === selectedId ? work.published : undefined;
@@ -188,7 +190,7 @@ export default function Workspace({ assignment, appearance, onAppearance, onLeav
     function save() {
         if (!selectedDraft || !selected) return;
         if (inEditorial && !selectedDraft.pending) work.saveEditorial(selectedDraft);
-        else work.publish(selectedDraft, { canPublish: service.state === 'live' && !inEditorial });
+        else work.publish(selectedDraft, { canPublish: canWrite && !inEditorial });
     }
 
     return <div className="min-h-dvh">
@@ -263,6 +265,7 @@ export default function Workspace({ assignment, appearance, onAppearance, onLeav
                     </div>}
                 {selected && <PassageEditor key={selected.passage_id} serviceId={service.service_id}
                     passage={selected} liveText={liveText} draft={selectedDraft} ready={ready} canWrite={canWrite} canAdjudicate={canAdjudicate}
+                    livePaused={service.state === 'live' && !inEditorial}
                     editorial={inEditorial} editorialRevision={inEditorial ? work.editorial?.draft?.revision : undefined} busy={work.busy} panel={panel} notice={work.notice}
                     report={report?.state === 'open' ? report : undefined} suggestion={suggestion}
                     onNextReport={view === 'queue' && nextReport ? () => chooseReport(nextReport) : undefined}

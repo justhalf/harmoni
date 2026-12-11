@@ -46,6 +46,7 @@ class LivePassages:
         self.source = Utterance()
         self.pending: deque[Utterance] = deque()
         self.translation: list[str] = []
+        self.completed_translations: deque[list[str]] = deque()
         self.interim = {"id": "", "en": ""}
 
     def _source_end(self) -> list[Utterance]:
@@ -59,13 +60,18 @@ class LivePassages:
     def mark_discontinuity(self) -> None:
         self.source.gap = True
 
-    def _translation_end(self) -> list[Utterance]:
-        if not self.pending or not self.translation:
-            return []
-        passage = self.pending.popleft()
-        passage.en_parts.extend(self.translation)
-        self.translation.clear()
-        return [passage]
+    def _translation_end(self) -> None:
+        if self.translation:
+            self.completed_translations.append(self.translation)
+            self.translation = []
+
+    def _pair_completed(self) -> list[Utterance]:
+        paired = []
+        while self.pending and self.completed_translations:
+            passage = self.pending.popleft()
+            passage.en_parts.extend(self.completed_translations.popleft())
+            paired.append(passage)
+        return paired
 
     def observe(self, message: dict) -> list[Utterance]:
         settled = []
@@ -77,15 +83,11 @@ class LivePassages:
             if text in {"<end>", "<fin>"}:
                 if not token.get("is_final"):
                     continue
-                if translation_status == "original":
+                if not translated:
                     settled.extend(self._source_end())
-                elif translated:
-                    if not self.pending:
-                        settled.extend(self._source_end())
-                    settled.extend(self._translation_end())
-                else:
-                    settled.extend(self._source_end())
-                    settled.extend(self._translation_end())
+                if translation_status != "original":
+                    self._translation_end()
+                settled.extend(self._pair_completed())
                 continue
             if not token.get("is_final"):
                 partial["en" if translated else "id"].append(text)
@@ -102,9 +104,8 @@ class LivePassages:
         if message.get("finished"):
             settled.extend(self.flush())
         else:
-            pending = self.pending[0] if self.pending else self.source
             self.interim = {
-                "id": (pending.id_text + "".join(partial["id"])).strip(),
+                "id": ("".join(self.source.id_parts) + "".join(partial["id"])).strip(),
                 "en": ("".join(self.translation) + "".join(partial["en"])).strip(),
             }
         return list({passage.passage_id: passage for passage in settled}.values())
@@ -112,8 +113,9 @@ class LivePassages:
     def flush(self) -> list[Utterance]:
         """Seal any outstanding source when upstream finishes or disconnects."""
         settled = self._source_end()
-        settled.extend(self._translation_end())
+        self._translation_end()
+        settled.extend(self._pair_completed())
         self.pending.clear()
-        self.translation.clear()
+        self.completed_translations.clear()
         self.interim = {"id": "", "en": ""}
         return list({passage.passage_id: passage for passage in settled}.values())

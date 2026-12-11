@@ -232,7 +232,7 @@ class ServiceStore:
             elif include_service_day:
                 rows = db.execute(
                     """SELECT * FROM services WHERE run_id=? OR day=(SELECT day FROM booth_runs WHERE run_id=?)
-                    ORDER BY created_at DESC LIMIT 100""", (run_id, run_id),
+                    ORDER BY created_at DESC""", (run_id, run_id),
                 )
             else:
                 rows = db.execute(
@@ -319,6 +319,14 @@ class ServiceStore:
             event = self._event(db, service_id, "service.changed")
             return self._save_action(db, scope, "booth", action_id, {"end": payload}, {**event["service"], "sequence": sequence})
 
+    def end_receipt(self, run_id: str, service_id: str, action_id: str, expected_sequence: int) -> Record | None:
+        with self.transaction(write=False) as db:
+            payload = {"end": {"service_id": service_id, "expected_sequence": expected_sequence}}
+            if self._action(db, f"{run_id}:transitions", "booth", action_id, payload) is None:
+                return None
+            return self._action(db, f"{service_id}:seal", "booth", action_id,
+                                {"service_id": service_id, "interrupted": False})
+
     def end_service(self, service_id: str, *, action_id: str, interrupted: bool = False) -> Record:
         with self.transaction() as db:
             service = self._service(db, service_id)
@@ -345,6 +353,8 @@ class ServiceStore:
             existing = self._action(db, scope, "booth", action_id, payload)
             if existing is not None:
                 return existing
+            if run["sequence"] != expected_sequence:
+                raise DomainError(409, "Booth state changed. Refresh before finishing the day.", sequence=run["sequence"])
             working = db.execute(
                 "SELECT 1 FROM services WHERE state IN ('live','ending') OR (state='interrupted' AND day=?)",
                 (run["day"],),
@@ -358,8 +368,9 @@ class ServiceStore:
                 raise DomainError(409, "Only a day that finished KU1 can skip KU2.")
             day = db.execute("SELECT * FROM service_days WHERE day=?", (run["day"],)).fetchone()
             if day is not None and day["closed_at"] is not None:
-                return {"run_id": run_id, "day": run["day"], "sequence": run["sequence"],
-                        "final_service_id": day["final_service_id"], "closed": True, "skipped_ku2": skip}
+                receipt = {"run_id": run_id, "day": run["day"], "sequence": run["sequence"],
+                           "final_service_id": day["final_service_id"], "closed": True, "skipped_ku2": skip}
+                return self._save_action(db, scope, "booth", action_id, payload, receipt)
             sequence = self._advance(db, run_id, expected_sequence)
             final_id = last["service_id"] if last is not None else None
             if final_id:
@@ -377,8 +388,9 @@ class ServiceStore:
         with self.connection() as db:
             rows = db.execute(
                 """SELECT r.run_id,r.day,r.sequence FROM booth_runs r JOIN service_days d USING(day)
-                WHERE d.day<=? AND d.closed_at IS NULL AND EXISTS (
-                    SELECT 1 FROM services s WHERE s.run_id=r.run_id AND s.state='ended' AND s.day=d.day
+                WHERE d.day<=? AND d.closed_at IS NULL
+                AND r.rowid=(SELECT MAX(r2.rowid) FROM booth_runs r2 WHERE r2.day=d.day) AND EXISTS (
+                    SELECT 1 FROM services s WHERE s.state='ended' AND s.day=d.day
                 ) ORDER BY d.day""", (last_due.isoformat(),),
             ).fetchall()
         closed = []
@@ -392,26 +404,33 @@ class ServiceStore:
 
     def reconcile_interrupted(self, run_id: str) -> None:
         with self.transaction() as db:
-            run = self._run(db, run_id)
+            self._run(db, run_id)
             rows = db.execute(
-                "SELECT service_id,run_id FROM services WHERE state IN ('live','ending') AND run_id<>?", (run_id,),
+                "SELECT service_id,run_id,day FROM services WHERE state IN ('live','ending') AND run_id<>?", (run_id,),
             ).fetchall()
             for row in rows:
                 self._advance(db, row["run_id"], None)
                 db.execute("UPDATE services SET state='interrupted' WHERE service_id=?", (row["service_id"],))
                 self._event(db, row["service_id"], "service.changed")
+                # A service can still be live at midnight when the host fails.
+                db.execute("UPDATE booth_runs SET day=? WHERE run_id=?", (row["day"], run_id))
             # A standby restart keeps planned services and their previously issued invitations.
-            db.execute("UPDATE services SET run_id=? WHERE day=? AND state='prepared'", (run_id, run["day"]))
+            db.execute("UPDATE services SET run_id=? WHERE day=(SELECT day FROM booth_runs WHERE run_id=?) AND state='prepared'",
+                       (run_id, run_id))
 
     def status(self, run_id: str) -> Record:
         with self.transaction() as db:
             run = dict(self._run(db, run_id))
             service = db.execute(
-                """SELECT * FROM services WHERE run_id=? AND state<>'prepared'
-                ORDER BY (state IN ('live','ending')) DESC,started_at DESC LIMIT 1""", (run_id,),
+                """SELECT * FROM services WHERE day=? AND state<>'prepared'
+                ORDER BY (state IN ('live','ending')) DESC,started_at DESC LIMIT 1""", (run["day"],),
             ).fetchone()
             day = db.execute("SELECT * FROM service_days WHERE day=?", (run["day"],)).fetchone()
             return {**run, "service": dict(service) if service else None, "service_day": dict(day) if day else None}
+
+    def sealed_service_ids(self) -> list[str]:
+        with self.connection() as db:
+            return [row[0] for row in db.execute("SELECT service_id FROM services WHERE state IN ('ended','interrupted')")]
 
     def _passage(self, db: sqlite3.Connection, service_id: str, passage_id: str) -> sqlite3.Row:
         return _found(db.execute(
@@ -1021,7 +1040,12 @@ class ServiceStore:
 
     def resolve_flag_in_draft(
         self, connection: sqlite3.Connection, service_id: str, actor: str, case_id: str,
-        case_version: int, draft_id: str, draft_revision: int,
+        case_version: int | None, draft_id: str, draft_revision: int, edited: set[str],
     ) -> Record:
+        case = _found(connection.execute(
+            "SELECT passage_id FROM flag_cases WHERE service_id=? AND case_id=?", (service_id, case_id),
+        ).fetchone(), "Review case unavailable.")
+        if case["passage_id"] not in edited:
+            raise DomainError(409, "This edit does not change the flagged passage.")
         return self._dispose_flag(connection, service_id, actor, case_id, case_version, "resolved",
                                   resulting_revision=draft_revision, resulting_draft_id=draft_id)

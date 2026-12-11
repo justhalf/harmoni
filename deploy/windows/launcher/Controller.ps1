@@ -185,6 +185,18 @@ try {
         }
     }
 
+    function Start-PublicConnector {
+        $service = Get-Service -Name $profile.connector_service -ErrorAction SilentlyContinue
+        try {
+            if (-not $service) { throw 'Dedicated connector is missing.' }
+            if ($service.Status -eq 'Stopped') { Start-Service -Name $service.Name }
+            $service.WaitForStatus('Running', [TimeSpan]::FromSeconds(10))
+            $script:startError = $null
+        } catch {
+            $script:startError = 'The public connector could not start. Local Admin is available. Retry the public connector after checking its configuration.'
+        }
+    }
+
     function Release-Capture {
         if ($ownsCapture) {
             $captureMutex.ReleaseMutex()
@@ -284,8 +296,7 @@ try {
                 throw 'A local web route failed the run identity or build check.'
             }
             Set-ResourceJournal 'running'
-            Start-Service -Name $profile.connector_service
-            (Get-Service -Name $profile.connector_service).WaitForStatus('Running', [TimeSpan]::FromSeconds(10))
+            Start-PublicConnector
             $script:phase = 'running'
             [void](Check-Routes)
         }
@@ -334,7 +345,7 @@ try {
         if ($resumeEmergency) {
             $outcome = Read-Local ("commands/" + $pendingCommand.command_id)
         } else {
-            $script:pendingCommand = @{
+            $request = @{
                 command = $Command
                 run_id = $runId
                 expected_sequence = $Payload.expected_sequence
@@ -343,10 +354,15 @@ try {
                 public_admin_failed = ($Command -eq 'emergency_end')
                 local_admin_failed = ($Command -eq 'emergency_end')
             }
+            if ($Command -ne 'drain' -or $pendingCommand.command -notin @('close_day', 'skip_ku2')) {
+                $script:pendingCommand = $request
+            }
             Set-ResourceJournal 'running'
-            $outcome = Resolve-Command $pendingCommand
+            $outcome = Resolve-Command $request
         }
-        if ($pendingCommand.command -eq 'emergency_end' -and $outcome.status -ceq 'accepted' -and $outcome.requires_drain) {
+        if ($pendingCommand.command -eq 'emergency_end' -and (
+            ($outcome.status -ceq 'accepted' -and $outcome.requires_drain) -or
+            ($resumeEmergency -and $outcome.status -ceq 'acknowledged' -and -not $confirmed.local_safe))) {
             $script:phase = 'recovery'
             Set-ResourceJournal 'recovery'
             Stop-OwnedService $profile.connector_service
@@ -381,11 +397,21 @@ try {
         $script:runId = $null
     }
 
+    function Check-ExitedRuntime {
+        if ($phase -eq 'running' -and $backendProcess -and $backendProcess.HasExited) {
+            $script:phase = 'interrupted'
+            Release-Capture
+            try { Stop-OwnedService $profile.connector_service } catch { }
+            try { Stop-OwnedService $profile.nginx_service } catch { }
+            Set-ResourceJournal 'interrupted'
+        }
+    }
+
     function Get-ControllerStatus {
         $fresh = $false
+        Check-ExitedRuntime
         if ($runId -and $phase -notin @('complete', 'stopped')) {
             $fresh = Read-Status
-            if ($backendProcess -and $backendProcess.HasExited) { $script:phase = 'interrupted' }
         } elseif ($previous -and $previous.state -in @('starting', 'running', 'recovery') -and -not $confirmed) {
             $phase = 'interrupted'
         }
@@ -415,13 +441,7 @@ try {
         try {
             $waiting = $pipe.BeginWaitForConnection($null, $null)
             while (-not $waiting.AsyncWaitHandle.WaitOne(750)) {
-                if ($runId -and $backendProcess -and $backendProcess.HasExited -and $phase -eq 'running') {
-                    $phase = 'interrupted'
-                    Release-Capture
-                    try { Stop-OwnedService $profile.connector_service } catch { }
-                    try { Stop-OwnedService $profile.nginx_service } catch { }
-                    Set-ResourceJournal 'interrupted'
-                }
+                Check-ExitedRuntime
             }
             $pipe.EndWaitForConnection($waiting)
             $reader = [IO.StreamReader]::new($pipe, [Text.UTF8Encoding]::new($false), $false, 1024, $true)
@@ -441,6 +461,12 @@ try {
                     }
                     'start' { Start-Host; Get-ControllerStatus }
                     'routes' { [void](Check-Routes); Get-ControllerStatus }
+                    'retry_connector' {
+                        if ($phase -ne 'running' -or -not (Read-Status)) { throw 'Check the current booth run before retrying the public connector.' }
+                        Start-PublicConnector
+                        [void](Check-Routes)
+                        Get-ControllerStatus
+                    }
                     'close_day' { Confirm-Stop $request.payload 'close_day'; Get-ControllerStatus }
                     'skip_ku2' { Confirm-Stop $request.payload 'skip_ku2'; Get-ControllerStatus }
                     'drain' { Confirm-Stop $request.payload 'drain'; Get-ControllerStatus }
