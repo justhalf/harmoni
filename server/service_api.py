@@ -7,10 +7,11 @@ import logging
 import sqlite3
 from threading import Lock
 from time import monotonic
-from typing import Annotated, Awaitable, Literal, TypeVar
+from typing import Annotated, Awaitable, Literal, Protocol, TypeVar
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from starlette.concurrency import run_in_threadpool
 
@@ -21,12 +22,20 @@ from service_store import (
 
 READER_COOKIE = "harmoni_reader"
 VERIFIER_COOKIE = "harmoni_verifier"
+VERIFIER_BASE_URL = "https://harmoni-verifier-gpbb.justhalf.page/"
 ActionId = Annotated[str, StringConstraints(min_length=1, max_length=100)]
 PassageText = Annotated[str, StringConstraints(max_length=20000)]
 Clip = tuple[bytes, Literal["ready", "partial", "pending", "unavailable"]] | None
 ClipProvider = Callable[[str, str, int], Clip | Awaitable[Clip]]
 Result = TypeVar("Result")
 logger = logging.getLogger("harmoni")
+
+
+class InvitationAuthority(Protocol):
+    def __call__(
+        self, method: str, service_id: str, *parts: str, body: Record | None = None,
+        params: dict[str, str | int] | None = None,
+    ) -> Record | None: ...
 
 
 def viewer_identity(connection: Request | WebSocket) -> str | None:
@@ -103,6 +112,27 @@ class VerifierIn(BaseModel):
 
 class InviteIn(BaseModel):
     verifier_id: str = Field(min_length=1, max_length=100)
+    purpose: Literal["first_access", "device_sign_in"] | None = None
+    action_id: ActionId | None = None
+
+
+class ReplaceInviteIn(BaseModel):
+    action_id: ActionId
+    expected_version: int = Field(ge=0)
+    all_pending: bool = False
+
+
+class UpdateVerifierIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    archived: bool | None = None
+    expected_version: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def one_change(self) -> "UpdateVerifierIn":
+        if (self.name is None) == (self.archived is None):
+            raise ValueError("Choose a name change, archive, or restore.")
+        return self
 
 
 class CodeIn(BaseModel):
@@ -206,12 +236,25 @@ class _AttemptLimit:
 def make_service_router(
     store: ServiceStore, verify_admin: Callable, get_passphrase: Callable[[], str | None],
     get_run_id: Callable[[], str], *, clip_provider: ClipProvider | None = None,
-    resolve_suggestion: SuggestionResolver | None = None,
+    resolve_suggestion: SuggestionResolver | None = None, verifier_base_url: str = VERIFIER_BASE_URL,
+    invitation_authority: InvitationAuthority | None = None,
 ) -> APIRouter:
+    verifier_url = urlsplit(verifier_base_url)
+    if (verifier_url.scheme not in ("http", "https") or not verifier_url.hostname
+            or verifier_url.username is not None or verifier_url.query or verifier_url.fragment):
+        raise ValueError("Configure a public Verifier URL without credentials, query or fragment.")
     router = APIRouter(dependencies=[Depends(_uncache), Depends(check_write_origin)])
     admin_auth = [Depends(verify_admin)]
     verifier_attempts = _AttemptLimit(12, 60)
     reader_attempts = _AttemptLimit(16, 60)
+
+    def forward(
+        method: str, service_id: str, *parts: str, body: Record | None = None,
+        params: dict[str, str | int] | None = None,
+    ) -> Record | None:
+        if invitation_authority is None:
+            return None
+        return _call(invitation_authority, method, service_id, *parts, body=body, params=params)
 
     @router.get("/api/admin/services", dependencies=admin_auth)
     def list_services() -> Record:
@@ -222,36 +265,108 @@ def make_service_router(
     def prepare_service(body: PrepareIn) -> object:
         return _call(store.prepare_service, body.name, run_id=get_run_id(), expected_sequence=body.expected_sequence)
 
+    @router.get("/api/admin/services/{service_id}", dependencies=admin_auth)
+    def service_detail(service_id: str) -> Record:
+        return _call(store.service, service_id)
+
     @router.get("/api/admin/verifiers", dependencies=admin_auth)
     def roster() -> Record:
         return {"verifiers": _call(store.verifiers)}
 
     @router.post("/api/admin/verifiers", status_code=201, dependencies=admin_auth)
-    def add_verifier(body: VerifierIn) -> object:
-        return _call(store.add_verifier, body.name)
+    def add_verifier(body: VerifierIn, response: Response) -> object:
+        result = _call(store.add_verifier, body.name)
+        if not result["created"]:
+            response.status_code = 200
+        return result
+
+    @router.get("/api/admin/verifiers/{verifier_id}/usage", dependencies=admin_auth)
+    def verifier_usage(verifier_id: str) -> Record:
+        return _call(store.verifier_usage, verifier_id)
+
+    @router.patch("/api/admin/verifiers/{verifier_id}", dependencies=admin_auth)
+    def update_verifier(verifier_id: str, body: UpdateVerifierIn) -> Record:
+        return _call(store.update_verifier, verifier_id, body.expected_version, name=body.name, archived=body.archived)
+
+    @router.delete("/api/admin/verifiers/{verifier_id}", status_code=204, dependencies=admin_auth)
+    def delete_verifier(verifier_id: str, expected_version: int = Query(ge=0)) -> None:
+        _call(store.delete_verifier, verifier_id, expected_version)
+
+    @router.delete(
+        "/api/admin/services/{service_id}/verifiers/{verifier_id}/list-entry", status_code=204, dependencies=admin_auth,
+    )
+    def dismiss_verifier(service_id: str, verifier_id: str) -> None:
+        _call(store.dismiss_verifier, service_id, verifier_id)
 
     @router.get("/api/admin/services/{service_id}/invitations", dependencies=admin_auth)
-    def invites(service_id: str) -> object:
-        return _call(store.invitations, service_id)
+    def invites(service_id: str) -> Record:
+        try:
+            result = forward("GET", service_id, "invitations")
+        except HTTPException as error:
+            if error.status_code != 503:
+                raise
+            result = {**_call(store.invitations, service_id), "authority_unavailable": True,
+                      "can_invite": False, "issuing_available": False}
+        if result is None:
+            result = _call(store.invitations, service_id)
+        if result.get("authority") in ("transfer_pending", "archive_unavailable"):
+            result = {**result, "authority_pending": result["authority"] == "transfer_pending",
+                      "authority_unavailable": result["authority"] == "archive_unavailable",
+                      "can_invite": False, "issuing_available": False}
+        return {**result, "verifier_base_url": verifier_base_url,
+                "dismissed_verifier_ids": _call(store.dismissed_verifiers, service_id)}
 
     @router.post("/api/admin/services/{service_id}/invitations", status_code=201, dependencies=admin_auth)
-    def invite(service_id: str, body: InviteIn) -> object:
-        return _call(store.invite, service_id, body.verifier_id)
+    def invite(service_id: str, body: InviteIn, response: Response) -> Record:
+        result = forward("POST", service_id, "invitations", body=body.model_dump(exclude_none=True))
+        if result is None:
+            result = _call(store.invite, service_id, body.verifier_id, purpose=body.purpose, action_id=body.action_id)
+        if not result.get("created"):
+            response.status_code = 200
+        return result
+
+    @router.post("/api/admin/services/{service_id}/invitations/{invitation_id}/reveal", dependencies=admin_auth)
+    def reveal(service_id: str, invitation_id: str) -> Record:
+        result = forward("POST", service_id, "invitations", invitation_id, "reveal")
+        return result if result is not None else _call(store.reveal_invitation, service_id, invitation_id)
+
+    @router.post("/api/admin/services/{service_id}/invitations/{invitation_id}/replace", dependencies=admin_auth)
+    def replace(service_id: str, invitation_id: str, body: ReplaceInviteIn) -> Record:
+        result = forward("POST", service_id, "invitations", invitation_id, "replace", body=body.model_dump())
+        return result if result is not None else _call(
+            store.replace_invitation, service_id, invitation_id, **body.model_dump(),
+        )
 
     @router.delete("/api/admin/services/{service_id}/invitations/{invitation_id}", status_code=204, dependencies=admin_auth)
-    def withdraw(service_id: str, invitation_id: str) -> None:
-        _call(store.withdraw_invitation, service_id, invitation_id)
+    def withdraw(service_id: str, invitation_id: str, expected_version: int | None = Query(default=None, ge=0),
+                 all_pending: bool = False) -> None:
+        params: dict[str, str | int] = {"all_pending": str(all_pending).lower()}
+        if expected_version is not None:
+            params["expected_version"] = expected_version
+        if forward("DELETE", service_id, "invitations", invitation_id, params=params) is None:
+            _call(store.withdraw_invitation, service_id, invitation_id,
+                  expected_version=expected_version, all_pending=all_pending)
 
     @router.delete("/api/admin/services/{service_id}/assignments/{assignment_id}", status_code=204, dependencies=admin_auth)
-    def revoke(service_id: str, assignment_id: str) -> None:
-        _call(store.revoke_assignment, service_id, assignment_id)
+    def revoke(service_id: str, assignment_id: str) -> Response:
+        result = forward("DELETE", service_id, "assignments", assignment_id)
+        if result is None:
+            _call(store.revoke_assignment, service_id, assignment_id)
+        response = JSONResponse(result, status_code=202) if result else Response(status_code=204)
+        _uncache(response)
+        return response
 
     @router.delete(
         "/api/admin/services/{service_id}/assignments/{assignment_id}/sessions/{session_id}",
         status_code=204, dependencies=admin_auth,
     )
-    def revoke_device(service_id: str, assignment_id: str, session_id: str) -> None:
-        _call(store.revoke_device, service_id, assignment_id, session_id)
+    def revoke_device(service_id: str, assignment_id: str, session_id: str) -> Response:
+        result = forward("DELETE", service_id, "assignments", assignment_id, "sessions", session_id)
+        if result is None:
+            _call(store.revoke_device, service_id, assignment_id, session_id)
+        response = JSONResponse(result, status_code=202) if result else Response(status_code=204)
+        _uncache(response)
+        return response
 
     @router.post("/api/viewer/resolve")
     def resolve(body: ResolveIn, request: Request, response: Response) -> object:

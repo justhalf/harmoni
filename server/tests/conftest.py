@@ -1,4 +1,5 @@
 """Shared test fixtures for GPBB Harmoni server tests."""
+import base64
 import os
 import sys
 from pathlib import Path
@@ -23,6 +24,9 @@ def pytest_configure(config: pytest.Config) -> None:
     environment.setenv("HARMONI_DATA_DIR", str(Path(directory.name) / "data"))
     environment.setenv("HARMONI_RECORDINGS_DIR", str(Path(directory.name) / "recordings"))
     environment.setenv("HARMONI_ARCHIVE_URL", "")
+    environment.setenv("HARMONI_INVITATION_KEY", base64.b64encode(b"i" * 32).decode("ascii"))
+    environment.delenv("HARMONI_INVITATION_KEYS", raising=False)
+    environment.delenv("HARMONI_INVITATION_KEY_ID", raising=False)
     config.add_cleanup(directory.cleanup)
     config.add_cleanup(environment.undo)
 

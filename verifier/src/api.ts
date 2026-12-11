@@ -13,14 +13,17 @@ export interface Service {
 
 export interface Assignment {
     assignment_id: string;
+    verifier_id: string;
     name: string;
     service: Service;
 }
 
 export interface Invitation {
+    verifier_id: string;
     name: string;
     service: Service;
     expires_at: number;
+    server_time?: number;
 }
 
 export interface Passage extends Bilingual {

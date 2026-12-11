@@ -12,7 +12,9 @@ from service_store import DomainError, SINGAPORE, ServiceStore
 
 @pytest.fixture
 def store(tmp_path):
-    return ServiceStore(tmp_path / "harmoni.sqlite3")
+    return ServiceStore(
+        tmp_path / "harmoni.sqlite3", invitation_keys={"test": b"x" * 32}, invitation_key_id="test",
+    )
 
 
 def start(store, name="KU1", sequence=None, day=None):

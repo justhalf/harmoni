@@ -128,7 +128,8 @@ class ArchiveTransfer:
                        SELECT reader_id FROM attendance WHERE service_id=?1
                        UNION SELECT reader_id FROM archive_grants WHERE service_id=?1) ORDER BY reader_id""", service_id)
             assignments = _rows(connection, "SELECT * FROM assignments WHERE service_id=? ORDER BY accepted_at", service_id)
-            verifiers = _rows(connection, """SELECT DISTINCT v.* FROM verifiers v JOIN assignments a USING(verifier_id)
+            verifiers = _rows(connection, """SELECT DISTINCT v.verifier_id,v.name,v.version
+                                            FROM verifiers v JOIN assignments a USING(verifier_id)
                                             WHERE a.service_id=? ORDER BY v.verifier_id""", service_id)
             sessions = _rows(connection, """SELECT s.* FROM verifier_sessions s JOIN assignments a USING(assignment_id)
                                             WHERE a.service_id=? ORDER BY s.digest""", service_id)
@@ -318,9 +319,8 @@ class ArchiveTransfer:
                DO UPDATE SET sequence=excluded.sequence""", (day["day"], sequence),
         )
 
-    @staticmethod
     def _import_eligibility(
-        connection: sqlite3.Connection, service_id: str, sequence: int, payload: dict[str, Any],
+        self, connection: sqlite3.Connection, service_id: str, sequence: int, payload: dict[str, Any],
     ) -> None:
         service = connection.execute("SELECT day FROM services WHERE service_id=?", (service_id,)).fetchone()
         if service is None:
@@ -329,6 +329,10 @@ class ArchiveTransfer:
         if service["day"] != day["day"]:
             raise HostedError(422, "The service day does not match the transcript.")
         ArchiveTransfer._update_day(connection, sequence, day)
+        for row in payload["verifiers"]:
+            self.services._register_roster_name(
+                connection, row["verifier_id"], row["name"], version=row.get("version", 0),
+            )
         rules = (
             ("readers", "readers", "reader_id",
              """expires_at=CASE WHEN excluded.credential_version>credential_version THEN excluded.expires_at
@@ -340,7 +344,6 @@ class ArchiveTransfer:
                 credential_version=MAX(credential_version,excluded.credential_version)"""),
             ("attendance", "attendance", "reader_id,service_id", ""),
             ("archive_grants", "archive_grants", "reader_id,service_id", ""),
-            ("verifiers", "verifiers", "verifier_id", ""),
             ("assignments", "assignments", "assignment_id", "revoked_at=COALESCE(revoked_at,excluded.revoked_at)"),
             ("verifier_sessions", "verifier_sessions", "digest", "revoked_at=COALESCE(revoked_at,excluded.revoked_at)"),
             ("flag_cases", "flag_cases", "case_id",

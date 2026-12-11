@@ -40,10 +40,13 @@ from audio_samples import audio_sample_path, list_audio_samples, open_audio_samp
 from hosted_api import load_producer_grants, make_hosted_router
 from hosted_archive import ArchiveTransfer
 from hosted_editorial import HostedStore
+from invitation_authority import (
+    DEFAULT_VERIFIER_ORIGIN, BoothServiceStore, HostedInvitationAuthority, configured_origin, invitation_key_settings,
+)
 from live_passages import LivePassages
 from recording import passage_clip, recording_root, recording_status, recover_recordings
 from rehearsal import PrivateRehearsalRequest, RehearsalRequest, run_private_rehearsal, stop_rehearsal_for_live_start
-from service_store import DomainError, ServiceStore
+from service_store import DomainError
 from service_api import check_write_origin, make_service_router, same_origin, verifier_identity, viewer_identity
 from soniox_client import soniox_translation_task
 from subtitle_export import export_subtitles, subtitle_path, subtitle_status
@@ -136,9 +139,15 @@ async def lifespan(app: FastAPI):
 manager = ConnectionManager()
 session_state = ActiveSession(admin_token=os.getenv("HARMONI_AUDIENCE_PASSPHRASE", ""))
 service_controls_lock = asyncio.Lock()
-store = ServiceStore(DATA_DIR / "harmoni.sqlite3")
+store = BoothServiceStore(DATA_DIR / "harmoni.sqlite3", **invitation_key_settings())
+archive_maintenance_origin = os.getenv("HARMONI_ARCHIVE_MAINTENANCE_URL")
+store.archive_enabled = bool(os.getenv("HARMONI_ARCHIVE_URL") or archive_maintenance_origin)
 hosted_store = HostedStore(store)
 archive_transfer = ArchiveTransfer(hosted_store)
+invitation_authority = HostedInvitationAuthority(
+    store, archive_maintenance_origin, os.getenv("HARMONI_ARCHIVE_MAINTAINER_TOKEN"),
+)
+verifier_origin = configured_origin(os.getenv("HARMONI_VERIFIER_ORIGIN", DEFAULT_VERIFIER_ORIGIN))
 live_passages = LivePassages()
 durable_sockets: set[WebSocket] = set()
 admin_sessions: dict[str, tuple[int, str]] = {}
@@ -169,7 +178,7 @@ if extra_origins := os.environ.get("HARMONI_CORS_ORIGINS"):
         CORSMiddleware,
         allow_origins=[origin.strip() for origin in extra_origins.split(",") if origin.strip()],
         allow_credentials=True,
-        allow_methods=["GET", "POST", "DELETE"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE"],
         allow_headers=["Authorization", "Content-Type"],
     )
 
@@ -1124,6 +1133,7 @@ async def command_receipt(command_id: str) -> dict:
 app.include_router(make_service_router(
     store, verify_admin, lambda: session_state.admin_token, lambda: RUN_ID,
     clip_provider=lookup_clip, resolve_suggestion=hosted_store.resolve_live_suggestion,
+    invitation_authority=invitation_authority.request, verifier_base_url=verifier_origin,
 ))
 app.include_router(make_hosted_router(hosted_store, producer_grants=load_producer_grants()))
 

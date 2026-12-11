@@ -12,13 +12,15 @@ The booth owns live service transitions and settled passage revisions. Send brow
 | Viewer | Same route with `{"service_id":"service-ku2","join":true}` | Explicitly joins KU2 if it is still admitting readers. This advances the browser's latest live join. |
 | Admin | `POST /api/admin/services` with `{"name":"KU1","expected_sequence":0}` | Creates or reuses a prepared service and its durable ID. |
 | Admin | `POST /api/admin/session/toggle` with `active`, `service_id`, `run_id`, `expected_sequence` and `action_id` | Applies the transition once at the given run and sequence. A stale sequence returns 409. |
-| Admin | `POST /api/admin/verifiers`, then `POST /api/admin/services/{service_id}/invitations` with `verifier_id` | Returns a named invitation, its one-use code and its expiration as Unix seconds. Display the code or use a URL fragment for the link and QR. |
-| Verifier | `POST /api/verifier/invitations/preview` with `{"code":"example only"}` | Returns the name, service and accept-by time. |
+| Admin | `POST /api/admin/verifiers`, then `POST /api/admin/services/{service_id}/invitations` with `verifier_id`, `purpose` and `action_id` | Creates or reuses one pending invitation for the selected verifier and service. First access and device sign-in use explicit purposes. |
+| Admin | `GET /api/admin/services/{service_id}/invitations` | Returns invitation and assignment metadata with effective states and deadlines. |
+| Admin | `POST /api/admin/services/{service_id}/invitations/{invitation_id}/reveal` | Returns the original unused code after checking current state. Put the code in the Verifier URL fragment to build the private link and QR. |
+| Verifier | `POST /api/verifier/invitations/preview` with `{"code":"example only"}` | Returns the name, stable verifier ID, service, accept-by time and server time. This step leaves the invitation available for confirmation. |
 | Verifier | `POST /api/verifier/invitations/accept` with the same body | Consumes the invitation, records assignment and issues the verifier cookie. `GET /api/verifier/session` returns the currently effective assignment while its sign-in remains valid. |
 
 Viewer resolution returns `phase`, `service`, `services` and `current_service`. The phases are `auth`, `waiting`, `live`, `ended` and `pending`. For an authorized service, its separate state is `prepared`, `live`, `ending`, `ended` or `interrupted`. A KU1 attendee can keep reading KU1 during the gap and during KU2. A newcomer in the gap waits. A newcomer after confirmed day closure can open the final ended service. Only current live joins establish attendance. Reader credential validity defaults to 90 days and can be set through `HARMONI_READER_RETENTION_DAYS`. Set the full production data retention policy with GPBB before hosted deployment.
 
-Withdraw a pending invitation, revoke an assignment or revoke one device under `/api/admin/services/{service_id}`. An accepted assignment survives the unused invitation's original deadline. A verifier can receive a new code for another device. Follow the [audience and verifier guide](audience-and-verifier.md) for the operator flow.
+Replace or withdraw a pending invitation, revoke an assignment or revoke one device under `/api/admin/services/{service_id}`. An accepted assignment survives the original invitation deadline. A new device sign-in is bound to that accepted assignment. A legacy invitation issued before redisplay became available still works until expiry, withdrawal or replacement. [KU quick guide](ku-quick-guide.md) · [Audience and verifier guide](audience-and-verifier.md)
 
 ## Snapshot and replay
 

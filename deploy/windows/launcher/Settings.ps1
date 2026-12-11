@@ -119,11 +119,14 @@ function Show-BoothSettings {
                 $raw = [Guid]::NewGuid().ToString('N') + [Guid]::NewGuid().ToString('N')
                 $signing = ConvertTo-SecureString $raw -AsPlainText -Force | ConvertFrom-SecureString
             }
+            $invitationKey = $prefs.invitation_key
+            if (-not $invitationKey) { $invitationKey = New-PrivateInvitationKey }
             Write-JsonFile $PrivateSettings @{
                 admin_password = ConvertTo-SecureString $admin.Text -AsPlainText -Force | ConvertFrom-SecureString
                 audience_passphrase = ConvertTo-SecureString $pass.Text -AsPlainText -Force | ConvertFrom-SecureString
                 soniox_key = ConvertTo-SecureString $soniox.Text -AsPlainText -Force | ConvertFrom-SecureString
                 signing_secret = $signing
+                invitation_key = $invitationKey
                 soniox_region = $site.soniox_region
                 recordings_directory = $recordings
                 audio_device = $prefs.audio_device

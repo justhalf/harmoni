@@ -11,6 +11,7 @@ from pathlib import Path
 import secrets
 import sqlite3
 from typing import Any, Literal
+import unicodedata
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 
@@ -20,6 +21,9 @@ SuggestionResolver = Callable[[sqlite3.Connection, str, str, str, str, int], Non
 SINGAPORE = timezone(timedelta(hours=8))
 VERIFIER_SESSION_SECONDS = 12 * 3600
 INVITATION_SECONDS = 20 * 60
+INVITATION_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+OPEN_INVITATION = "accepted_at IS NULL AND withdrawn_at IS NULL AND expired_at IS NULL AND closed_at IS NULL"
+INVALID_INVITATION = "Invitation expired, already used, or unavailable. Ask AV for a fresh code."
 FLAG_LIMIT = 20
 FLAG_WINDOW_SECONDS = 3600
 FLAG_ACTION_LIMIT = 80
@@ -83,10 +87,25 @@ CREATE TABLE IF NOT EXISTS archive_grants (
 CREATE TABLE IF NOT EXISTS verifiers (
     verifier_id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE
 );
+CREATE TABLE IF NOT EXISTS verifier_list_dismissals (
+    service_id TEXT NOT NULL REFERENCES services(service_id),
+    verifier_id TEXT NOT NULL REFERENCES verifiers(verifier_id) ON DELETE CASCADE,
+    PRIMARY KEY(service_id, verifier_id)
+);
+CREATE TABLE IF NOT EXISTS verifier_roster_audit (
+    verifier_id TEXT NOT NULL, operation TEXT NOT NULL, actor_role TEXT NOT NULL, created_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS invitations (
     invitation_id TEXT PRIMARY KEY, service_id TEXT NOT NULL REFERENCES services(service_id),
     verifier_id TEXT NOT NULL REFERENCES verifiers(verifier_id), digest TEXT NOT NULL UNIQUE,
     expires_at REAL NOT NULL, accepted_at REAL, withdrawn_at REAL
+);
+CREATE TABLE IF NOT EXISTS verifier_invitation_audit (
+    audit_id INTEGER PRIMARY KEY, service_id TEXT NOT NULL, verifier_id TEXT NOT NULL,
+    invitation_id TEXT NOT NULL, action TEXT NOT NULL, actor TEXT NOT NULL, created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS revoked_invitation_keys (
+    key_id TEXT PRIMARY KEY, revoked_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS assignments (
     assignment_id TEXT PRIMARY KEY, service_id TEXT NOT NULL REFERENCES services(service_id),
@@ -150,6 +169,11 @@ def _encode_invite(code: str) -> str:
     return _digest(code.strip().upper().replace("-", "").replace(" ", ""))
 
 
+def verifier_name_key(name: str) -> str:
+    folded = unicodedata.normalize("NFKC", name).casefold()
+    return " ".join(unicodedata.normalize("NFKC", folded).split())
+
+
 def _found(row: sqlite3.Row | None, message: str = "Service access unavailable.") -> sqlite3.Row:
     if row is None:
         raise DomainError(404, message)
@@ -157,8 +181,19 @@ def _found(row: sqlite3.Row | None, message: str = "Service access unavailable."
 
 
 class ServiceStore:
-    def __init__(self, path: str | Path) -> None:
+    def __init__(
+        self, path: str | Path, *,
+        invitation_keys: dict[str, bytes] | None = None, invitation_key_id: str | None = None,
+        revoked_invitation_key_ids: set[str] | None = None,
+    ) -> None:
         self.path = Path(path).resolve()
+        self.invitation_keys = dict(invitation_keys or {})
+        self.invitation_key_id = invitation_key_id
+        revoked_keys = revoked_invitation_key_ids or set()
+        if invitation_key_id in revoked_keys:
+            raise ValueError("The active invitation issuing key cannot be revoked.")
+        if any(len(key) < 32 for key in self.invitation_keys.values()):
+            raise ValueError("Invitation issuing keys must be at least 32 bytes.")
         self.reader_lifetime_seconds = int(os.getenv("HARMONI_READER_RETENTION_DAYS", "90")) * 86400
         if self.reader_lifetime_seconds <= 0:
             raise ValueError("HARMONI_READER_RETENTION_DAYS must be positive.")
@@ -166,6 +201,109 @@ class ServiceStore:
         with self.connection() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
+            self._migrate_roster(db)
+        with self.transaction() as db:
+            self._migrate_invitations(db, revoked_keys)
+
+    @staticmethod
+    def _migrate_roster(db: sqlite3.Connection) -> None:
+        if "name_key" in {row["name"] for row in db.execute("PRAGMA table_info(verifiers)")}:
+            return
+        db.execute("PRAGMA foreign_keys=OFF")
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if "name_key" not in {row["name"] for row in db.execute("PRAGMA table_info(verifiers)")}:
+                rows = [(row["verifier_id"], row["name"], verifier_name_key(row["name"]))
+                        for row in db.execute("SELECT verifier_id,name FROM verifiers")]
+                db.execute("""CREATE TABLE verifiers_with_name_key (
+                    verifier_id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL,
+                    archived_at REAL, version INTEGER NOT NULL DEFAULT 0, name_conflict INTEGER NOT NULL DEFAULT 0
+                )""")
+                db.executemany("INSERT INTO verifiers_with_name_key(verifier_id,name,name_key) VALUES (?,?,?)", rows)
+                db.execute("""UPDATE verifiers_with_name_key SET name_conflict=1 WHERE name_key IN (
+                    SELECT name_key FROM verifiers_with_name_key GROUP BY name_key HAVING count(*)>1
+                )""")
+                db.execute("DROP TABLE verifiers")
+                db.execute("ALTER TABLE verifiers_with_name_key RENAME TO verifiers")
+                db.execute("CREATE INDEX verifier_name_lookup ON verifiers(name_key)")
+                db.execute("CREATE UNIQUE INDEX verifier_unique_name ON verifiers(name_key) WHERE name_conflict=0")
+                if db.execute("PRAGMA foreign_key_check").fetchone():
+                    raise sqlite3.IntegrityError("Verifier migration found invalid references.")
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.execute("PRAGMA foreign_keys=ON")
+
+    def _migrate_invitations(self, db: sqlite3.Connection, revoked_keys: set[str]) -> None:
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(invitations)")}
+        additions = {
+            "created_at": "REAL", "purpose": "TEXT", "assignment_id": "TEXT",
+            "key_id": "TEXT", "nonce": "TEXT", "version": "INTEGER NOT NULL DEFAULT 0",
+            "replacement_id": "TEXT", "closed_at": "REAL", "expired_at": "REAL",
+        }
+        for name, definition in additions.items():
+            if name not in columns:
+                db.execute(f"ALTER TABLE invitations ADD COLUMN {name} {definition}")
+        # A legacy device code was issued after its assignment was accepted.
+        # Sibling first-access codes from before acceptance cannot sign in a new device.
+        db.execute(
+            """UPDATE invitations SET created_at=expires_at-?, assignment_id=(
+                   SELECT a.assignment_id FROM assignments a
+                   WHERE a.service_id=invitations.service_id AND a.verifier_id=invitations.verifier_id
+                   AND a.accepted_at<=invitations.expires_at-?
+                   AND (a.revoked_at IS NULL OR a.revoked_at>invitations.expires_at-?)
+                   ORDER BY a.accepted_at DESC LIMIT 1
+               ) WHERE purpose IS NULL""",
+            (INVITATION_SECONDS, INVITATION_SECONDS, INVITATION_SECONDS),
+        )
+        db.execute(
+            """UPDATE invitations SET purpose=CASE WHEN assignment_id IS NULL
+               THEN 'first_access' ELSE 'device_sign_in' END WHERE purpose IS NULL""",
+        )
+        now = _now()
+        self._expire_invitations(db, now)
+        self._revoke_compromised_invitation_keys(db, revoked_keys, now)
+        db.execute(
+            f"""UPDATE invitations SET closed_at=?, nonce=NULL, version=version+1
+                WHERE {OPEN_INVITATION} AND (
+                  (purpose='first_access' AND (
+                    EXISTS (SELECT 1 FROM services s WHERE s.service_id=invitations.service_id
+                            AND s.state NOT IN ('prepared','live'))
+                    OR EXISTS (SELECT 1 FROM assignments a WHERE a.service_id=invitations.service_id
+                               AND a.verifier_id=invitations.verifier_id AND a.revoked_at IS NULL)
+                  )) OR (purpose='device_sign_in' AND NOT EXISTS (
+                    SELECT 1 FROM assignments a WHERE a.assignment_id=invitations.assignment_id
+                    AND a.revoked_at IS NULL
+                  ))
+                )""", (now,),
+        )
+        db.execute(
+            f"""CREATE UNIQUE INDEX IF NOT EXISTS unspent_named_invite
+                ON invitations(service_id, verifier_id)
+                WHERE key_id IS NOT NULL AND {OPEN_INVITATION}""",
+        )
+        db.execute(f"CREATE INDEX IF NOT EXISTS pending_invite_expiry ON invitations(expires_at) WHERE {OPEN_INVITATION}")
+
+    def _revoke_compromised_invitation_keys(
+        self, db: sqlite3.Connection, configured: set[str], now: float,
+    ) -> None:
+        db.executemany(
+            "INSERT OR IGNORE INTO revoked_invitation_keys(key_id,revoked_at) VALUES (?,?)",
+            ((key_id, now) for key_id in configured),
+        )
+        for (key_id,) in db.execute("SELECT key_id FROM revoked_invitation_keys"):
+            if key_id == self.invitation_key_id:
+                raise ValueError("The active invitation issuing key is recorded as revoked.")
+            self.invitation_keys.pop(key_id, None)
+            revoked = db.execute(
+                f"""UPDATE invitations SET closed_at=?, nonce=NULL, version=version+1
+                    WHERE key_id=? AND {OPEN_INVITATION} RETURNING service_id,verifier_id,invitation_id""",
+                (now, key_id),
+            ).fetchall()
+            for row in revoked:
+                self._audit_invitation(db, "issuing_key_revoked", row, now, actor="issuer")
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
@@ -239,6 +377,10 @@ class ServiceStore:
                     "SELECT * FROM services WHERE run_id=? ORDER BY created_at DESC LIMIT 100", (run_id,),
                 )
             return [dict(row) for row in rows]
+
+    def service(self, service_id: str) -> Record:
+        with self.connection() as db:
+            return dict(self._service(db, service_id))
 
     def _action(
         self, db: sqlite3.Connection, scope: str, actor: str, action_id: str, payload: Record,
@@ -316,6 +458,7 @@ class ServiceStore:
                 raise DomainError(409, "The selected service is no longer live.")
             sequence = self._advance(db, service["run_id"], expected_sequence)
             db.execute("UPDATE services SET state='ending' WHERE service_id=?", (service_id,))
+            self._close_invitations_on_end(db, service_id, _now())
             event = self._event(db, service_id, "service.changed")
             return self._save_action(db, scope, "booth", action_id, {"end": payload}, {**event["service"], "sequence": sequence})
 
@@ -411,6 +554,7 @@ class ServiceStore:
             for row in rows:
                 self._advance(db, row["run_id"], None)
                 db.execute("UPDATE services SET state='interrupted' WHERE service_id=?", (row["service_id"],))
+                self._close_invitations_on_end(db, row["service_id"], _now())
                 self._event(db, row["service_id"], "service.changed")
                 # A service can still be live at midnight when the host fails.
                 db.execute("UPDATE booth_runs SET day=? WHERE run_id=?", (row["day"], run_id))
@@ -682,72 +826,488 @@ class ServiceStore:
                 "services": choices, "current_service": dict(active) if active is not None else None,
             }
 
-    def add_verifier(self, name: str) -> Record:
+    @staticmethod
+    def _roster_view(row: sqlite3.Row) -> Record:
+        return {"verifier_id": row["verifier_id"], "name": row["name"], "archived_at": row["archived_at"],
+                "version": row["version"], "name_conflict": bool(row["name_conflict"])}
+
+    @staticmethod
+    def _refresh_name_conflict(db: sqlite3.Connection, key: str) -> None:
+        db.execute("""UPDATE verifiers SET name_conflict=(
+            SELECT count(*)>1 FROM verifiers WHERE name_key=?
+        ) WHERE name_key=?""", (key, key))
+
+    @staticmethod
+    def _verifier_name(name: str) -> tuple[str, str]:
         name = " ".join(name.split())
-        if not name:
-            raise DomainError(422, "Enter the verifier’s name.")
+        key = verifier_name_key(name)
+        if not key or len(name) > 100:
+            raise DomainError(422, "Enter a verifier name of up to 100 characters.")
+        return name, key
+
+    def _register_roster_name(
+        self, db: sqlite3.Connection, verifier_id: str, name: str, *,
+        allow_conflicts: bool = True, version: int = 0,
+    ) -> Record:
+        existing = db.execute("SELECT * FROM verifiers WHERE verifier_id=?", (verifier_id,)).fetchone()
+        if existing is not None and existing["version"] >= version:
+            return self._roster_view(existing)
+        name, key = self._verifier_name(name)
+        clash = db.execute("SELECT 1 FROM verifiers WHERE name_key=? AND verifier_id<>?", (key, verifier_id)).fetchone()
+        if clash and not allow_conflicts:
+            raise DomainError(409, "This name is already on the roster. Use a distinguishable name.")
+        if clash:
+            db.execute("UPDATE verifiers SET name_conflict=1 WHERE name_key=?", (key,))
+        row = db.execute("""INSERT INTO verifiers(verifier_id,name,name_key,version,name_conflict) VALUES (?,?,?,?,?)
+            ON CONFLICT(verifier_id) DO UPDATE SET name=excluded.name,name_key=excluded.name_key,
+            version=excluded.version,name_conflict=excluded.name_conflict RETURNING *""",
+            (verifier_id, name, key, version, int(bool(clash))),
+        ).fetchone()
+        if existing is not None and existing["name_key"] != key:
+            self._refresh_name_conflict(db, existing["name_key"])
+        return self._roster_view(row)
+
+    def add_verifier(self, name: str) -> Record:
+        name, key = self._verifier_name(name)
         with self.transaction() as db:
-            db.execute("INSERT OR IGNORE INTO verifiers VALUES (?,?)", (str(uuid4()), name))
-            return dict(_found(db.execute("SELECT * FROM verifiers WHERE name=?", (name,)).fetchone()))
+            matches = db.execute("SELECT * FROM verifiers WHERE name_key=? LIMIT 2", (key,)).fetchall()
+            if len(matches) > 1:
+                raise DomainError(409, "Several existing verifiers match this name. Distinguish them in Manage roster.")
+            if matches:
+                return {**self._roster_view(matches[0]), "created": False}
+            record = self._register_roster_name(db, str(uuid4()), name, allow_conflicts=False)
+            self._audit_roster(db, record["verifier_id"], "added")
+            return {**record, "created": True}
 
     def verifiers(self) -> list[Record]:
         with self.connection() as db:
-            return [dict(row) for row in db.execute("SELECT * FROM verifiers ORDER BY name")]
+            return [self._roster_view(row) for row in db.execute(
+                "SELECT * FROM verifiers ORDER BY name COLLATE NOCASE, verifier_id",
+            )]
 
-    def invite(self, service_id: str, verifier_id: str) -> Record:
-        alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-        code = "-".join("".join(secrets.choice(alphabet) for _ in range(4)) for _ in range(3))
+    @staticmethod
+    def _audit_roster(db: sqlite3.Connection, verifier_id: str, operation: str) -> None:
+        db.execute("INSERT INTO verifier_roster_audit VALUES (?,?,'admin',?)", (verifier_id, operation, _now()))
+
+    def _verifier_usage(self, db: sqlite3.Connection, verifier: sqlite3.Row) -> Record:
+        verifier_id = verifier["verifier_id"]
+        services = db.execute(
+            f"""WITH grants AS (
+                SELECT service_id, MAX(revoked_at IS NULL) AS active_assignment
+                FROM assignments WHERE verifier_id=:vid GROUP BY service_id
+            ), invites AS (
+                SELECT service_id, MAX(({OPEN_INVITATION}) AND expires_at>:now) AS pending_invitation,
+                       MAX(accepted_at IS NOT NULL) AS used
+                FROM invitations WHERE verifier_id=:vid GROUP BY service_id
+            ), activity AS (SELECT service_id FROM grants UNION SELECT service_id FROM invites)
+            SELECT s.service_id,s.name,s.day AS service_day, COALESCE(g.active_assignment,0) AS active_assignment,
+                   COALESCE(i.pending_invitation,0) AS pending_invitation,
+                   (g.service_id IS NOT NULL OR COALESCE(i.used,0)) AS prior_assignment
+            FROM activity JOIN services s USING(service_id) LEFT JOIN grants g USING(service_id)
+            LEFT JOIN invites i USING(service_id) ORDER BY s.day DESC,s.created_at DESC""",
+            {"vid": verifier_id, "now": _now()},
+        ).fetchall()
+        history = any(row["prior_assignment"] for row in services) or bool(db.execute(
+            """SELECT EXISTS (SELECT 1 FROM revisions WHERE actor_id=:vid) OR
+                      EXISTS (SELECT 1 FROM flag_cases WHERE reviewer_id=:vid) OR
+                      EXISTS (SELECT 1 FROM flag_decisions WHERE reviewer_id=:vid)""", {"vid": verifier_id},
+        ).fetchone()[0])
+        blocked = any(row["active_assignment"] or row["pending_invitation"] for row in services)
+        return {**self._roster_view(verifier), "services": [dict(row) for row in services],
+                "can_delete": not blocked and not history,
+                "can_archive": not blocked and history and verifier["archived_at"] is None}
+
+    def verifier_usage(self, verifier_id: str) -> Record:
+        with self.transaction(write=False) as db:
+            return self._verifier_usage(db, self._roster_row(db, verifier_id))
+
+    @staticmethod
+    def _roster_row(db: sqlite3.Connection, verifier_id: str) -> sqlite3.Row:
+        return _found(db.execute("SELECT * FROM verifiers WHERE verifier_id=?", (verifier_id,)).fetchone(),
+                      "Verifier unavailable.")
+
+    @staticmethod
+    def _require_roster_version(verifier: sqlite3.Row, expected_version: int) -> None:
+        if verifier["version"] != expected_version:
+            raise DomainError(409, "This verifier changed. Refresh the roster and review the action.")
+
+    def delete_verifier(self, verifier_id: str, expected_version: int) -> None:
+        with self.transaction() as db:
+            row = db.execute("SELECT * FROM verifiers WHERE verifier_id=?", (verifier_id,)).fetchone()
+            if row is None and db.execute(
+                "SELECT 1 FROM verifier_roster_audit WHERE verifier_id=? AND operation='deleted'", (verifier_id,),
+            ).fetchone():
+                return
+            row = _found(row, "Verifier unavailable.")
+            self._require_roster_version(row, expected_version)
+            usage = self._verifier_usage(db, row)
+            if not usage["can_delete"]:
+                raise DomainError(409, "This verifier still has access or retained history.", services=usage["services"])
+            db.execute("DELETE FROM invitations WHERE verifier_id=?", (verifier_id,))
+            db.execute("DELETE FROM verifiers WHERE verifier_id=?", (verifier_id,))
+            self._refresh_name_conflict(db, row["name_key"])
+            self._audit_roster(db, verifier_id, "deleted")
+
+    def update_verifier(
+        self, verifier_id: str, expected_version: int, *, name: str | None = None, archived: bool | None = None,
+    ) -> Record:
+        with self.transaction() as db:
+            row = self._roster_row(db, verifier_id)
+            self._require_roster_version(row, expected_version)
+            if name is not None:
+                record = self._register_roster_name(db, verifier_id, name, allow_conflicts=False,
+                                                    version=row["version"] + 1)
+                self._audit_roster(db, verifier_id, "renamed")
+                return record
+            if archived == (row["archived_at"] is not None):
+                return self._roster_view(row)
+            if archived:
+                usage = self._verifier_usage(db, row)
+                if not usage["can_archive"]:
+                    raise DomainError(409, "This verifier cannot be archived.", services=usage["services"])
+            updated = db.execute("""UPDATE verifiers SET archived_at=?,version=version+1
+                WHERE verifier_id=? RETURNING *""", (_now() if archived else None, verifier_id)).fetchone()
+            self._audit_roster(db, verifier_id, "archived" if archived else "restored")
+            return self._roster_view(updated)
+
+    def dismiss_verifier(self, service_id: str, verifier_id: str) -> None:
+        with self.transaction() as db:
+            self._service(db, service_id)
+            usage = self._verifier_usage(db, self._roster_row(db, verifier_id))
+            service = next((row for row in usage["services"] if row["service_id"] == service_id), None)
+            if service is None:
+                raise DomainError(404, "This verifier has no entry for the selected service.")
+            if service["active_assignment"] or service["pending_invitation"]:
+                raise DomainError(409, "Withdraw the pending invitation or end this assignment before removing the entry.")
+            db.execute("INSERT OR IGNORE INTO verifier_list_dismissals VALUES (?,?)", (service_id, verifier_id))
+
+    def dismissed_verifiers(self, service_id: str) -> list[str]:
+        with self.connection() as db:
+            return [row["verifier_id"] for row in db.execute(
+                "SELECT verifier_id FROM verifier_list_dismissals WHERE service_id=?", (service_id,),
+            )]
+
+    def _check_invitation_service(self, db: sqlite3.Connection, service_id: str) -> None:
+        """Deployment-specific check for the authority accepting invitations."""
+
+    @staticmethod
+    def _expire_invitations(db: sqlite3.Connection, now: float) -> None:
+        db.execute(
+            f"""UPDATE invitations SET expired_at=expires_at, nonce=NULL, version=version+1
+                WHERE {OPEN_INVITATION} AND expires_at<=?""", (now,),
+        )
+
+    @staticmethod
+    def _audit_invitation(
+        db: sqlite3.Connection, action: str, row: sqlite3.Row, now: float, *, actor: str = "admin",
+    ) -> None:
+        db.execute(
+            """INSERT INTO verifier_invitation_audit(service_id,verifier_id,invitation_id,action,actor,created_at)
+               VALUES (?,?,?,?,?,?)""",
+            (row["service_id"], row["verifier_id"], row["invitation_id"], action, actor, now),
+        )
+
+    def _close_invitations_on_end(self, db: sqlite3.Connection, service_id: str, now: float) -> None:
+        self._close_pending_invitations(db, service_id, now, purpose="first_access")
+
+    def _close_pending_invitations(
+        self, db: sqlite3.Connection, service_id: str, now: float, *, purpose: str | None = None,
+    ) -> None:
+        self._expire_invitations(db, now)
+        db.execute(
+            f"""UPDATE invitations SET closed_at=?, nonce=NULL, version=version+1
+                WHERE service_id=? AND {OPEN_INVITATION} AND (? IS NULL OR purpose=?)""",
+            (now, service_id, purpose, purpose),
+        )
+
+    @staticmethod
+    def _active_verifier_assignment(
+        db: sqlite3.Connection, service_id: str, verifier_id: str,
+    ) -> sqlite3.Row | None:
+        return db.execute(
+            """SELECT * FROM assignments WHERE service_id=? AND verifier_id=? AND revoked_at IS NULL""",
+            (service_id, verifier_id),
+        ).fetchone()
+
+    @staticmethod
+    def _invitation_state(row: sqlite3.Row, now: float) -> str:
+        if row["accepted_at"] is not None:
+            return "accepted"
+        if row["replacement_id"] is not None:
+            return "replaced"
+        if row["withdrawn_at"] is not None:
+            return "withdrawn"
+        if row["closed_at"] is not None:
+            return "closed"
+        if row["expired_at"] is not None or row["expires_at"] <= now:
+            return "expired"
+        return "pending"
+
+    @staticmethod
+    def _invitation_record(db: sqlite3.Connection, service_id: str, invitation_id: str) -> sqlite3.Row:
+        return _found(db.execute(
+            """SELECT i.*, v.name FROM invitations i JOIN verifiers v USING(verifier_id)
+               WHERE i.service_id=? AND i.invitation_id=?""", (service_id, invitation_id),
+        ).fetchone(), "Invitation unavailable.")
+
+    @staticmethod
+    def _pending_invitations(
+        db: sqlite3.Connection, service_id: str, verifier_id: str, now: float,
+    ) -> list[sqlite3.Row]:
+        return db.execute(
+            f"""SELECT i.*, v.name FROM invitations i JOIN verifiers v USING(verifier_id)
+                WHERE service_id=? AND verifier_id=? AND {OPEN_INVITATION} AND expires_at>?
+                ORDER BY created_at DESC, invitation_id""", (service_id, verifier_id, now),
+        ).fetchall()
+
+    def _invitation_metadata(self, row: sqlite3.Row, now: float, pending_count: int) -> Record:
+        state = self._invitation_state(row, now)
+        data = {key: row[key] for key in (
+            "invitation_id", "service_id", "verifier_id", "name", "expires_at", "accepted_at", "withdrawn_at",
+            "created_at", "purpose", "assignment_id", "version", "replacement_id", "closed_at", "expired_at",
+        )}
+        return {
+            **data, "state": state, "legacy": row["key_id"] is None,
+            "revealable": state == "pending" and row["nonce"] is not None and row["key_id"] in self.invitation_keys,
+            "pending_count": pending_count, "server_time": now,
+        }
+
+    @staticmethod
+    def _invitation_code(
+        key: bytes, invitation_id: str, service_id: str, verifier_id: str, purpose: str, nonce: str,
+    ) -> str:
+        message = _json(["harmoni.verifier-invitation.v2", invitation_id, service_id, verifier_id, purpose, nonce])
+        code = "".join(INVITATION_ALPHABET[value & 31] for value in hmac.digest(key, message.encode(), "sha256")[:12])
+        return f"{code[:4]}-{code[4:8]}-{code[8:]}"
+
+    def _redisplay_invitation(self, row: sqlite3.Row) -> str:
+        if row["key_id"] is None:
+            raise DomainError(409, "This invitation was issued by an earlier version. Replace it to get a shareable link.")
+        key = self.invitation_keys.get(row["key_id"])
+        if key is None or row["nonce"] is None:
+            raise DomainError(503, "The original invitation cannot be displayed. Its issuing key is unavailable.")
+        code = self._invitation_code(
+            key, row["invitation_id"], row["service_id"], row["verifier_id"], row["purpose"], row["nonce"],
+        )
+        if not hmac.compare_digest(_encode_invite(code), row["digest"]):
+            raise DomainError(503, "The original invitation cannot be displayed. Its issuing key is unavailable.")
+        return code
+
+    def _insert_invitation(
+        self, db: sqlite3.Connection, service_id: str, verifier_id: str, purpose: str, assignment_id: str | None,
+        now: float, *, invitation_id: str | None = None,
+    ) -> sqlite3.Row:
+        key = self.invitation_keys.get(self.invitation_key_id) if self.invitation_key_id else None
+        if key is None or db.execute(
+            "SELECT 1 FROM revoked_invitation_keys WHERE key_id=?", (self.invitation_key_id,),
+        ).fetchone():
+            raise DomainError(503, "Invitation issuing is unavailable. Check the server's issuing key.")
+        invitation_id = invitation_id or str(uuid4())
+        while True:
+            nonce = secrets.token_hex(16)
+            code = self._invitation_code(key, invitation_id, service_id, verifier_id, purpose, nonce)
+            inserted = db.execute(
+                """INSERT INTO invitations(
+                    invitation_id, service_id, verifier_id, digest, created_at, expires_at, purpose, assignment_id,
+                    key_id, nonce
+                ) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(digest) DO NOTHING""",
+                (invitation_id, service_id, verifier_id, _encode_invite(code), now, now + INVITATION_SECONDS,
+                 purpose, assignment_id, self.invitation_key_id, nonce),
+            )
+            if inserted.rowcount:
+                break
+        db.execute("DELETE FROM verifier_list_dismissals WHERE service_id=? AND verifier_id=?", (service_id, verifier_id))
+        return self._invitation_record(db, service_id, invitation_id)
+
+    def _invitation_result(
+        self, db: sqlite3.Connection, row: sqlite3.Row, now: float, *, created: bool,
+    ) -> Record:
+        pending_count = len(self._pending_invitations(db, row["service_id"], row["verifier_id"], now))
+        result = {**self._invitation_metadata(row, now, pending_count), "created": created}
+        if result["revealable"]:
+            result["verification_code"] = self._redisplay_invitation(row)
+        return result
+
+    @staticmethod
+    def _assigned_invitation_result(assignment: sqlite3.Row, name: str, now: float) -> Record:
+        return {
+            **dict(assignment), "name": name, "state": "closed" if assignment["revoked_at"] is not None else "assigned",
+            "closed_at": assignment["revoked_at"], "created": False, "server_time": now,
+        }
+
+    def _replay_invitation_action(
+        self, db: sqlite3.Connection, service_id: str, receipt: Record, now: float,
+    ) -> Record:
+        if invitation_id := receipt.get("invitation_id"):
+            row = self._invitation_record(db, service_id, invitation_id)
+            if row["purpose"] != "first_access" or row["accepted_at"] is None:
+                return self._invitation_result(db, row, now, created=False)
+            assignment_id = row["assignment_id"]
+        else:
+            assignment_id = receipt["assignment_id"]
+        assignment = db.execute(
+            """SELECT a.*, v.name FROM assignments a JOIN verifiers v USING(verifier_id)
+               WHERE a.service_id=? AND a.assignment_id=?""",
+            (service_id, assignment_id),
+        ).fetchone()
+        recalled = _found(assignment)
+        return self._assigned_invitation_result(recalled, recalled["name"], now)
+
+    def invite(
+        self, service_id: str, verifier_id: str, *, purpose: str | None = None, action_id: str | None = None,
+    ) -> Record:
         with self.transaction() as db:
             service = self._service(db, service_id)
+            self._check_invitation_service(db, service_id)
+            now = _now()
+            self._expire_invitations(db, now)
+            scope = f"{service_id}:verifier-invitations"
+            payload = {"issue": verifier_id, "purpose": purpose}
+            if action_id and (receipt := self._action(db, scope, "admin", action_id, payload)) is not None:
+                return self._replay_invitation_action(db, service_id, receipt, now)
+
             verifier = _found(db.execute(
-                "SELECT * FROM verifiers WHERE verifier_id=?", (verifier_id,),
+                "SELECT * FROM verifiers WHERE verifier_id=? AND archived_at IS NULL", (verifier_id,),
             ).fetchone(), "Choose a named verifier.")
-            assigned = db.execute(
-                "SELECT 1 FROM assignments WHERE service_id=? AND verifier_id=? AND revoked_at IS NULL",
-                (service_id, verifier_id),
-            ).fetchone()
-            if service["state"] not in ("prepared", "live") and not assigned:
+            assignment = self._active_verifier_assignment(db, service_id, verifier_id)
+            # Older browsers used the same endpoint for enrollment and another device.
+            purpose = purpose or ("device_sign_in" if assignment is not None else "first_access")
+            if purpose == "first_access" and assignment is not None:
+                if action_id:
+                    self._save_action(db, scope, "admin", action_id, payload, {"assignment_id": assignment["assignment_id"]})
+                return self._assigned_invitation_result(assignment, verifier["name"], now)
+            if purpose == "first_access" and service["state"] not in ("prepared", "live"):
                 raise DomainError(409, "Only an existing assignment can sign in again after End.")
-            invitation_id, expires = str(uuid4()), _now() + INVITATION_SECONDS
-            db.execute(
-                "INSERT INTO invitations VALUES (?,?,?,?,?,NULL,NULL)",
-                (invitation_id, service_id, verifier_id, _encode_invite(code), expires),
-            )
-            return {"invitation_id": invitation_id, "verification_code": code, "verifier_id": verifier_id,
-                    "name": verifier["name"], "expires_at": expires, "accepted_at": None}
+            if purpose == "device_sign_in" and assignment is None:
+                raise DomainError(409, "An active assignment is required to sign in another device.")
+            if purpose not in ("first_access", "device_sign_in"):
+                raise DomainError(422, "Choose a valid invitation purpose.")
+
+            pending = self._pending_invitations(db, service_id, verifier_id, now)
+            if pending:
+                selected = pending[0]
+                if selected["purpose"] != purpose:
+                    raise DomainError(409, "Invitation purpose changed. Refresh the verifier's invitation.")
+            else:
+                if purpose == "first_access" and verifier["name_conflict"]:
+                    raise DomainError(409, "Distinguish this roster name before inviting the verifier.")
+                selected = self._insert_invitation(
+                    db, service_id, verifier_id, purpose, assignment["assignment_id"] if assignment else None, now,
+                )
+                self._audit_invitation(db, "issued", selected, now)
+            if action_id:
+                self._save_action(db, scope, "admin", action_id, payload, {"invitation_id": selected["invitation_id"]})
+            return self._invitation_result(db, selected, now, created=not pending)
 
     def invitations(self, service_id: str) -> Record:
-        with self.connection() as db:
-            self._service(db, service_id)
-            pending = db.execute(
-                """SELECT invitation_id,verifier_id,name,expires_at,accepted_at,withdrawn_at
-                FROM invitations JOIN verifiers USING(verifier_id) WHERE service_id=? ORDER BY expires_at DESC""",
-                (service_id,),
-            )
+        with self.transaction(write=False) as db:
+            service = self._service(db, service_id)
+            now = _now()
+            rows = db.execute(
+                """SELECT i.*, v.name FROM invitations i JOIN verifiers v USING(verifier_id)
+                   WHERE i.service_id=? ORDER BY i.created_at DESC, i.invitation_id""", (service_id,),
+            ).fetchall()
+            pending_count: dict[str, int] = {}
+            for row in rows:
+                if self._invitation_state(row, now) == "pending":
+                    verifier_id = row["verifier_id"]
+                    pending_count[verifier_id] = pending_count.get(verifier_id, 0) + 1
             assigned = db.execute(
-                """SELECT assignment_id,verifier_id,name,accepted_at,revoked_at
-                FROM assignments JOIN verifiers USING(verifier_id) WHERE service_id=? ORDER BY accepted_at DESC""",
-                (service_id,),
+                """SELECT assignment_id,verifier_id,name,accepted_at,revoked_at FROM assignments
+                   JOIN verifiers USING(verifier_id) WHERE service_id=? ORDER BY accepted_at DESC""", (service_id,),
             )
             assignments = []
             for row in assigned:
                 devices = db.execute(
                     """SELECT session_id,created_at,expires_at,revoked_at FROM verifier_sessions
-                    WHERE assignment_id=? ORDER BY created_at DESC""", (row["assignment_id"],),
+                       WHERE assignment_id=? ORDER BY created_at DESC""", (row["assignment_id"],),
                 )
                 assignments.append({**dict(row), "devices": [dict(device) for device in devices]})
-            return {"invitations": [dict(row) for row in pending], "assignments": assignments}
+            result = {
+                "invitations": [self._invitation_metadata(row, now, pending_count.get(row["verifier_id"], 0)) for row in rows],
+                "assignments": assignments, "server_time": now, "can_invite": service["state"] in ("prepared", "live"),
+                "issuing_available": self.invitation_key_id in self.invitation_keys,
+            }
+        # Polling will retire expired derivation metadata even on an idle desk.
+        if any(row["nonce"] is not None and self._invitation_state(row, now) == "expired" for row in rows):
+            with self.transaction() as db:
+                self._expire_invitations(db, now)
+        return result
 
-    def withdraw_invitation(self, service_id: str, invitation_id: str) -> None:
+    def reveal_invitation(self, service_id: str, invitation_id: str) -> Record:
+        with self.transaction(write=False) as db:
+            row = self._invitation_record(db, service_id, invitation_id)
+            now = _now()
+            if self._invitation_state(row, now) != "pending":
+                raise DomainError(410, "This invitation is no longer pending.")
+            self._check_invitation_service(db, service_id)
+            self._verify_invitation_scope(db, row, self._service(db, service_id))
+            return {
+                **self._invitation_metadata(row, now, 1),
+                "verification_code": self._redisplay_invitation(row),
+            }
+
+    def _invitation_change(
+        self, db: sqlite3.Connection, service_id: str, row: sqlite3.Row, expected_version: int | None,
+        all_pending: bool, now: float,
+    ) -> list[sqlite3.Row]:
+        if self._invitation_state(row, now) != "pending":
+            raise DomainError(409, "The invitation is no longer pending. Refresh before trying again.")
+        if expected_version is not None and row["version"] != expected_version:
+            raise DomainError(409, "The invitation changed. Refresh before trying again.")
+        pending = self._pending_invitations(db, service_id, row["verifier_id"], now)
+        if len(pending) > 1 and not all_pending:
+            raise DomainError(409, "There are multiple pending legacy invitations. Confirm the action for all of them.")
+        return pending
+
+    def replace_invitation(
+        self, service_id: str, invitation_id: str, *, action_id: str, expected_version: int,
+        all_pending: bool = False,
+    ) -> Record:
         with self.transaction() as db:
-            invitation = _found(db.execute(
-                "SELECT * FROM invitations WHERE service_id=? AND invitation_id=?", (service_id, invitation_id),
-            ).fetchone(), "Invitation unavailable.")
-            if invitation["accepted_at"] is not None:
-                raise DomainError(409, "This invitation has already been accepted.")
-            db.execute("UPDATE invitations SET withdrawn_at=COALESCE(withdrawn_at,?) WHERE invitation_id=?", (_now(), invitation_id))
+            self._check_invitation_service(db, service_id)
+            scope = f"{service_id}:verifier-invitations"
+            payload = {"replace": invitation_id, "version": expected_version, "all_pending": all_pending}
+            now = _now()
+            self._expire_invitations(db, now)
+            if (receipt := self._action(db, scope, "admin", action_id, payload)) is not None:
+                return self._replay_invitation_action(db, service_id, receipt, now)
+            row = self._invitation_record(db, service_id, invitation_id)
+            pending = self._invitation_change(db, service_id, row, expected_version, all_pending, now)
+            self._verify_invitation_scope(db, row, self._service(db, service_id))
+            successor = str(uuid4())
+            for item in pending:
+                db.execute(
+                    """UPDATE invitations SET withdrawn_at=?, replacement_id=?, nonce=NULL, version=version+1
+                       WHERE invitation_id=?""", (now, successor, item["invitation_id"]),
+                )
+                self._audit_invitation(db, "replaced", item, now)
+            invite = self._insert_invitation(
+                db, service_id, row["verifier_id"], row["purpose"], row["assignment_id"], now,
+                invitation_id=successor,
+            )
+            self._audit_invitation(db, "issued", invite, now)
+            self._save_action(db, scope, "admin", action_id, payload, {"invitation_id": successor})
+            return self._invitation_result(db, invite, now, created=True)
 
-    def revoke_assignment(self, service_id: str, assignment_id: str) -> None:
+    def withdraw_invitation(
+        self, service_id: str, invitation_id: str, *, expected_version: int | None = None,
+        all_pending: bool = False,
+    ) -> None:
+        with self.transaction() as db:
+            row = self._invitation_record(db, service_id, invitation_id)
+            now = _now()
+            if self._invitation_state(row, now) == "withdrawn":
+                return
+            self._expire_invitations(db, now)
+            for item in self._invitation_change(db, service_id, row, expected_version, all_pending, now):
+                db.execute(
+                    """UPDATE invitations SET withdrawn_at=?, nonce=NULL, version=version+1 WHERE invitation_id=?""",
+                    (now, item["invitation_id"]),
+                )
+                self._audit_invitation(db, "withdrawn", item, now)
+
+    def revoke_assignment(self, service_id: str, assignment_id: str, *, mirrored: bool = False) -> None:
         with self.transaction() as db:
             assignment = _found(db.execute(
                 "SELECT * FROM assignments WHERE assignment_id=? AND service_id=?", (assignment_id, service_id),
@@ -757,13 +1317,16 @@ class ServiceStore:
             now = _now()
             db.execute("UPDATE assignments SET revoked_at=? WHERE assignment_id=?", (now, assignment_id))
             db.execute("UPDATE verifier_sessions SET revoked_at=? WHERE assignment_id=? AND revoked_at IS NULL", (now, assignment_id))
+            self._expire_invitations(db, now)
             db.execute(
-                "UPDATE invitations SET withdrawn_at=? WHERE service_id=? AND verifier_id=? AND accepted_at IS NULL AND withdrawn_at IS NULL",
+                f"""UPDATE invitations SET closed_at=?, nonce=NULL, version=version+1
+                    WHERE service_id=? AND verifier_id=? AND {OPEN_INVITATION}""",
                 (now, service_id, assignment["verifier_id"]),
             )
-            self._outbox(db, service_id, "assignment_revoked", assignment_id, 1)
+            kind = "assignment_revocation_mirrored" if mirrored else "assignment_revoked"
+            self._outbox(db, service_id, kind, assignment_id, 1)
 
-    def revoke_device(self, service_id: str, assignment_id: str, session_id: str) -> None:
+    def revoke_device(self, service_id: str, assignment_id: str, session_id: str, *, mirrored: bool = False) -> None:
         with self.transaction() as db:
             row = _found(db.execute(
                 """SELECT vs.digest,vs.revoked_at FROM verifier_sessions vs JOIN assignments a USING(assignment_id)
@@ -772,32 +1335,53 @@ class ServiceStore:
             ).fetchone(), "Sign-in unavailable.")
             if row["revoked_at"] is None:
                 db.execute("UPDATE verifier_sessions SET revoked_at=? WHERE session_id=?", (_now(), session_id))
-                self._outbox(db, service_id, "verifier_session", row["digest"], 2)
+                kind = "verifier_session_revocation_mirrored" if mirrored else "verifier_session"
+                self._outbox(db, service_id, kind, row["digest"], 2)
 
-    def _invitation(self, db: sqlite3.Connection, code: str) -> sqlite3.Row:
+    def _verify_invitation_scope(
+        self, db: sqlite3.Connection, row: sqlite3.Row, service: sqlite3.Row,
+    ) -> sqlite3.Row | None:
+        assignment = self._active_verifier_assignment(db, row["service_id"], row["verifier_id"])
+        if row["purpose"] == "device_sign_in":
+            if assignment is not None and assignment["assignment_id"] == row["assignment_id"]:
+                return assignment
+            raise DomainError(409, "The verifier's assignment has ended. Refresh before trying again.")
+        if (row["purpose"] != "first_access" or service["state"] not in ("prepared", "live")
+                or assignment is not None):
+            raise DomainError(409, "This service no longer accepts the invitation. Refresh before trying again.")
+        return None
+
+    def _invitation(
+        self, db: sqlite3.Connection, code: str, now: float,
+    ) -> tuple[sqlite3.Row, sqlite3.Row, sqlite3.Row | None]:
         row = db.execute(
-            """SELECT i.*,v.name FROM invitations i JOIN verifiers v USING(verifier_id)
-            WHERE digest=? AND expires_at>? AND accepted_at IS NULL AND withdrawn_at IS NULL""",
-            (_encode_invite(code), _now()),
+            f"""SELECT i.*,v.name FROM invitations i JOIN verifiers v USING(verifier_id)
+                WHERE digest=? AND expires_at>? AND {OPEN_INVITATION} AND v.archived_at IS NULL""",
+            (_encode_invite(code), now),
         ).fetchone()
-        return _found(row, "Invitation expired, already used, or unavailable. Ask AV for a fresh code.")
+        invitation = _found(row, INVALID_INVITATION)
+        try:
+            service = self._service(db, invitation["service_id"])
+            self._check_invitation_service(db, invitation["service_id"])
+            assignment = self._verify_invitation_scope(db, invitation, service)
+        except DomainError:
+            raise DomainError(404, INVALID_INVITATION) from None
+        return invitation, service, assignment
 
     def preview_invitation(self, code: str) -> Record:
         with self.transaction(write=False) as db:
-            row = self._invitation(db, code)
-            return {"name": row["name"], "expires_at": row["expires_at"], "service": dict(self._service(db, row["service_id"]))}
+            now = _now()
+            row, service, _ = self._invitation(db, code, now)
+            return {
+                "name": row["name"], "verifier_id": row["verifier_id"], "service": dict(service),
+                "expires_at": row["expires_at"], "server_time": now,
+            }
 
     def accept_invitation(self, code: str) -> tuple[str, Record]:
         with self.transaction() as db:
-            row = self._invitation(db, code)
-            service = self._service(db, row["service_id"])
-            assignment = db.execute(
-                "SELECT * FROM assignments WHERE service_id=? AND verifier_id=? AND revoked_at IS NULL",
-                (row["service_id"], row["verifier_id"]),
-            ).fetchone()
-            if assignment is None and service["state"] not in ("prepared", "live"):
-                raise DomainError(409, "The pending invitation no longer applies to this service.")
             now = _now()
+            row, _, assignment = self._invitation(db, code, now)
+            self._expire_invitations(db, now)
             assignment_id = assignment["assignment_id"] if assignment else str(uuid4())
             if assignment is None:
                 db.execute(
@@ -805,7 +1389,17 @@ class ServiceStore:
                     (assignment_id, row["service_id"], row["verifier_id"], now),
                 )
                 self._outbox(db, row["service_id"], "assignment_accepted", assignment_id, 1)
-            db.execute("UPDATE invitations SET accepted_at=? WHERE invitation_id=?", (now, row["invitation_id"]))
+            db.execute(
+                """UPDATE invitations SET accepted_at=?, assignment_id=?, nonce=NULL, version=version+1
+                   WHERE invitation_id=?""", (now, assignment_id, row["invitation_id"]),
+            )
+            self._audit_invitation(db, "accepted", row, now, actor="verifier")
+            # Older databases can have siblings. Spending the first linked invitation ends the group.
+            db.execute(
+                f"""UPDATE invitations SET closed_at=?, nonce=NULL, version=version+1
+                    WHERE service_id=? AND verifier_id=? AND {OPEN_INVITATION}""",
+                (now, row["service_id"], row["verifier_id"]),
+            )
             token = secrets.token_urlsafe(32)
             session_key = _digest(token)
             db.execute(

@@ -41,6 +41,19 @@ function ConvertFrom-PrivateValue([string]$Cipher) {
     finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer) }
 }
 
+function New-PrivateInvitationKey {
+    $bytes = [byte[]]::new(32)
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $rng.GetBytes($bytes)
+        $encoded = [Convert]::ToBase64String($bytes)
+        ConvertTo-SecureString $encoded -AsPlainText -Force | ConvertFrom-SecureString
+    } finally {
+        [Array]::Clear($bytes, 0, $bytes.Length)
+        $rng.Dispose()
+    }
+}
+
 function Get-RecordingDirectory($Profile, $Preferences) {
     $value = $Preferences.recordings_directory
     if (-not $value) { $value = $Profile.recordings_directory }

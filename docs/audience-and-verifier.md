@@ -14,7 +14,9 @@ To send a private report, open a settled passage and select its flag. Turn **ID*
 
 ## Assigned verifier
 
-Open your individual invitation and confirm your name and service before accepting. The invitation reads **Awaiting invitation acceptance** until accepted and can expire if unused. Acceptance continues for the service until the assignment is revoked or the action closes.
+Open your private link, scan the QR, or enter the manual code on the Verifier page. Check the name, service and service date, then choose **Accept as** with your name and service. The invitation reads **Awaiting invitation acceptance** until you confirm. Accept by the deadline shown in Singapore time.
+
+If a link is expired, withdrawn or already used, ask AV for a fresh code. If you already signed in here, choose **Return to my existing session** to reopen that service. An accepted assignment persists after the invitation deadline. If the device sign-in expires or you need to use another device, ask AV for a new sign-in for the same assignment.
 
 1. Select a settled passage to pause following. Play its short source clip when useful. If no audio is available, flag uncertain wording for later.
 2. Change only the incorrect language. Correct *Jangan putus asaa* to *Jangan putus asa* for an Indonesian-only edit. Correct *Lose hope* to *Do not lose hope* for English only. Correct *Filipina / the Philippines* to *Filipi / Philippi* when both are wrong.

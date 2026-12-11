@@ -268,6 +268,14 @@ try {
         if (-not $values.ADMIN_PASSWORD -or -not $values.HARMONI_AUDIENCE_PASSPHRASE -or -not $values.SONIOX_API_KEY) {
             throw 'Open Maintenance and save the booth access settings before starting.'
         }
+        if (-not $env:HARMONI_INVITATION_KEYS) {
+            if (-not $preferences.invitation_key) {
+                $preferences | Add-Member -NotePropertyName invitation_key -NotePropertyValue (New-PrivateInvitationKey) -Force
+                Write-JsonFile $PrivateSettings $preferences
+            }
+            $values.HARMONI_INVITATION_KEY = ConvertFrom-PrivateValue $preferences.invitation_key
+        }
+        $values.HARMONI_VERIFIER_ORIGIN = "https://$($profile.hosts.verifier.hostname)"
 
         $nginxConfig = Join-Path $MachineRoot 'nginx/nginx.conf'
         if (-not (Test-Path -LiteralPath $nginxConfig -PathType Leaf)) { throw 'The installed nginx configuration needs maintenance.' }

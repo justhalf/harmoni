@@ -4,7 +4,10 @@ import App from '../App';
 import type { Changes, Correction, Passage } from '../api';
 
 const service = { service_id: 'ku1-service', name: 'KU1', day: '2026-12-11', state: 'live' };
-const assignment = { assignment_id: 'maya-ku1', name: 'Maya', service };
+const assignment = { assignment_id: 'maya-ku1', verifier_id: 'maya', name: 'Maya', service };
+const invitation = { verifier_id: assignment.verifier_id, name: assignment.name, service, expires_at: 1_797_000_000 };
+const previewPath = '/api/verifier/invitations/preview';
+const acceptPath = '/api/verifier/invitations/accept';
 const passage: Passage = {
     passage_id: 'philippi', order: 1, revision: 1, start_ms: 18_000,
     id: 'Paulus menulis kepada jemaat di Filipina.',
@@ -57,32 +60,94 @@ describe('Verifier assignment', () => {
     it('does not admit an audience passphrase and waits for explicit named confirmation', async () => {
         const fetcher = mockServer((path) => {
             if (path === '/api/verifier/session') return json({ detail: 'Sign in' }, 401);
-            if (path === '/api/verifier/invitations/preview') return json({ name: 'Maya', service, expires_at: 1_797_000_000 });
-            if (path === '/api/verifier/invitations/accept') return json(assignment);
+            if (path === previewPath) return json(invitation);
+            if (path === acceptPath) return json(assignment);
         });
         render(<App />);
         const input = await screen.findByLabelText('Verifier invitation code');
         fireEvent.change(input, { target: { value: 'private-code' } });
         fireEvent.click(screen.getByRole('button', { name: 'Find my invitation' }));
         const accept = await screen.findByRole('button', { name: 'Accept as Maya · KU1' });
-        expect(fetcher.mock.calls.map(([path]) => path)).not.toContain('/api/verifier/invitations/accept');
+        expect(fetcher.mock.calls.map(([path]) => path)).not.toContain(acceptPath);
         expect(screen.getByText('Awaiting invitation acceptance')).toBeInTheDocument();
         fireEvent.click(accept);
         expect(await screen.findByRole('button', { name: /Paulus menulis/ })).toBeInTheDocument();
-        const acceptRequest = fetcher.mock.calls.find(([path]) => path === '/api/verifier/invitations/accept');
+        const acceptRequest = fetcher.mock.calls.find(([path]) => path === acceptPath);
         expect(acceptRequest?.[1]).toMatchObject({ method: 'POST', credentials: 'same-origin', body: '{"code":"private-code"}' });
         expect(fetcher.mock.calls.map(([path]) => path)).not.toContain('/api/verify-token');
     });
 
     it('opens a code link as a preview and removes the credential from the address', async () => {
         window.history.replaceState(null, '', '/#invite=private-link-code');
-        const fetcher = mockServer((path) => {
-            if (path === '/api/verifier/invitations/preview') return json({ name: 'Maya', service, expires_at: 1_797_000_000 });
-        });
+        const fetcher = mockServer((path) => path === previewPath ? json(invitation) : undefined);
         render(<App />);
         expect(await screen.findByRole('button', { name: 'Accept as Maya · KU1' })).toBeInTheDocument();
         expect(window.location.hash).toBe('');
-        expect(fetcher.mock.calls.map(([path]) => path)).toEqual(['/api/verifier/invitations/preview']);
+        expect(fetcher.mock.calls.map(([path]) => path)).toEqual([previewPath]);
+    });
+
+    it('clears an unavailable invitation and lets the verifier choose to return to an existing session', async () => {
+        window.history.replaceState(null, '', '/#invite=expired-link-code');
+        const fetcher = mockServer((path) => path === previewPath ? json({}, 404) : undefined);
+        render(<App />);
+
+        expect(await screen.findByRole('alert')).toHaveTextContent('invalid, expired or already used');
+        expect(screen.getByLabelText('Verifier invitation code')).toHaveValue('');
+        expect(window.location.hash).toBe('');
+        expect(fetcher.mock.calls.map(([path]) => path)).toEqual([previewPath]);
+
+        fireEvent.click(screen.getByRole('button', { name: 'Return to my existing session' }));
+        expect(await screen.findByRole('button', { name: /Paulus menulis/ })).toBeVisible();
+    });
+
+    it('uses the server clock to clear a preview whose deadline has elapsed', async () => {
+        window.history.replaceState(null, '', '/#invite=preview-near-deadline');
+        const fetcher = mockServer((path) => path === previewPath
+            ? json({ ...invitation, server_time: invitation.expires_at }) : undefined);
+        render(<App />);
+
+        expect(await screen.findByRole('alert')).toHaveTextContent('has reached its deadline');
+        expect(screen.queryByRole('button', { name: 'Accept as Maya · KU1' })).not.toBeInTheDocument();
+        expect(screen.getByLabelText('Verifier invitation code')).toHaveValue('');
+        expect(fetcher.mock.calls.map(([path]) => path)).toEqual([previewPath]);
+    });
+
+    it('clears the preview when the code becomes unavailable during acceptance', async () => {
+        window.history.replaceState(null, '', '/#invite=withdrawn-after-preview');
+        mockServer((path) => {
+            if (path === previewPath) return json(invitation);
+            if (path === acceptPath) return json({}, 404);
+        });
+        render(<App />);
+
+        fireEvent.click(await screen.findByRole('button', { name: 'Accept as Maya · KU1' }));
+        expect(await screen.findByRole('alert')).toHaveTextContent('invalid, expired or already used');
+        expect(screen.queryByRole('button', { name: 'Accept as Maya · KU1' })).not.toBeInTheDocument();
+        expect(screen.getByLabelText('Verifier invitation code')).toHaveValue('');
+    });
+
+    it.each([
+        ['the same verifier and service', { ...assignment, name: 'Maya S.' }, true],
+        ['a different verifier with the same name', { ...assignment, verifier_id: 'another-maya' }, false],
+        ['the same verifier assigned to KU2', { ...assignment, service: { ...service, service_id: 'ku2-service', name: 'KU2' } }, false],
+    ])('checks stable IDs when acceptance loses its response and the cookie belongs to %s', async (_scenario, saved, matches) => {
+        window.history.replaceState(null, '', '/#invite=private-link-code');
+        const fetcher = mockServer((path) => {
+            if (path === previewPath) return json(invitation);
+            if (path === acceptPath) return Promise.reject(new TypeError('Connection lost'));
+            if (path === '/api/verifier/session') return json(saved);
+        });
+        render(<App />);
+
+        fireEvent.click(await screen.findByRole('button', { name: 'Accept as Maya · KU1' }));
+        if (matches) {
+            expect(await screen.findByRole('button', { name: /Paulus menulis/ })).toBeVisible();
+        } else {
+            expect(await screen.findByRole('alert')).toHaveTextContent('could not confirm acceptance');
+            expect(screen.getByRole('button', { name: 'Accept as Maya · KU1' })).toBeEnabled();
+        }
+        expect(fetcher.mock.calls.filter(([path]) => path === acceptPath)).toHaveLength(1);
+        expect(fetcher.mock.calls.filter(([path]) => path === '/api/verifier/session')).toHaveLength(1);
     });
 
     it('removes previous service drafts if the assignment is revoked', async () => {

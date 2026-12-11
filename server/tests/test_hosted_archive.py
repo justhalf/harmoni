@@ -4,12 +4,16 @@ import wave
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 
+import httpx
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from hosted_archive import ArchiveTransfer, sign
 from hosted_editorial import DeliveryResult, HostedError, HostedStore, canonical_json
 from hosted_main import create_app
+from invitation_authority import BoothServiceStore, HostedInvitationAuthority
+from service_api import make_service_router
 from service_store import DomainError, ServiceStore
 
 
@@ -43,11 +47,15 @@ def assign(services: ServiceStore, service_id: str, name: str) -> tuple[str, dic
 
 @pytest.fixture
 def setup(tmp_path):
-    booth = ServiceStore(tmp_path / "booth.sqlite3")
+    booth = BoothServiceStore(tmp_path / "booth.sqlite3",
+                              invitation_keys={"fixture": b"b" * 32}, invitation_key_id="fixture")
     source = HostedStore(booth)
     sender = ArchiveTransfer(source)
     key = b"fixture-archive-key-for-tests-only"
-    app = create_app(tmp_path / "archive", passphrase="fixture-readers", transfer_key=key)
+    app = create_app(
+        tmp_path / "archive", passphrase="fixture-readers", transfer_key=key, maintainer_token="test-private-ingress",
+        invitation_keys={"fixture": b"a" * 32}, invitation_key_id="fixture",
+    )
     return booth, source, sender, app, key
 
 
@@ -64,6 +72,87 @@ def transfer(sender: ArchiveTransfer, client: TestClient, key: bytes, *, compone
         sender.acknowledge(envelope, reply.json())
         result.append(envelope)
     return result
+
+
+def test_archived_verifier_sign_in_has_one_authority_and_survives_reveal(setup, monkeypatch):
+    booth, _, sender, app, key = setup
+    booth.archive_enabled = True
+    ku1 = start(booth, "KU1")
+    session, assignment = assign(booth, ku1, "Maya")
+    _, other = assign(booth, ku1, "Lina")
+    before_ack_session, before_ack = assign(booth, ku1, "Daniel")
+    verifier_id = assignment["verifier_id"]
+    original = booth.invite(ku1, verifier_id, purpose="device_sign_in")
+    end(booth, ku1)
+    sender.queue_service(ku1)
+    path = f"/api/admin/services/{ku1}/invitations"
+    issue = {"verifier_id": verifier_id, "purpose": "device_sign_in", "action_id": "hosted-device"}
+    archive = TestClient(app, base_url="https://archive.example.test")
+    relay = HostedInvitationAuthority(booth, "https://archive.example.test", "test-private-ingress")
+    booth_app = FastAPI()
+    booth_app.include_router(make_service_router(
+        booth, lambda: None, lambda: None, lambda: "fixture-run", invitation_authority=relay.request,
+    ))
+    admin = TestClient(booth_app)
+    assert admin.get(path).json()["authority"] == "transfer_pending"
+    assert admin.post(path, json=issue).status_code == 503
+    with pytest.raises(DomainError):
+        booth.preview_invitation(original["verification_code"])
+    assert archive.post(path, json=issue).status_code == 404
+
+    transfer(sender, archive, key, component="transcript")
+    assert admin.post(path, json=issue).status_code == 503
+    queued = admin.delete(f"/api/admin/services/{ku1}/assignments/{before_ack['assignment_id']}")
+    assert queued.status_code == 202
+    assert queued.json() == {"transfer_pending": True}
+    transfer(sender, archive, key)
+    assert admin.get(path).json()["authority"] == "transfer_pending"
+    sender.scan()
+    transfer(sender, archive, key)
+    with pytest.raises(DomainError):
+        app.state.services.verifier_assignment(before_ack_session)
+    with pytest.raises(DomainError):
+        booth.verifier_assignment(session)
+    assert archive.post(f"{path}/{original['invitation_id']}/reveal").status_code == 404
+
+    real_client = httpx.Client
+
+    def forward(request):
+        return archive.request(request.method, request.url.raw_path.decode(), content=request.content,
+                               headers=request.headers)
+
+    monkeypatch.setattr("invitation_authority.httpx.Client",
+                        lambda **kwargs: real_client(transport=httpx.MockTransport(forward), **kwargs))
+    response = admin.post(path, json=issue)
+    assert response.status_code == 201, response.text
+    invitation = response.json()
+    listing = admin.get(path).json()
+    assert listing["authority"] == "archive"
+    assert "verification_code" not in str(listing)
+    assert any(row["invitation_id"] == original["invitation_id"] for row in listing["invitations"])
+    reveal = admin.post(f"{path}/{invitation['invitation_id']}/reveal")
+    assert reveal.status_code == 200, reveal.text
+    code = reveal.json()["verification_code"]
+    assert code == admin.post(f"{path}/{invitation['invitation_id']}/reveal").json()["verification_code"]
+    assert admin.post(path, json=issue).json()["invitation_id"] == invitation["invitation_id"]
+    assert archive.post("/api/verifier/invitations/accept", json={"code": code}).json()["assignment_id"] == assignment[
+        "assignment_id"
+    ]
+    assert admin.post(f"{path}/{invitation['invitation_id']}/reveal").status_code == 410
+
+    revoke_path = f"/api/admin/services/{ku1}/assignments/{assignment['assignment_id']}"
+    assert admin.delete(revoke_path).status_code == 204
+    assert archive.get("/api/verifier/session").status_code == 401
+    assert admin.get(path).json()["authority"] == "archive"
+    assert booth.verifier_usage(verifier_id)["can_archive"]
+
+    # Direct private maintenance still works with the booth offline, and the
+    # next authoritative read reflects that removal in the booth roster.
+    other_revoke = f"/api/admin/services/{ku1}/assignments/{other['assignment_id']}"
+    assert archive.delete(other_revoke, headers={"Authorization": "Bearer test-private-ingress"}).status_code == 204
+    assert not booth.verifier_usage(other["verifier_id"])["can_archive"]
+    assert admin.get(path).json()["authority"] == "archive"
+    assert booth.verifier_usage(other["verifier_id"])["can_archive"]
 
 
 def test_ku1_and_ku2_eligibility_and_private_audio(setup):

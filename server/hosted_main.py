@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 from hosted_api import load_producer_grants, make_hosted_router
 from hosted_archive import ArchiveTransfer
 from hosted_editorial import HostedStore
+from invitation_authority import DEFAULT_VERIFIER_ORIGIN, configured_origin, invitation_key_settings
 from service_api import make_service_router
 from service_store import DomainError, ServiceStore
 
@@ -89,6 +90,10 @@ class ArchiveServiceStore(ServiceStore):
             raise DomainError(404, "The service transfer is pending.")
         return assignment
 
+    def _check_invitation_service(self, db: sqlite3.Connection, service_id: str) -> None:
+        if not self._ready(db, service_id):
+            raise DomainError(503, "The service transfer is pending.")
+
 
     def flag_cases(self, token: str | None, service_id: str) -> list[dict[str, Any]]:
         cases = super().flag_cases(token, service_id)
@@ -110,10 +115,17 @@ def create_app(
     passphrase: str | None,
     transfer_key: bytes | None = None,
     maintainer_token: str | None = None,
+    invitation_keys: dict[str, bytes] | None = None,
+    invitation_key_id: str | None = None,
+    revoked_invitation_key_ids: set[str] | None = None,
+    verifier_base_url: str = DEFAULT_VERIFIER_ORIGIN,
 ) -> FastAPI:
     if transfer_key is not None and len(transfer_key) < 32:
         raise ValueError("HARMONI_ARCHIVE_KEY must be at least 32 bytes.")
-    services = ArchiveServiceStore(data_dir / "harmoni.sqlite3")
+    services = ArchiveServiceStore(
+        data_dir / "harmoni.sqlite3", invitation_keys=invitation_keys, invitation_key_id=invitation_key_id,
+        revoked_invitation_key_ids=revoked_invitation_key_ids,
+    )
     hosted = HostedStore(services, archive_authority=True)
     archive = ArchiveTransfer(hosted)
     application = FastAPI(title="GPBB Harmoni archive", docs_url=None, redoc_url=None, openapi_url=None)
@@ -138,18 +150,22 @@ def create_app(
     ))
     service_routes = make_service_router(
         services, authorize_maintenance, lambda: passphrase, lambda: "archive", clip_provider=archive.clip,
+        verifier_base_url=configured_origin(verifier_base_url),
     )
     allowed_maintenance = {
-        "/api/admin/verifiers",
         "/api/admin/services/{service_id}/invitations",
         "/api/admin/services/{service_id}/invitations/{invitation_id}",
+        "/api/admin/services/{service_id}/invitations/{invitation_id}/reveal",
+        "/api/admin/services/{service_id}/invitations/{invitation_id}/replace",
+        "/api/admin/services/{service_id}/verifiers/{verifier_id}/list-entry",
         "/api/admin/services/{service_id}/assignments/{assignment_id}",
         "/api/admin/services/{service_id}/assignments/{assignment_id}/sessions/{session_id}",
     }
     for route in service_routes.routes:
         if route.path == "/api/viewer/services/{service_id}/passages/{passage_id}/flags":
             continue
-        if route.path.startswith(("/api/viewer/", "/api/verifier/")) or route.path in allowed_maintenance:
+        roster_read = route.path == "/api/admin/verifiers" and "GET" in route.methods
+        if roster_read or route.path.startswith(("/api/viewer/", "/api/verifier/")) or route.path in allowed_maintenance:
             application.router.routes.append(route)
     return application
 
@@ -159,7 +175,9 @@ def app_from_environment() -> FastAPI:
     raw_key = os.environ.get("HARMONI_ARCHIVE_KEY")
     return create_app(target, passphrase=os.environ.get("HARMONI_AUDIENCE_PASSPHRASE"),
                       transfer_key=raw_key.encode() if raw_key else None,
-                      maintainer_token=os.environ.get("HARMONI_ARCHIVE_MAINTAINER_TOKEN"))
+                      maintainer_token=os.environ.get("HARMONI_ARCHIVE_MAINTAINER_TOKEN"),
+                      verifier_base_url=os.getenv("HARMONI_VERIFIER_ORIGIN", DEFAULT_VERIFIER_ORIGIN),
+                      **invitation_key_settings())
 
 
 # Build only when the ASGI server invokes the factory. A CLI sender can import

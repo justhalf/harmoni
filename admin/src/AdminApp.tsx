@@ -6,10 +6,11 @@ import RecordingDetails, { recordingLabel, type Recording } from './components/R
 import RehearsalDesk from './components/RehearsalDesk';
 import VerifierAccess from './components/VerifierAccess';
 import { ACTION, FIELD, FOCUS, PANEL, PRIMARY, SINGAPORE, formatSingaporeTime, json, operationId, type Appearance, type RequestAdmin, type Service } from './serviceDesk';
+import { configuredVerifierUrl } from './verifierAccess';
 import brand from '../../shared/brand/assets/harmoni-lockup-night.svg';
 
 const AUDIENCE_URL = 'https://harmoni-gpbb.justhalf.page';
-const VERIFIER_URL = 'https://harmoni-verifier-gpbb.justhalf.page';
+const VERIFIER_URL = configuredVerifierUrl(import.meta.env.VITE_HARMONI_VERIFIER_URL) ?? 'https://harmoni-verifier-gpbb.justhalf.page';
 const SESSION_KEY = 'admin_refresh_token';
 const THEME_KEY = 'harmoni-admin-appearance';
 const NO_SERVICE: Service[] = [];
@@ -56,6 +57,7 @@ const isStatus = (value: unknown): value is HostStatus => typeof value === 'obje
     && 'run_id' in value && typeof value.run_id === 'string' && 'sequence' in value && typeof value.sequence === 'number';
 const today = () => new Intl.DateTimeFormat('sv-SE', { timeZone: SINGAPORE }).format(new Date());
 const humanDay = (day: string) => new Intl.DateTimeFormat('en-SG', { timeZone: SINGAPORE, dateStyle: 'full' }).format(new Date(`${day}T00:00:00+08:00`));
+const initialDesk = (): Desk => new URL(window.location.href).searchParams.get('desk') === 'verifiers' ? 'verifiers' : 'live';
 
 function Masthead({ children }: { children?: ReactNode }) {
     return <header className="bg-harmoni-masthead text-harmoni-on-masthead">
@@ -108,7 +110,7 @@ export default function AdminApp() {
     const tokenRef = useRef('');
     const [loginPending, setLoginPending] = useState(false);
     const [loginError, setLoginError] = useState('');
-    const [desk, setDesk] = useState<Desk>('live');
+    const [desk, setDesk] = useState<Desk>(initialDesk);
     const [more, setMore] = useState(false);
     const morePanel = useRef<HTMLDivElement>(null);
     const moreTrigger = useRef<HTMLButtonElement>(null);
@@ -154,7 +156,7 @@ export default function AdminApp() {
         setHealth({});
         setReachable(null);
         setServices([]);
-        setDesk('live');
+        setDesk(initialDesk());
         setMore(false);
         setConfirmation(null);
         setActivePassphrase('');
@@ -372,6 +374,10 @@ export default function AdminApp() {
     const statusColor = reachable === false ? 'text-harmoni-fault' : captionState === 'live' ? 'text-harmoni-live' : active ? 'text-harmoni-caution' : 'text-harmoni-muted';
 
     const changeDesk = (next: Desk) => {
+        const url = new URL(window.location.href);
+        if (next === 'verifiers') url.searchParams.set('desk', 'verifiers');
+        else url.searchParams.delete('desk');
+        window.history.replaceState(window.history.state, '', url);
         setDesk(next);
         setMore(false);
         if (next === 'audience') void loadPassphrase();
@@ -633,7 +639,7 @@ export default function AdminApp() {
                         return credential;
                     }} />}
                 {desk === 'verifiers' && <VerifierAccess selectedServiceId={active ? status?.service?.service_id : preparedService?.service_id}
-                    services={latestServices} verifierOrigin={VERIFIER_URL} request={requestAdmin} prepare={prepare} selectedName={selectedName} />}
+                    services={latestServices} verifierOrigin={VERIFIER_URL} request={requestAdmin} prepare={prepare} />}
                 {desk === 'audience' && <section aria-labelledby="audience-heading" className={`${PANEL} max-w-2xl`}>
                     <h2 id="audience-heading" className="text-xl font-bold">Audience access</h2>
                     <div className="mt-3 flex flex-wrap gap-2">
