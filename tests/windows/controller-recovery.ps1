@@ -26,16 +26,19 @@ $failStart = $false
 Start-PublicConnector
 if ($startError) { throw 'A successful connector retry retained the error.' }
 
-$phase = 'running'
 $backendProcess = @{ HasExited = $true }
 $resources = [Collections.Generic.List[string]]::new()
 function Stop-OwnedService($Name) { $resources.Add($Name) }
 function Release-Capture { $resources.Add('capture') }
 function Set-ResourceJournal($State) { $resources.Add($State) }
-Check-ExitedRuntime
-Check-ExitedRuntime
-if (($resources -join ',') -cne 'capture,fixture-connector,fixture-nginx,interrupted' -or $phase -ne 'interrupted') {
-    throw 'A repeated status check skipped or duplicated runtime cleanup.'
+foreach ($priorPhase in @('running', 'saving', 'recovery')) {
+    $phase = $priorPhase
+    $resources.Clear()
+    Check-ExitedRuntime
+    Check-ExitedRuntime
+    if (($resources -join ',') -cne 'capture,fixture-connector,fixture-nginx,interrupted' -or $phase -ne 'interrupted') {
+        throw "A repeated status check after $priorPhase skipped or duplicated runtime cleanup."
+    }
 }
 
 $ui = @{ status = @{

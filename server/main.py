@@ -18,8 +18,9 @@ import logging
 import os
 from pathlib import Path
 import secrets
-import sys
 import sqlite3
+import subprocess
+import sys
 import time
 from typing import AsyncIterator, Literal, Optional, Union
 from uuid import uuid4
@@ -890,26 +891,18 @@ async def attempt_archive_handoff() -> None:
     if not os.getenv("HARMONI_ARCHIVE_URL") or not os.getenv("HARMONI_ARCHIVE_KEY"):
         return
     try:
-        worker = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "hosted_worker", "upload", cwd=Path(__file__).resolve().parent,
+        worker = await asyncio.to_thread(
+            subprocess.run, [sys.executable, "-m", "hosted_worker", "upload"], cwd=Path(__file__).resolve().parent,
             env={**os.environ, "HARMONI_DATA_DIR": str(DATA_DIR), "HARMONI_RECORDINGS_DIR": str(recording_root())},
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        if worker.returncode:
+            logger.warning("Archive handoff remains pending for retry.")
+    except subprocess.TimeoutExpired:
+        logger.warning("Archive confirmation timed out. Pending items will resume on retry.")
     except OSError:
         logger.warning("Archive uploader could not start. The handoff remains queued.")
-        return
-    try:
-        if await asyncio.wait_for(worker.wait(), timeout=8) != 0:
-            logger.warning("Archive handoff remains pending for retry.")
-    except TimeoutError:
-        logger.warning("Archive confirmation timed out. Pending items will resume on retry.")
-    finally:
-        if worker.returncode is None:
-            try:
-                worker.terminate()
-            except ProcessLookupError:
-                pass
-            await worker.wait()
 
 
 async def close_at_cutoff() -> None:

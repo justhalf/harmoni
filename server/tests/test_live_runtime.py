@@ -1,5 +1,6 @@
 """Check the server entry points used by the Viewer, Verifier and Control Panel."""
 
+import subprocess
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -56,6 +57,28 @@ def test_translations_with_early_endpoints_stay_paired_through_final_flush():
     assert [(p.id_text, p.en_text) for p in (first, last)] == [("Damai.", "Peace."), ("Amin.", "Amen.")]
     assert first.passage_id != last.passage_id
     assert passages.flush() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [None, subprocess.TimeoutExpired("upload", 8), OSError("unavailable")])
+async def test_final_archive_attempt_is_bounded_and_outages_leave_closure_available(monkeypatch, failure):
+    attempts = []
+
+    def upload(args, *, cwd, env, stdout, stderr, timeout, check, creationflags):
+        attempts.append((args, timeout))
+        assert cwd.name == "server"
+        assert creationflags == getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        assert env["HARMONI_DATA_DIR"] == str(main.DATA_DIR)
+        assert env["HARMONI_RECORDINGS_DIR"] == str(recording.recording_root())
+        if failure:
+            raise failure
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setenv("HARMONI_ARCHIVE_URL", "https://fixture.invalid")
+    monkeypatch.setenv("HARMONI_ARCHIVE_KEY", "fixture-handoff-key")
+    monkeypatch.setattr(main.subprocess, "run", upload)
+    await main.attempt_archive_handoff()
+    assert attempts == [([main.sys.executable, "-m", "hosted_worker", "upload"], 8)]
 
 
 def test_live_correction_replays_to_same_service_and_local_controls_keep_scope(monkeypatch, tmp_path):

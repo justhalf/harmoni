@@ -415,7 +415,7 @@ try {
     }
 
     function Check-ExitedRuntime {
-        if ($phase -eq 'running' -and $backendProcess -and $backendProcess.HasExited) {
+        if ($phase -in @('running', 'saving', 'recovery') -and $backendProcess -and $backendProcess.HasExited) {
             $script:phase = 'interrupted'
             Release-Capture
             try { Stop-OwnedService $profile.connector_service } catch { }
