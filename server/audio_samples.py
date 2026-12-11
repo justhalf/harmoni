@@ -1,5 +1,7 @@
 """Open administrator-selected audio samples as seekable WAV streams."""
 
+import asyncio
+from collections.abc import AsyncIterator
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -7,6 +9,8 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import wave
+
+import numpy as np
 
 
 AUDIO_SAMPLES_DIR = Path(__file__).resolve().parents[1] / "audio_samples"
@@ -19,6 +23,34 @@ class AudioSample:
 
     def close(self) -> None:
         self.resources.close()
+
+
+def as_pcm16(raw_frames: bytes, sample_width: int) -> bytes:
+    """Match Soniox's s16le input while keeping the source rate and channels."""
+    if sample_width == 1:
+        samples = np.frombuffer(raw_frames, dtype=np.uint8).astype("<i2")
+        return ((samples - 128) * 256).tobytes()
+    if sample_width == 3:
+        samples = np.frombuffer(raw_frames, dtype=np.uint8).reshape(-1, 3)
+        return samples[:, 1:].tobytes()
+    if sample_width == 4:
+        samples = np.frombuffer(raw_frames, dtype="<i4")
+        return (samples >> 16).astype("<i2").tobytes()
+    return raw_frames
+
+
+async def play_audio_sample_once(sample: AudioSample) -> AsyncIterator[bytes]:
+    """Yield one real-time pass over a sample, starting at its first frame."""
+    audio = sample.stream
+    audio.rewind()
+    sample_width = audio.getsampwidth()
+    bytes_per_second = sample_width * audio.getnchannels() * audio.getframerate()
+    loop = asyncio.get_running_loop()
+    next_chunk_time = loop.time()
+    while raw_frames := audio.readframes(1024):
+        await asyncio.sleep(max(0, next_chunk_time - loop.time()))
+        yield as_pcm16(raw_frames, sample_width)
+        next_chunk_time += len(raw_frames) / bytes_per_second
 
 
 def list_audio_samples() -> list[str]:

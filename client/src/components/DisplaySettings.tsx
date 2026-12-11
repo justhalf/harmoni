@@ -50,7 +50,7 @@ export default function DisplaySettings({ fontSize, onFontSizeChange, isDarkMode
             </fieldset>
             {speechAvailable && (
                 <div className="mt-4 space-y-3 border-t border-line-light pt-4 dark:border-line">
-                    <p className="text-xs leading-relaxed text-muted-light dark:text-muted">Listen reads new English captions aloud. Use headphones during the service.</p>
+                    <p className="text-xs leading-relaxed text-muted-light dark:text-muted">Listen reads live English captions aloud and skips older lines if it falls behind. Use headphones during the service.</p>
                     <label className="block text-xs font-semibold text-muted-light dark:text-muted">
                         Voice volume <span className="float-right tabular-nums">{Math.round(ttsVolume * 100)}%</span>
                         <input type="range" min="0" max="1" step="0.1" value={ttsVolume} onChange={(event) => onVolumeChange(Number(event.target.value))} className={`mt-2 block min-h-6 w-full accent-gold ${focusRing}`} />

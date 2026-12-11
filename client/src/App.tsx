@@ -53,9 +53,22 @@ interface StreamPayload {
     type?: string;
     caption_state?: CaptionState;
     session_started_at?: number | null;
+    caption_sequence?: number;
+    discontinuity?: boolean;
     soniox_activated?: boolean;
     soniox_connected?: boolean;
     tokens?: StreamToken[];
+}
+
+interface CaptionTranscript {
+    spans: TextSpan[];
+    sessionStartedAt: number | null;
+    captionSequence: number | null;
+}
+
+interface SavedTranscript extends CaptionTranscript {
+    expiry: number;
+    lastSaved: number;
 }
 
 const captionSizeClasses: Record<FontSize, string> = {
@@ -104,6 +117,96 @@ function appendCaptions(previous: TextSpan[], incoming: TextSpan[]): TextSpan[] 
         }
     }
     return next;
+}
+
+function parseCaptionTokens(tokens: StreamToken[]) {
+    const spans: TextSpan[] = [];
+    let draftOrig = '';
+    let draftEn = '';
+    let finalized: TextSpan | undefined;
+
+    for (const token of tokens) {
+        if (token.text === '<end>' || token.text === '<fin>') {
+            if (token.is_final) {
+                if (finalized) spans.push(finalized);
+                finalized = undefined;
+                spans.push(captionBoundary());
+            }
+            continue;
+        }
+
+        const isTranslation = token.translation_status === 'translation' || token.translation_status === 'none';
+        const isOriginal = token.translation_status !== 'translation';
+        if (!token.is_final) {
+            if (isTranslation) draftEn += token.text;
+            if (isOriginal) draftOrig += token.text;
+            continue;
+        }
+
+        finalized ??= { id: generateId(), en: '', orig: '' };
+        if (isTranslation) finalized.en += token.text;
+        if (isOriginal) finalized.orig += token.text;
+        if (token.start_ms != null) {
+            finalized.start_ms = Math.min(finalized.start_ms ?? token.start_ms, token.start_ms);
+        }
+        if (token.end_ms != null) {
+            finalized.end_ms = Math.max(finalized.end_ms ?? token.end_ms, token.end_ms);
+        }
+    }
+
+    // WebSocket packet boundaries do not tell us where an utterance ends.
+    if (finalized) spans.push(finalized);
+    return { spans, draftOrig, draftEn };
+}
+
+function getCaptionSequence(value: unknown): number | null {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function readSavedTranscript(): SavedTranscript | null {
+    try {
+        const saved = localStorage.getItem(STORAGE_KEY);
+        if (!saved) return null;
+
+        const transcript: SavedTranscript = JSON.parse(saved);
+        if (Date.now() < transcript.expiry && Array.isArray(transcript.spans)) {
+            return {
+                ...transcript,
+                spans: transcript.spans.filter(span => !span.isSystemMessage),
+                sessionStartedAt: typeof transcript.sessionStartedAt === 'number' ? transcript.sessionStartedAt : null,
+                captionSequence: getCaptionSequence(transcript.captionSequence),
+            };
+        }
+        localStorage.removeItem(STORAGE_KEY);
+    } catch {
+        // The live stream is still available if browser storage is unavailable.
+    }
+    return null;
+}
+
+function restoreLegacyDivider(saved: SavedTranscript): CaptionTranscript {
+    if (saved.captionSequence !== null || saved.spans.length === 0) return saved;
+    const when = new Date(saved.lastSaved || Date.now());
+    const date = when.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+    const time = when.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+    const label = `Earlier captions saved ${date} at ${time}`;
+    return {
+        ...saved,
+        spans: [...saved.spans, { id: generateId(), orig: label, en: label, isSystemMessage: true }],
+    };
+}
+
+function keepEarlierCaptions(previous: TextSpan[], incoming: TextSpan[]) {
+    if (incoming.every(span => span.isLineBreak)) return previous;
+    const firstReplayTime = incoming.find(span => span.start_ms != null)?.start_ms;
+    if (firstReplayTime == null) return [];
+
+    // Older browser caches lack a sequence. Keep only the prefix known to be
+    // earlier than the replay, so captions in the overlapping window aren't duplicated.
+    const overlap = previous.findIndex(span => !span.isLineBreak && (
+        span.isSystemMessage || span.end_ms == null || span.end_ms > firstReplayTime
+    ));
+    return overlap === -1 ? previous : previous.slice(0, overlap);
 }
 
 // --- HOOKS ---
@@ -166,11 +269,17 @@ export default function App() {
     const [isValidating, setIsValidating] = useState(false);
     const [hasConnectedOnce, setHasConnectedOnce] = useState(false);
     const serviceStartedAt = useRef<number | null>(null);
+    const captionSequence = useRef<number | null>(null);
     const serviceWasActive = useRef(false);
     const serviceWasLive = useRef(false);
 
     const [draftTextOrig, setDraftTextOrig] = useState('');
-    const [spans, setSpans] = useState<TextSpan[]>([]);
+    const [transcript, setTranscript] = useState<CaptionTranscript>({
+        spans: [],
+        sessionStartedAt: null,
+        captionSequence: null,
+    });
+    const { spans } = transcript;
     const [draftTextEn, setDraftTextEn] = useState('');
     const [selectedSpanId, setSelectedSpanId] = useState<string | null>(null);
     const [followingLive, setFollowingLive] = useState(true);
@@ -227,12 +336,6 @@ export default function App() {
         return () => synth.removeEventListener('voiceschanged', loadVoices);
     }, [speechAvailable]);
 
-    useEffect(() => {
-        if (!isTtsEnabled || !sessionToken) {
-            window.speechSynthesis?.cancel();
-        }
-    }, [isTtsEnabled, sessionToken]);
-
     // TTS REF PATTERN (Lesson #9):
     // These refs mirror the TTS state variables. The WebSocket onmessage handler
     // reads from the ref instead of the state closure, so changing TTS settings
@@ -255,11 +358,47 @@ export default function App() {
     }, [isTtsEnabled, ttsVolume, selectedVoiceURI, voices]);
 
     const ttsBufferRef = useRef('');
+    const currentSpeech = useRef<SpeechSynthesisUtterance | null>(null);
+    const latestWaitingSpeech = useRef('');
 
     const stopReadingCaptions = useCallback(() => {
         ttsBufferRef.current = '';
+        latestWaitingSpeech.current = '';
+        currentSpeech.current = null;
         window.speechSynthesis?.cancel();
     }, []);
+
+    useEffect(() => {
+        if (!isTtsEnabled || !sessionToken) stopReadingCaptions();
+    }, [isTtsEnabled, sessionToken, stopReadingCaptions]);
+
+    const readLatestCaption = useCallback(function speakLatest(text: string) {
+        const settings = ttsSettingsRef.current;
+        if (!speechAvailable || !settings.enabled || !text) return;
+        if (currentSpeech.current) {
+            // Let the current sentence finish, but keep only the newest one waiting.
+            latestWaitingSpeech.current = text;
+            return;
+        }
+
+        const utterance = new SpeechSynthesisUtterance(text);
+        utterance.lang = 'en';
+        utterance.volume = settings.volume;
+        const voice = settings.voices.find(item => item.voiceURI === settings.voiceURI);
+        if (voice) utterance.voice = voice;
+
+        const advance = () => {
+            if (currentSpeech.current !== utterance) return;
+            currentSpeech.current = null;
+            const latest = latestWaitingSpeech.current;
+            latestWaitingSpeech.current = '';
+            speakLatest(latest);
+        };
+        utterance.onend = advance;
+        utterance.onerror = advance;
+        currentSpeech.current = utterance;
+        window.speechSynthesis.speak(utterance);
+    }, [speechAvailable]);
 
     const scrollRefEn = useRef<HTMLDivElement>(null);
     const scrollRefOrig = useRef<HTMLDivElement>(null);
@@ -357,42 +496,6 @@ export default function App() {
 
     const hasLoadedFromStorageRef = useRef(false);
 
-    const restoreSavedCaptions = useCallback((nextService: number | null | undefined) => {
-        if (hasLoadedFromStorageRef.current) return;
-        hasLoadedFromStorageRef.current = true;
-
-        const saved = localStorage.getItem(STORAGE_KEY);
-        if (saved) {
-            try {
-                const { expiry, lastSaved, sessionStartedAt, spans: savedSpans } = JSON.parse(saved);
-                if (Date.now() < expiry && (nextService === undefined || (nextService !== null && sessionStartedAt === nextService))) {
-                    if (typeof sessionStartedAt === 'number') serviceStartedAt.current = sessionStartedAt;
-                    const filteredSpans = savedSpans.filter((s: TextSpan) => !s.isSystemMessage);
-
-                    if (filteredSpans.length > 0) {
-                        const savedDate = new Date(lastSaved || Date.now());
-                        const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-                        const dateStr = `${savedDate.getDate()} ${months[savedDate.getMonth()]} ${savedDate.getFullYear()}`;
-                        const timeStr = `${String(savedDate.getHours()).padStart(2, '0')}:${String(savedDate.getMinutes()).padStart(2, '0')}`;
-
-                        const indicatorSpan: TextSpan = {
-                            id: `system-${Date.now()}`,
-                            orig: `Earlier captions saved ${dateStr} at ${timeStr}`,
-                            en: `Earlier captions saved ${dateStr} at ${timeStr}`,
-                            isSystemMessage: true
-                        };
-                        setSpans([...filteredSpans, indicatorSpan]);
-                    }
-                } else {
-                    localStorage.removeItem(STORAGE_KEY);
-                }
-            } catch (e) {
-                console.error("Failed to parse saved transcription", e);
-                localStorage.removeItem(STORAGE_KEY);
-            }
-        }
-    }, []);
-
     // Save to localStorage on change
     useEffect(() => {
         if (spans.length === 0) return;
@@ -403,7 +506,8 @@ export default function App() {
         const data = {
             expiry: Date.now() + EXPIRY_MS,
             lastSaved: Date.now(),
-            sessionStartedAt: serviceStartedAt.current,
+            sessionStartedAt: transcript.sessionStartedAt,
+            captionSequence: transcript.captionSequence,
             spans: realSpans
         };
         try {
@@ -411,10 +515,7 @@ export default function App() {
         } catch {
             // Captions remain available on screen if local storage is full.
         }
-    }, [spans]);
-
-
-
+    }, [spans, transcript.sessionStartedAt, transcript.captionSequence]);
     const { requestWakeLock, releaseWakeLock } = useWakeLock();
 
     useEffect(() => {
@@ -427,26 +528,43 @@ export default function App() {
         const wsHost = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const wsUrl = `${wsHost}//${window.location.host}/ws/listen`;
         const ws = new WebSocket(wsUrl);
+        const saved = hasLoadedFromStorageRef.current ? null : readSavedTranscript();
         let reconnectTimeout: number | undefined;
         let socketConfirmed = false;
+        let receivedHistory = false;
 
         ws.onopen = () => {
-            ws.send(JSON.stringify({ token: sessionToken, is_admin: false }));
+            ws.send(JSON.stringify({
+                token: sessionToken,
+                is_admin: false,
+                caption_history: true,
+                caption_history_session: saved?.sessionStartedAt ?? serviceStartedAt.current,
+                caption_history_after: saved?.captionSequence ?? captionSequence.current,
+            }));
         };
 
         ws.onmessage = (event) => {
 
             try {
                 const payload: StreamPayload = JSON.parse(event.data);
+                const sequence = getCaptionSequence(payload.caption_sequence);
 
                 // Handle server-push status updates
                 if (payload.type === 'status') {
                     const activated = payload.soniox_activated === true;
                     const connected = payload.soniox_connected === true;
                     const nextService = payload.session_started_at;
-                    restoreSavedCaptions(nextService);
+                    if (!hasLoadedFromStorageRef.current) {
+                        hasLoadedFromStorageRef.current = true;
+                        if (saved && (nextService === undefined || (nextService !== null && saved.sessionStartedAt === nextService))) {
+                            serviceStartedAt.current = saved.sessionStartedAt;
+                            captionSequence.current = saved.captionSequence;
+                            setTranscript(restoreLegacyDivider(saved));
+                        }
+                    }
                     if (nextService !== undefined && nextService !== serviceStartedAt.current) {
-                        setSpans([]);
+                        captionSequence.current = null;
+                        setTranscript({ spans: [], sessionStartedAt: nextService, captionSequence: null });
                         setSelectedSpanId(null);
                         localStorage.removeItem(STORAGE_KEY);
                         serviceStartedAt.current = nextService;
@@ -474,11 +592,22 @@ export default function App() {
 
                     serviceWasActive.current = activated;
                     if (nextState === 'live') serviceWasLive.current = true;
-                    if (nextState === 'reconnecting' && serviceWasLive.current) {
-                        setSpans(previous => appendCaptions(previous, [captionBoundary()]));
+                    const advancesCursor = sequence !== null && (captionSequence.current === null || sequence > captionSequence.current);
+                    const closesLegacyCaption = sequence === null && captionSequence.current === null
+                        && nextState === 'reconnecting' && serviceWasLive.current;
+                    if (advancesCursor || closesLegacyCaption) {
+                        if (advancesCursor) captionSequence.current = sequence;
+                        setTranscript(previous => ({
+                            ...previous,
+                            spans: nextState === 'ended' || nextState === 'reconnecting'
+                                ? appendCaptions(previous.spans, [captionBoundary()])
+                                : previous.spans,
+                            captionSequence: advancesCursor ? sequence : previous.captionSequence,
+                        }));
                     }
                     if (!activated) serviceWasLive.current = false;
                     if (nextState !== 'live') {
+                        if (nextState === 'ended' && advancesCursor) readLatestCaption(ttsBufferRef.current.trim());
                         setDraftTextEn('');
                         setDraftTextOrig('');
                         ttsBufferRef.current = '';
@@ -492,71 +621,59 @@ export default function App() {
                     return;
                 }
 
-                if (socketConfirmed && Array.isArray(payload.tokens)) {
-                    const incomingSpans: TextSpan[] = [];
-                    let draftOrig = '';
-                    let draftEn = '';
-                    let finalized: TextSpan | undefined;
+                if (!socketConfirmed || !Array.isArray(payload.tokens)) return;
 
-                    const flushFinal = () => {
-                        if (finalized) incomingSpans.push(finalized);
-                        finalized = undefined;
-                    };
+                if (payload.type === 'caption_history') {
+                    if (receivedHistory || sequence === null || payload.session_started_at !== serviceStartedAt.current) return;
+                    const previousSequence = captionSequence.current;
+                    receivedHistory = true;
+                    captionSequence.current = sequence;
 
-                    for (const token of payload.tokens) {
-                        if (token.text === '<end>' || token.text === '<fin>') {
-                            if (token.is_final) {
-                                flushFinal();
-                                incomingSpans.push(captionBoundary());
-                                const tts = ttsSettingsRef.current;
-                                const text = ttsBufferRef.current.trim();
-                                if (tts.enabled && text && speechAvailable) {
-                                    const utterance = new SpeechSynthesisUtterance(text);
-                                    utterance.lang = 'en';
-                                    utterance.volume = tts.volume;
-                                    const voice = tts.voices.find(v => v.voiceURI === tts.voiceURI);
-                                    if (voice) utterance.voice = voice;
-                                    window.speechSynthesis.speak(utterance);
-                                }
-                                ttsBufferRef.current = '';
-                            }
-                            continue;
-                        }
+                    // History is visual only. Reading it aloud would delay the live speech.
+                    const history = parseCaptionTokens(payload.tokens.filter(token => token.is_final)).spans;
+                    setTranscript(previous => {
+                        const fullReplay = previousSequence === null || sequence < previousSequence;
+                        const earlier = fullReplay ? keepEarlierCaptions(previous.spans, history) : previous.spans;
+                        const additions = fullReplay || payload.discontinuity
+                            ? [captionBoundary(), ...history]
+                            : history;
+                        return {
+                            ...previous,
+                            captionSequence: sequence,
+                            spans: additions.length ? appendCaptions(earlier, additions) : earlier,
+                        };
+                    });
+                    if (history.length > 0 && !shouldAutoScrollRef.current) setShowMoreBelow(true);
+                    return;
+                }
 
-                        const isTranslation = token.translation_status === 'translation' || token.translation_status === 'none';
-                        const isOriginal = token.translation_status !== 'translation';
-
-                        if (token.is_final) {
-                            finalized ??= { id: generateId(), en: '', orig: '' };
-                            if (isTranslation) {
-                                finalized.en += token.text;
-                                if (ttsSettingsRef.current.enabled) ttsBufferRef.current += token.text;
-                            }
-                            if (isOriginal) finalized.orig += token.text;
-                            if (token.start_ms != null) {
-                                finalized.start_ms = Math.min(finalized.start_ms ?? token.start_ms, token.start_ms);
-                            }
-                            if (token.end_ms != null) {
-                                finalized.end_ms = Math.max(finalized.end_ms ?? token.end_ms, token.end_ms);
-                            }
+                if (sequence !== null && captionSequence.current !== null && sequence <= captionSequence.current) return;
+                const captions = parseCaptionTokens(payload.tokens);
+                if (ttsSettingsRef.current.enabled && speechAvailable) {
+                    for (const span of captions.spans) {
+                        if (span.isLineBreak) {
+                            readLatestCaption(ttsBufferRef.current.trim());
+                            ttsBufferRef.current = '';
                         } else {
-                            if (isTranslation) draftEn += token.text;
-                            if (isOriginal) draftOrig += token.text;
+                            ttsBufferRef.current += span.en;
                         }
                     }
+                }
+                if (sequence !== null) captionSequence.current = sequence;
+                if (captions.spans.length > 0 || sequence !== null) {
+                    setTranscript(previous => ({
+                        ...previous,
+                        spans: captions.spans.length > 0 ? appendCaptions(previous.spans, captions.spans) : previous.spans,
+                        captionSequence: sequence ?? previous.captionSequence,
+                    }));
+                }
+                setDraftTextEn(captions.draftEn);
+                setDraftTextOrig(captions.draftOrig);
 
-                    // Speech and translation are independent token streams within one utterance.
-                    // WebSocket packet boundaries do not tell us where an excerpt ends.
-                    flushFinal();
-                    if (incomingSpans.length > 0) setSpans(previous => appendCaptions(previous, incomingSpans));
-                    setDraftTextEn(draftEn);
-                    setDraftTextOrig(draftOrig);
-
-                    if (shouldAutoScrollRef.current) {
-                        setShowMoreBelow(false);
-                    } else if (draftEn || draftOrig || incomingSpans.length > 0) {
-                        setShowMoreBelow(true);
-                    }
+                if (shouldAutoScrollRef.current) {
+                    setShowMoreBelow(false);
+                } else if (captions.draftEn || captions.draftOrig || captions.spans.length > 0) {
+                    setShowMoreBelow(true);
                 }
             } catch (err) {
                 console.error("Failed to parse token payload", err);
@@ -573,12 +690,18 @@ export default function App() {
             setDraftTextEn('');
             setDraftTextOrig('');
             stopReadingCaptions();
-            if (serviceWasLive.current) setSpans(previous => appendCaptions(previous, [captionBoundary()]));
+            if (serviceWasLive.current && captionSequence.current === null) {
+                setTranscript(previous => ({
+                    ...previous,
+                    spans: appendCaptions(previous.spans, [captionBoundary()]),
+                }));
+            }
             if (event.code === 1008) {
                 setSelectedSpanId(null);
                 setIsTtsEnabled(false);
                 setIsDisplayMenuOpen(false);
                 setHasConnectedOnce(false);
+                followLatest();
                 setErrorMsg('This passphrase changed. Ask the church team for the current one.');
                 setSessionToken(null);
             } else {
@@ -601,8 +724,9 @@ export default function App() {
             ws.close();
             window.clearTimeout(reconnectTimeout);
             releaseWakeLock();
+            stopReadingCaptions();
         };
-    }, [sessionToken, reconnectTrigger, requestWakeLock, releaseWakeLock, followLatest, restoreSavedCaptions, stopReadingCaptions, speechAvailable]);
+    }, [sessionToken, reconnectTrigger, requestWakeLock, releaseWakeLock, followLatest, stopReadingCaptions, readLatestCaption, speechAvailable]);
 
     // Pre-validate token via HTTP before attempting WebSocket connection
     const validateToken = async (token: string) => {

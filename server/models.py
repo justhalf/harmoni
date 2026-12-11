@@ -8,13 +8,15 @@ Key design decisions:
   admin dashboards, and admin audio visualizers. Each pool has independent
   lifecycle management with dead-connection cleanup on every broadcast.
 """
-from pydantic import BaseModel, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr
 from typing import Literal, Optional, List, Set, Dict, Union
 from fastapi import WebSocket
 from dataclasses import dataclass
+import asyncio
 import hashlib
 import os
 import logging
+from caption_history import CaptionHistory
 from recording import AudioRecording
 
 def get_jwt_secret() -> str:
@@ -38,6 +40,15 @@ class CaptionStatus(BaseModel):
     soniox_connected: bool
     caption_state: CaptionState
     session_started_at: Optional[float]
+
+
+class CaptionSubscription(BaseModel):
+    token: str
+    is_admin: bool = False
+    caption_history: bool = False
+    caption_history_session: float | None = None
+    caption_history_after: int | None = Field(default=None, ge=0)
+
 
 class ActiveSession(BaseModel):
     """Mutable singleton holding all server-side session state.
@@ -120,6 +131,34 @@ class ConnectionManager:
         self.active_connections = set()
         self.admin_connections = set()
         self.admin_viz_connections = set()
+        self._caption_stream_lock = asyncio.Lock()
+        self._caption_history = CaptionHistory()
+
+    async def connect_caption_stream(
+        self,
+        websocket: WebSocket,
+        session: ActiveSession,
+        subscription: CaptionSubscription,
+    ) -> bool:
+        # Publish the starting snapshot and then enroll the socket under the same
+        # lock as live broadcast, so no packets can slip between those steps.
+        async with self._caption_stream_lock:
+            if not subscription.token or subscription.token != session.admin_token:
+                await websocket.close(code=1008, reason="Invalid session token.")
+                return False
+            status = session.caption_status_message()
+            history = None
+            if subscription.caption_history and not subscription.is_admin:
+                history = self._caption_history.snapshot(
+                    status["session_started_at"],
+                    subscription.caption_history_session,
+                    subscription.caption_history_after,
+                )
+            await websocket.send_json(status)
+            if history is not None:
+                await websocket.send_json(history)
+            await self.connect(websocket, subscription.is_admin)
+            return True
 
     async def _broadcast_health_to_admins(self):
         message = {
@@ -152,7 +191,6 @@ class ConnectionManager:
             self.active_connections.remove(websocket)
             logger.info(f"Client disconnected. Total clients: {len(self.active_connections)}")
             
-        import asyncio
         try:
             loop = asyncio.get_running_loop()
             loop.create_task(self._broadcast_health_to_admins())
@@ -184,29 +222,15 @@ class ConnectionManager:
         logger.info(f"Kicked {len(dead_connections)} clients. Active clients: {len(self.active_connections)}")
 
     async def broadcast(self, message: dict):
-        """Fan-out a JSON message to all connected clients and admins.
-        
-        Dead connections (broken pipes, network drops) are silently collected
-        and removed AFTER the broadcast loop completes. This avoids mutating
-        the set during iteration.
-        """
-        dead_connections = set()
-        dead_admins = set()
-        
-        for connection in tuple(self.active_connections):
-            try:
-                await connection.send_json(message)
-            except Exception:
-                dead_connections.add(connection)
-                
-        for connection in tuple(self.admin_connections):
-            try:
-                await connection.send_json(message)
-            except Exception:
-                dead_admins.add(connection)
-                
-        self.active_connections.difference_update(dead_connections)
-        self.admin_connections.difference_update(dead_admins)
+        """Send a JSON event to a stable snapshot of live caption sockets."""
+        async with self._caption_stream_lock:
+            message = self._caption_history.observe(message)
+            for connections in (self.active_connections, self.admin_connections):
+                for connection in tuple(connections):
+                    try:
+                        await connection.send_json(message)
+                    except Exception:
+                        connections.discard(connection)
 
     async def broadcast_audio(self, chunk: bytes):
         """Fan-out binary audio PCM chunk to all admin dashboard visualizers."""

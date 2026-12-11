@@ -17,9 +17,10 @@ from contextlib import asynccontextmanager
 from fastapi.middleware.cors import CORSMiddleware
 import asyncio
 import time
-from models import ConnectionManager, ActiveSession
+from models import ActiveSession, CaptionSubscription, ConnectionManager
 from audio_ingest import RATE, audio_ingest_task
 from audio_samples import AUDIO_SAMPLES_DIR, list_audio_samples, open_audio_sample
+from rehearsal import RehearsalRequest, run_private_rehearsal, stop_rehearsal_for_live_start
 from soniox_client import soniox_translation_task
 from pydantic import BaseModel
 import os
@@ -140,48 +141,27 @@ if AUDIO_SAMPLES_DIR.is_dir():
     app.mount("/audio_samples", StaticFiles(directory=AUDIO_SAMPLES_DIR), name="audio_samples")
 
 @app.websocket("/ws/listen")
-async def websocket_endpoint(websocket: WebSocket):
-    """Public WebSocket endpoint for streaming translation tokens.
-    
-    Auth flow:
-    1. Client connects and sends a JSON message with {token, is_admin} within 5 seconds.
-    2. Token is validated against session_state.admin_token (the public passphrase).
-    3. On success, the connection is registered and receives an initial status push.
-    4. On failure, close with code 1008 (Policy Violation) to suppress client reconnect.
-    
-    The connection then stays open indefinitely, receiving broadcast messages from
-    soniox_translation_task. The receive_text() loop exists solely to detect disconnects.
-    """
+async def websocket_endpoint(websocket: WebSocket) -> None:
+    """Authenticate an audience socket and deliver its snapshot before live packets."""
     await websocket.accept()
     try:
         auth_data = await asyncio.wait_for(websocket.receive_json(), timeout=5.0)
+        subscription = CaptionSubscription.model_validate(auth_data)
     except Exception:
         await websocket.close(code=1008, reason="Authentication timeout or invalid format")
         return
-        
-    token = auth_data.get("token")
-    is_admin = auth_data.get("is_admin", False)
 
-    if not token or token != session_state.admin_token:
-        await websocket.close(code=1008, reason="Invalid session token.")
-        return
-
-    await manager.connect(websocket, is_admin)
-
-    # Push initial status so the client immediately knows whether Soniox is active.
-    # This prevents the client from showing "Stand By" briefly before the first
-    # broadcast arrives.
+    connected = False
     try:
-        await websocket.send_json(session_state.caption_status_message())
-    except Exception:
-        pass
-
-    try:
-        while True:
-            # Keep connection alive; this loop only serves to detect disconnects.
-            data = await websocket.receive_text()
+        connected = await manager.connect_caption_stream(websocket, session_state, subscription)
+        if connected:
+            while True:
+                await websocket.receive_text()
     except WebSocketDisconnect:
-        manager.disconnect(websocket, is_admin)
+        pass
+    finally:
+        if connected:
+            manager.disconnect(websocket, subscription.is_admin)
 
 class TokenVerifyReq(BaseModel):
     token: str
@@ -339,6 +319,7 @@ async def toggle_session(req: SessionToggleReq):
         session_state.session_start_ts = time.time()
         
         await manager.broadcast(session_state.caption_status_message())
+        await stop_rehearsal_for_live_start()
         start_soniox_task()
         return {"status": "started", "session_name": session_state.current_session_name}
         
@@ -539,6 +520,26 @@ async def update_audio_device(req: AudioDeviceUpdateReq):
         "active_channels": session_state.audio_device_channels
     }
     
+@app.websocket("/ws/admin/rehearsal")
+async def admin_rehearsal(websocket: WebSocket) -> None:
+    await websocket.accept()
+    try:
+        auth_data = await asyncio.wait_for(websocket.receive_json(), timeout=5.0)
+        request = RehearsalRequest.model_validate(auth_data)
+        await verify_admin(f"Bearer {request.token}")
+    except WebSocketDisconnect:
+        return
+    except Exception:
+        await websocket.close(code=1008)
+        return
+
+    await run_private_rehearsal(
+        websocket,
+        request.filename,
+        live_connecting=session_state.soniox_activated and not session_state.soniox_connected,
+    )
+
+
 @app.websocket("/ws/admin/audio")
 async def admin_audio_viz(websocket: WebSocket):
     await websocket.accept()

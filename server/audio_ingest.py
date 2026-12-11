@@ -22,7 +22,7 @@ import numpy as np
 import pyaudio
 import soxr
 
-from audio_samples import AudioSample, open_audio_sample
+from audio_samples import AudioSample, as_pcm16, open_audio_sample
 from models import ActiveSession
 
 
@@ -31,20 +31,6 @@ logger = logging.getLogger("harmoni")
 CHUNK = 1024
 FORMAT = pyaudio.paInt16
 RATE = 16000
-
-
-def _as_pcm16(raw_frames: bytes, sample_width: int) -> bytes:
-    """Match Soniox's s16le input format while keeping the source rate and channels."""
-    if sample_width == 1:
-        samples = np.frombuffer(raw_frames, dtype=np.uint8).astype("<i2")
-        return ((samples - 128) * 256).tobytes()
-    if sample_width == 3:
-        samples = np.frombuffer(raw_frames, dtype=np.uint8).reshape(-1, 3)
-        return samples[:, 1:].tobytes()
-    if sample_width == 4:
-        samples = np.frombuffer(raw_frames, dtype="<i4")
-        return (samples >> 16).astype("<i2").tobytes()
-    return raw_frames
 
 
 def _resample_for_viz(data: bytes, channels: int, sample_rate: int) -> bytes:
@@ -108,7 +94,7 @@ async def audio_ingest_task(
                     source_data = audio.readframes(CHUNK)
                 if not source_data:
                     raise ValueError("The audio sample contains no frames.")
-                data = _as_pcm16(source_data, sample_width)
+                data = as_pcm16(source_data, sample_width)
                 if rate != RATE or channels > 1:
                     visualization = await asyncio.to_thread(_resample_for_viz, data, channels, rate)
                 else:

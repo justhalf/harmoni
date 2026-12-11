@@ -1,8 +1,8 @@
 /**
  * LiveTranscription.tsx — Real-time dual-panel translation viewer for the admin dashboard.
  *
- * Connects to the server via WebSocket (/ws/listen with is_admin=true) and displays
- * synchronized Original + English text panels with live streaming updates.
+ * Displays synchronized Indonesian and English captions for a live service
+ * or a private rehearsal.
  *
  * Key design decisions:
  * - createPortal for popover: The outer container uses backdrop-blur-xl which creates
@@ -17,7 +17,7 @@
  * - mousedown dismiss: Uses document-level mousedown (not click) to dismiss the
  *   popover before React's synthetic click phase, ensuring instant response.
  */
-import { useState, useEffect, useLayoutEffect, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef, useId } from 'react';
 import { createPortal } from 'react-dom';
 import { generateSrt, readCaptionBatch, selectSrtSpans } from './captionStream';
 import type { CaptionSpan as TextSpan, CaptionToken } from './captionStream';
@@ -35,32 +35,57 @@ export interface BroadcastEvent {
     active_admins?: number;
     audio_device_index?: number | string | null;
     audio_device_channels?: number;
+    detail?: string;
 }
 
-interface LiveTranscriptionProps {
-    sessionToken: string;
-    onEvent?: (payload: BroadcastEvent) => void;
+interface RehearsalPreview {
+    request: { token: string; filename: string } | null;
+    stopping: boolean;
+    onClose: () => void;
 }
+
+type LiveTranscriptionProps =
+    | { sessionToken: string; onEvent?: (payload: BroadcastEvent) => void; visible?: boolean; rehearsal?: never }
+    | { rehearsal: RehearsalPreview; sessionToken?: never; onEvent?: never; visible?: never };
 
 type FontSize = 'small' | 'regular' | 'large';
 
-export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscriptionProps) {
+const savedFontSize = (): FontSize => {
+    const saved = localStorage.getItem('adminFontSize');
+    return saved === 'small' || saved === 'large' ? saved : 'regular';
+};
+const savedDarkMode = () => localStorage.getItem('adminDarkMode') !== 'false';
+
+export default function LiveTranscription({ sessionToken, onEvent, rehearsal, visible = true }: LiveTranscriptionProps) {
     const [connectionState, setConnectionState] = useState<'idle' | 'connecting' | 'connected' | 'error'>('idle');
     const [hasConnectedOnce, setHasConnectedOnce] = useState(false);
     const [captionState, setCaptionState] = useState<CaptionState>('standby');
     const [errorMsg, setErrorMsg] = useState<string>('');
+    const previewId = useId();
+    const isRehearsal = rehearsal !== undefined;
+    const rehearsalFilename = rehearsal?.request?.filename;
+    const rehearsalToken = rehearsal?.request?.token;
+    const rehearsalStopping = rehearsal?.stopping;
+    const socketRef = useRef<WebSocket | null>(null);
+    const stopBeforeOpenRef = useRef(false);
+    const callbacksRef = useRef({ onEvent, onRehearsalClose: rehearsal?.onClose });
+    useLayoutEffect(() => {
+        callbacksRef.current = { onEvent, onRehearsalClose: rehearsal?.onClose };
+    }, [onEvent, rehearsal?.onClose]);
 
     // Display Settings Menu State
     const [isDisplayMenuOpen, setIsDisplayMenuOpen] = useState(false);
-    const [fontSize, setFontSize] = useState<FontSize>(() => {
-        return (localStorage.getItem('adminFontSize') as FontSize) || 'regular';
-    });
+    const [fontSize, setFontSize] = useState(savedFontSize);
 
-    // Admin uses dark mode by default, but we can allow toggling it back to light/slate
-    const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
-        const saved = localStorage.getItem('adminDarkMode');
-        return saved ? JSON.parse(saved) : true;
-    });
+    const [isDarkMode, setIsDarkMode] = useState(savedDarkMode);
+
+    useEffect(() => {
+        // The live preview stays mounted during rehearsal. Reapply preferences
+        // made in rehearsal when switching back to it.
+        if (!visible) return;
+        setFontSize(savedFontSize());
+        setIsDarkMode(savedDarkMode());
+    }, [visible]);
 
     useEffect(() => {
         localStorage.setItem('adminFontSize', fontSize);
@@ -134,7 +159,8 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
         const a = document.createElement('a');
         a.href = url;
         const datestring = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-        a.download = `GPBB_Transcription_${lang}_${datestring}.srt`;
+        const prefix = isRehearsal ? 'GPBB_Rehearsal' : 'GPBB_Transcription';
+        a.download = `${prefix}_${lang}_${datestring}.srt`;
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
@@ -251,7 +277,7 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
 
     // Initial load from localStorage - only runs ONCE when refs are ready
     useEffect(() => {
-        if (!scrollRefEn.current) return;
+        if (isRehearsal || !scrollRefEn.current) return;
         if (hasLoadedFromStorageRef.current) return; // Only do this once
         hasLoadedFromStorageRef.current = true;
 
@@ -284,11 +310,11 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
                 localStorage.removeItem(STORAGE_KEY);
             }
         }
-    }, [sessionToken]);
+    }, [sessionToken, isRehearsal]);
 
     // Save to localStorage on change
     useEffect(() => {
-        if (spans.length === 0) return;
+        if (isRehearsal || spans.length === 0) return;
         // Don't save if it's only the system message
         const realSpans = spans.filter(s => !s.isSystemMessage);
         if (realSpans.length === 0) return;
@@ -299,29 +325,35 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
             spans: realSpans
         };
         localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-    }, [spans]);
+    }, [spans, isRehearsal]);
     const [reconnectTrigger, setReconnectTrigger] = useState(0);
     const reconnectTimeoutRef = useRef<number | null>(null);
 
 
 
     useLayoutEffect(() => {
-        if (shouldAutoScrollRef.current) {
+        if (visible && shouldAutoScrollRef.current) {
             scrollToBottom();
             updatePopoverPosition();
         }
-    }, [spans, draftTextEn, draftTextOrig, fontSize]);
+    }, [spans, draftTextEn, draftTextOrig, fontSize, visible]);
 
     useEffect(() => {
-        if (!sessionToken) return;
+        const auth = isRehearsal
+            ? rehearsalToken && rehearsalFilename && { token: rehearsalToken, filename: rehearsalFilename }
+            : sessionToken && { token: sessionToken, is_admin: true };
+        if (!auth) return;
 
         setConnectionState('connecting');
         const wsHost = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const wsUrl = `${wsHost}//${window.location.host}/ws/listen`;
+        const endpoint = isRehearsal ? '/ws/admin/rehearsal' : '/ws/listen';
+        const wsUrl = `${wsHost}//${window.location.host}${endpoint}`;
         const ws = new WebSocket(wsUrl);
+        socketRef.current = ws;
+        let receivedRehearsalEnd = false;
 
         ws.onopen = () => {
-            ws.send(JSON.stringify({ token: sessionToken, is_admin: true }));
+            ws.send(JSON.stringify(auth));
             setErrorMsg('');
         };
 
@@ -334,7 +366,14 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
         ws.onmessage = (event) => {
             try {
                 const payload: BroadcastEvent = JSON.parse(event.data);
-                onEvent?.(payload);
+                callbacksRef.current.onEvent?.(payload);
+
+                if (isRehearsal && payload.type === 'error') {
+                    receivedRehearsalEnd = true;
+                    clearPending();
+                    setErrorMsg(payload.detail || 'The rehearsal could not continue.');
+                    return;
+                }
 
                 if (payload.type === 'status') {
                     setConnectionState('connected');
@@ -342,6 +381,7 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
                     const fallbackState = payload.soniox_activated ? (payload.soniox_connected ? 'live' : 'starting') : 'standby';
                     const nextState = payload.caption_state ?? fallbackState;
                     setCaptionState(nextState);
+                    if (isRehearsal && nextState === 'ended') receivedRehearsalEnd = true;
 
                     const nextSession = payload.session_started_at;
                     if (typeof nextSession === 'number' && nextSession !== sessionStartedAtRef.current) {
@@ -386,8 +426,20 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
         };
 
         ws.onclose = (event) => {
-            setConnectionState('error');
             clearPending();
+            if (isRehearsal) {
+                callbacksRef.current.onRehearsalClose?.();
+                if (event.code === 1008) {
+                    setErrorMsg('Rehearsal access expired. Start again to refresh your admin access.');
+                } else if (stopBeforeOpenRef.current) {
+                    setConnectionState('connected');
+                    setCaptionState('ended');
+                } else if (!receivedRehearsalEnd) {
+                    setErrorMsg('Rehearsal interrupted. Start again to play the sample from the beginning.');
+                }
+                return;
+            }
+            setConnectionState('error');
             if (event.code === 1008) {
                 setErrorMsg('Preview access expired.');
             } else {
@@ -409,21 +461,35 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
             ws.onclose = null;
             ws.onerror = null;
             ws.close();
+            socketRef.current = null;
             if (reconnectTimeoutRef.current) {
                 clearTimeout(reconnectTimeoutRef.current);
             }
         };
-    }, [sessionToken, reconnectTrigger]);
+    }, [sessionToken, reconnectTrigger, isRehearsal, rehearsalFilename, rehearsalToken]);
 
+    useEffect(() => {
+        if (!rehearsalStopping || !socketRef.current) return;
+        const socket = socketRef.current;
+        if (socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ type: 'stop' }));
+        } else if (socket.readyState === WebSocket.CONNECTING) {
+            stopBeforeOpenRef.current = true;
+            socket.close();
+        }
+    }, [rehearsalStopping]);
+
+    const liveLabels: Record<CaptionState, string> = {
+        live: 'Live', starting: 'Starting', reconnecting: 'Reconnecting', ended: 'Ended', standby: 'Standby',
+    };
+    const rehearsalLabels: Record<CaptionState, string> = {
+        live: 'Playing sample', starting: 'Starting rehearsal', reconnecting: 'Reconnecting rehearsal',
+        ended: 'Rehearsal ended', standby: 'Ready to rehearse',
+    };
     const previewStatus = errorMsg || (connectionState === 'connected'
-        ? {
-            live: 'Live',
-            starting: 'Starting',
-            reconnecting: 'Reconnecting',
-            ended: 'Ended',
-            standby: 'Standby',
-        }[captionState]
-        : hasConnectedOnce ? 'Preview reconnecting' : sessionToken ? 'Opening preview' : 'Preview unavailable');
+        ? (isRehearsal ? rehearsalLabels : liveLabels)[captionState]
+        : isRehearsal ? (rehearsalFilename ? 'Opening rehearsal' : 'Ready to rehearse')
+            : hasConnectedOnce ? 'Preview reconnecting' : sessionToken ? 'Opening preview' : 'Preview unavailable');
     const previewLive = connectionState === 'connected' && captionState === 'live';
     const controlClass = `min-h-11 rounded-lg border px-3 text-sm font-semibold transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 ${isDarkMode
         ? 'border-harmoni-border text-harmoni-ivory hover:bg-white/10 focus-visible:outline-harmoni-gold'
@@ -431,7 +497,7 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
 
     const clearPreview = () => {
         if (!window.confirm('Clear the caption preview on this device?')) return;
-        localStorage.removeItem(STORAGE_KEY);
+        if (!isRehearsal) localStorage.removeItem(STORAGE_KEY);
         setSpans([]);
         setDraftTextEn('');
         setDraftTextOrig('');
@@ -445,15 +511,15 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
 
     return (
         <section
-            aria-labelledby="caption-preview-heading"
+            aria-labelledby={previewId}
             className={`flex h-[min(43rem,calc(100dvh-2rem))] min-h-[30rem] min-w-0 flex-col rounded-2xl border p-4 sm:min-h-[34rem] sm:p-5 ${isDarkMode
                 ? 'border-harmoni-border bg-harmoni-surface text-harmoni-ivory'
                 : 'border-slate-300 bg-slate-50 text-slate-900'}`}
         >
             <div className={`mb-4 flex shrink-0 items-start justify-between gap-2 border-b pb-3 ${isDarkMode ? 'border-harmoni-border' : 'border-slate-300'}`}>
                 <div className="min-w-0">
-                    <h2 id="caption-preview-heading" className="font-serif text-2xl">Caption preview</h2>
-                    <p className={`mt-1 text-xs font-semibold ${previewLive
+                    <h2 id={previewId} className="font-serif text-2xl">{isRehearsal ? 'Rehearsal captions' : 'Caption preview'}</h2>
+                    <p role={isRehearsal ? (errorMsg ? 'alert' : 'status') : undefined} className={`mt-1 text-xs font-semibold ${previewLive && !errorMsg
                         ? (isDarkMode ? 'text-harmoni-live' : 'text-emerald-700')
                         : (isDarkMode ? 'text-harmoni-muted' : 'text-slate-600')}`}>
                         {previewStatus}
@@ -472,7 +538,7 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
                     <button
                         type="button"
                         onClick={() => setIsDisplayMenuOpen(!isDisplayMenuOpen)}
-                        aria-controls={isDisplayMenuOpen ? 'caption-preview-options' : undefined}
+                        aria-controls={isDisplayMenuOpen ? `${previewId}-options` : undefined}
                         aria-expanded={isDisplayMenuOpen}
                         className={controlClass}
                     >
@@ -480,7 +546,7 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
                     </button>
                     {isDisplayMenuOpen && (
                         <div
-                            id="caption-preview-options"
+                            id={`${previewId}-options`}
                             className={`absolute right-0 top-full z-50 mt-2 w-[min(17rem,calc(100vw-4rem))] space-y-3 rounded-xl border p-3 shadow-lg ${isDarkMode
                                 ? 'border-harmoni-border bg-harmoni-inset'
                                 : 'border-slate-300 bg-white'}`}
@@ -766,7 +832,7 @@ export default function LiveTranscription({ sessionToken, onEvent }: LiveTranscr
 
             {/* Fixed Overlay Popover */}
             {(function renderPopover() {
-                if (!activePopover || !popoverRect) return null;
+                if (!visible || !activePopover || !popoverRect) return null;
 
                 const rect = popoverRect;
                 const { orig } = activePopover;

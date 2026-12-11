@@ -15,6 +15,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import AudioVisualizer from './components/AudioVisualizer';
 import LiveTranscription, { type BroadcastEvent, type CaptionState } from './components/LiveTranscription';
+import RehearsalDesk from './components/RehearsalDesk';
 
 const API_ENDPOINT = '/api/admin/token';
 const HEALTH_ENDPOINT = '/health';
@@ -46,6 +47,17 @@ const SERVICE_STATUS: Record<CaptionState, string> = {
 
 const WORD_BANK_NOUNS = ['ocean', 'coffee', 'mountain', 'river', 'sky', 'forest', 'island'];
 const WORD_BANK_ADJ = ['blue', 'morning', 'quiet', 'swift', 'deep', 'cool', 'bright'];
+
+async function refreshAdminAccess(refreshToken: string): Promise<string | null> {
+    const response = await fetch('/api/admin/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: refreshToken }),
+    });
+    if (!response.ok) return null;
+    const { access_token } = await response.json();
+    return typeof access_token === 'string' && access_token ? access_token : null;
+}
 
 function useWakeLock() {
     const wakeLockRef = useRef<any>(null);
@@ -90,6 +102,7 @@ export default function AdminApp() {
     const [adminSessionToken, setAdminSessionToken] = useState('');
     const [isAuthenticated, setIsAuthenticated] = useState(false);
     const [loginError, setLoginError] = useState('');
+    const [showRehearsal, setShowRehearsal] = useState(false);
 
     const [stats, setStats] = useState(DEFAULT_HEALTH);
     const [serverReachable, setServerReachable] = useState<boolean | null>(null);
@@ -195,17 +208,8 @@ export default function AdminApp() {
                 throw new Error("Session expired. No refresh token available.");
             }
 
-            // Try refreshing the token
-            const refreshRes = await fetch('/api/admin/refresh', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ refresh_token: refreshToken })
-            });
-
-            if (refreshRes.ok) {
-                const refreshData = await refreshRes.json();
-                const newAccessToken = refreshData.access_token;
-
+            const newAccessToken = await refreshAdminAccess(refreshToken);
+            if (newAccessToken) {
                 // Update React state safely (if it hasn't unmounted)
                 setAdminSessionToken(newAccessToken);
 
@@ -233,6 +237,7 @@ export default function AdminApp() {
         setDraftPassphrase('');
         setActivePassphrase('');
         setShareStatus('');
+        setShowRehearsal(false);
         localStorage.removeItem('admin_refresh_token');
         releaseWakeLock();
     };
@@ -243,20 +248,15 @@ export default function AdminApp() {
             const refreshToken = localStorage.getItem('admin_refresh_token');
             if (refreshToken) {
                 try {
-                    const res = await fetch('/api/admin/refresh', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ refresh_token: refreshToken })
-                    });
-                    if (res.ok) {
-                        const data = await res.json();
-                        setAdminSessionToken(data.access_token);
+                    const token = await refreshAdminAccess(refreshToken);
+                    if (token) {
+                        setAdminSessionToken(token);
                         setIsAuthenticated(true);
                         requestWakeLock();
                         // Wait a moment and try connecting again, this time the
                         // parent component will eventually pass down the new token
-                        fetchStats(data.access_token);
-                        fetchInitialPassphrase(data.access_token);
+                        fetchStats(token);
+                        fetchInitialPassphrase(token);
                     } else {
                         localStorage.removeItem('admin_refresh_token');
                     }
@@ -268,6 +268,22 @@ export default function AdminApp() {
         };
         attemptAutoLogin();
     }, []);
+
+    const getRehearsalAccessToken = async () => {
+        const refreshToken = localStorage.getItem('admin_refresh_token');
+        if (!refreshToken) throw new Error('Admin session expired');
+        // The dashboard may have been idle past the current access token's expiry.
+        const token = await refreshAdminAccess(refreshToken);
+        if (localStorage.getItem('admin_refresh_token') !== refreshToken) {
+            throw new Error('Admin session changed');
+        }
+        if (!token) {
+            handleLogout();
+            throw new Error('Admin session expired');
+        }
+        setAdminSessionToken(token);
+        return token;
+    };
 
     const fetchInitialPassphrase = async (sToken: string) => {
         try {
@@ -537,14 +553,47 @@ export default function AdminApp() {
             <header className="border-b border-harmoni-border bg-harmoni-inset">
                 <div className="mx-auto flex max-w-[90rem] flex-wrap items-center justify-between gap-4 px-4 py-4 sm:px-6 lg:px-8">
                     <span className="font-serif text-xl text-harmoni-gold">GPBB Harmoni</span>
+                    <nav aria-label="Admin workspace" className="order-last flex w-full flex-wrap gap-2 sm:order-none sm:w-auto">
+                        <button
+                            type="button"
+                            aria-pressed={!showRehearsal}
+                            onClick={() => setShowRehearsal(false)}
+                            className={`${SECONDARY_ACTION} aria-pressed:border-harmoni-gold aria-pressed:text-harmoni-gold`}
+                        >
+                            Live service
+                        </button>
+                        <button
+                            type="button"
+                            aria-pressed={showRehearsal}
+                            onClick={() => {
+                                const audio = audioPlaybackRef.current;
+                                if (audio && !audio.paused) audio.pause();
+                                setAudioPlaybackMuted(true);
+                                setShowRehearsal(true);
+                            }}
+                            className={`${SECONDARY_ACTION} aria-pressed:border-harmoni-gold aria-pressed:text-harmoni-gold`}
+                        >
+                            Private rehearsal
+                        </button>
+                    </nav>
                     <div className="flex flex-wrap gap-2">
-                        <a href="#audience-access" className={`${SECONDARY_ACTION} lg:hidden`}>Audience</a>
+                        {!showRehearsal && <a href="#audience-access" className={`${SECONDARY_ACTION} lg:hidden`}>Audience</a>}
                         <button type="button" onClick={handleLogout} className={SECONDARY_ACTION}>Log out</button>
                     </div>
                 </div>
             </header>
 
-            <main className="mx-auto max-w-[90rem] px-4 pb-8 pt-6 sm:px-6 sm:pt-8 lg:px-8">
+            {showRehearsal && (
+                <RehearsalDesk
+                    audioFiles={audioFiles}
+                    currentSample={sampleFilename}
+                    samplesLoading={devicesPending}
+                    sampleError={audioError}
+                    refreshSamples={fetchAudioDevices}
+                    getAccessToken={getRehearsalAccessToken}
+                />
+            )}
+            <main hidden={showRehearsal} className="mx-auto max-w-[90rem] px-4 pb-8 pt-6 sm:px-6 sm:pt-8 lg:px-8">
                 <div className="mb-5 flex flex-wrap items-end justify-between gap-4 sm:mb-7">
                     <div>
                         <h1 className="font-serif text-4xl leading-tight sm:text-5xl">Service desk</h1>
@@ -681,7 +730,7 @@ export default function AdminApp() {
                     </section>
 
                     <div className="min-w-0 lg:sticky lg:top-5 lg:col-start-2 lg:row-span-3 lg:row-start-1">
-                        <LiveTranscription sessionToken={activePassphrase} onEvent={handleLiveTranscriptionEvent} />
+                        <LiveTranscription sessionToken={activePassphrase} onEvent={handleLiveTranscriptionEvent} visible={!showRehearsal} />
                     </div>
 
                     <section id="audience-access" className={`${PANEL} scroll-mt-4 lg:col-start-1 lg:row-start-3`} aria-labelledby="audience-heading">

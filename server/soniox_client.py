@@ -1,6 +1,7 @@
 """Stream the church audio input to Soniox and publish caption events."""
 
 import asyncio
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 import logging
 import os
 import time
@@ -10,6 +11,7 @@ from soniox import AsyncSonioxClient
 from soniox.realtime.async_stt import AsyncRealtimeSTTSession
 from soniox.types import RealtimeSTTConfig, TranslationConfig
 
+from audio_samples import AudioSample, play_audio_sample_once
 from models import ActiveSession, ConnectionManager
 
 logger = logging.getLogger("harmoni")
@@ -19,13 +21,13 @@ SONIOX_API_KEY = os.getenv("SONIOX_API_KEY", "missing_key")
 RETRY_DELAY_SECONDS = 5
 
 
-def _translation_config(session: ActiveSession) -> RealtimeSTTConfig:
+def _translation_config(sample_rate: int, channels: int) -> RealtimeSTTConfig:
     # Use the native PCM settings of the input and translate all speech to English.
     return RealtimeSTTConfig(
         model="stt-rt-v6",
         audio_format="pcm_s16le",
-        sample_rate=session.audio_device_framerate,
-        num_channels=session.audio_device_channels,
+        sample_rate=sample_rate,
+        num_channels=channels,
         language_hints=["id", "en"],
         language_hints_strict=False,
         enable_endpoint_detection=True,
@@ -129,29 +131,31 @@ def _translation_config(session: ActiveSession) -> RealtimeSTTConfig:
 
 async def _stream_captions(
     stream: AsyncRealtimeSTTSession,
-    audio_queue: asyncio.Queue[bytes],
-    manager: ConnectionManager,
+    chunks: AsyncIterable[bytes],
+    publish: Callable[[dict], Awaitable[None]],
     offset_ms: int,
     finish_requested: asyncio.Event,
-) -> None:
+    finish_timeout: float | None = None,
+) -> bool:
     async def send_audio() -> None:
-        while True:
-            await stream.send_byte_chunk(await audio_queue.get())
+        async for chunk in chunks:
+            await stream.send_byte_chunk(chunk)
 
-    async def receive_text() -> None:
+    async def receive_text() -> bool:
         async for event in stream.receive_events():
             if event.error_code:
                 logger.warning("Soniox API error (%s): %s", event.error_code, event.error_message)
-                return
+                return False
 
             payload = event.model_dump(exclude_none=True)
             for token in payload.get("tokens", []):
                 for timestamp in ("start_ms", "end_ms"):
                     if timestamp in token:
                         token[timestamp] += offset_ms
-            await manager.broadcast(payload)
+            await publish(payload)
             if event.finished:
-                return
+                return True
+        return False
 
     # A closed upstream can end the reader while the sender is still awaiting
     # audio. These tasks only do async queue and WebSocket I/O.
@@ -163,15 +167,47 @@ async def _stream_captions(
         completed, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in completed:
             task.result()
-        if finish in completed and receiver not in completed:
-            sender.cancel()
-            await asyncio.gather(sender, return_exceptions=True)
+        if receiver in completed:
+            return receiver.result()
+        sender.cancel()
+        await asyncio.gather(sender, return_exceptions=True)
+        async with asyncio.timeout(finish_timeout):
             await stream.finish()
-            await receiver
+            return await receiver
     finally:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _make_soniox_client() -> AsyncSonioxClient:
+    return AsyncSonioxClient(
+        api_key=SONIOX_API_KEY,
+        api_base_url="https://api.jp.soniox.com/v1",
+        websocket_base_url="wss://stt-rt.jp.soniox.com/transcribe-websocket",
+    )
+
+
+async def translate_rehearsal_sample(
+    sample: AudioSample,
+    publish: Callable[[dict], Awaitable[None]],
+    report_connected: Callable[[], Awaitable[None]],
+    finish_requested: asyncio.Event,
+) -> None:
+    """Translate one sample on its own connection without publishing to the live service."""
+    config = _translation_config(sample.stream.getframerate(), sample.stream.getnchannels())
+    async with _make_soniox_client() as client:
+        if finish_requested.is_set():
+            return
+        async with client.realtime.stt.connect(config=config) as stream:
+            if finish_requested.is_set():
+                return
+            await report_connected()
+            finalized = await _stream_captions(
+                stream, play_audio_sample_once(sample), publish, 0, finish_requested, finish_timeout=5.0
+            )
+            if not finalized:
+                raise ConnectionError("Soniox ended the rehearsal before sending final captions.")
 
 
 async def soniox_translation_task(
@@ -182,11 +218,12 @@ async def soniox_translation_task(
 ) -> None:
     """Maintain the upstream connection for a single active service."""
     finish_requested = finish_requested if finish_requested is not None else asyncio.Event()
-    async with AsyncSonioxClient(
-        api_key=SONIOX_API_KEY,
-        api_base_url="https://api.jp.soniox.com/v1",
-        websocket_base_url="wss://stt-rt.jp.soniox.com/transcribe-websocket",
-    ) as client:
+
+    async def queued_audio() -> AsyncIterator[bytes]:
+        while True:
+            yield await audio_queue.get()
+
+    async with _make_soniox_client() as client:
         while True:
             if session.audio_device_index == -1:
                 await asyncio.sleep(RETRY_DELAY_SECONDS)
@@ -194,7 +231,8 @@ async def soniox_translation_task(
 
             try:
                 logger.info("Connecting to Soniox...")
-                async with client.realtime.stt.connect(config=_translation_config(session)) as stream:
+                config = _translation_config(session.audio_device_framerate, session.audio_device_channels)
+                async with client.realtime.stt.connect(config=config) as stream:
                     # Discard buffered audio so a reconnect returns to the live edge.
                     while not audio_queue.empty():
                         audio_queue.get_nowait()
@@ -203,7 +241,7 @@ async def soniox_translation_task(
                     session.soniox_connected = True
                     session.soniox_reconnecting = False
                     await manager.broadcast(session.caption_status_message())
-                    await _stream_captions(stream, audio_queue, manager, offset_ms, finish_requested)
+                    await _stream_captions(stream, queued_audio(), manager.broadcast, offset_ms, finish_requested)
             except Exception as error:
                 logger.warning("Soniox connection dropped: %s", error)
 
