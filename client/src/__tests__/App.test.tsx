@@ -7,12 +7,13 @@
  * - TokenPrompt renders with proper placeholder and server status
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import App from '../App';
 
 // Mock WebSocket
 class MockWebSocket {
     static OPEN = 1;
+    static connections: MockWebSocket[] = [];
     readyState = MockWebSocket.OPEN;
     onopen: ((ev: any) => void) | null = null;
     onmessage: ((ev: any) => void) | null = null;
@@ -21,6 +22,7 @@ class MockWebSocket {
     send = vi.fn();
     close = vi.fn();
     constructor(public url: string) {
+        MockWebSocket.connections.push(this);
         setTimeout(() => {
             this.onopen?.({} as any);
         }, 0);
@@ -85,7 +87,7 @@ describe('Token Prompt', () => {
         render(<App />);
 
         await waitFor(() => {
-            expect(screen.getByText('Live Translation Session')).toBeInTheDocument();
+            expect(screen.getByRole('heading', { name: 'Follow the service in English' })).toBeInTheDocument();
         });
     });
 
@@ -111,7 +113,7 @@ describe('Token Prompt', () => {
         });
 
         const input = screen.getByPlaceholderText(/enter passphrase/i);
-        const button = screen.getByText('Connect to Stream');
+        const button = screen.getByText('Open live captions');
 
         fireEvent.change(input, { target: { value: 'blue-ocean-42' } });
         fireEvent.click(button);
@@ -147,7 +149,7 @@ describe('Token Prompt', () => {
         });
 
         const input = screen.getByPlaceholderText(/enter passphrase/i);
-        const button = screen.getByText('Connect to Stream');
+        const button = screen.getByText('Open live captions');
 
         fireEvent.change(input, { target: { value: 'wrong-token' } });
         fireEvent.click(button);
@@ -166,5 +168,64 @@ describe('Token Prompt', () => {
             const input = screen.getByPlaceholderText(/enter passphrase/i);
             expect(input).toBeDisabled();
         });
+    });
+});
+
+
+describe('live caption viewer', () => {
+    beforeEach(() => {
+        vi.restoreAllMocks();
+        localStorage.clear();
+        MockWebSocket.connections = [];
+    });
+
+    it('keeps captions during recovery and clears them for a new service', async () => {
+        vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+            ok: true,
+            json: () => Promise.resolve({ valid: true }),
+        } as Response);
+        render(<App />);
+
+        const input = screen.getByLabelText('Session passphrase');
+        await waitFor(() => expect(input).toBeEnabled());
+        fireEvent.change(input, { target: { value: 'service-passphrase' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Open live captions' }));
+        await waitFor(() => expect(MockWebSocket.connections[0]?.send).toHaveBeenCalledTimes(1));
+        const socket = MockWebSocket.connections[0];
+        const send = (payload: object) => act(() => socket.onmessage?.({ data: JSON.stringify(payload) }));
+
+        // Old servers still send only the two status flags.
+        send({ type: 'status', soniox_activated: false, soniox_connected: false });
+        expect(screen.getByRole('status')).toHaveTextContent('On standby');
+
+        send({ type: 'status', soniox_activated: true, soniox_connected: true, caption_state: 'live', session_started_at: 100 });
+        expect(screen.getByRole('status')).toHaveTextContent('Live');
+        send({ tokens: [
+            { text: 'Selamat pagi.', translation_status: 'original', is_final: true },
+            { text: 'Good morning.', translation_status: 'translation', is_final: true },
+            { text: '<end>', translation_status: 'none', is_final: true },
+        ] });
+
+        const caption = screen.getByRole('button', { name: 'Good morning.' });
+        fireEvent.keyDown(caption, { key: 'Enter' });
+        expect(caption).toHaveAttribute('aria-expanded', 'true');
+        expect(screen.getByText('Selamat pagi.')).toBeVisible();
+        fireEvent.keyDown(caption, { key: 'Escape' });
+        expect(caption).toHaveAttribute('aria-expanded', 'false');
+        fireEvent.click(screen.getByRole('button', { name: 'Original' }));
+        const original = screen.getByRole('region', { name: 'Original Indonesian transcript' });
+        expect(within(original).getByText('Selamat pagi.')).toBeVisible();
+
+        send({ type: 'status', soniox_activated: true, soniox_connected: false, caption_state: 'reconnecting', session_started_at: 100 });
+        expect(screen.getByRole('status')).toHaveTextContent('Reconnecting');
+        send({ type: 'status', soniox_activated: false, soniox_connected: false, caption_state: 'ended', session_started_at: 100 });
+        expect(screen.getByRole('status')).toHaveTextContent('Service ended');
+        expect(caption).toBeVisible();
+
+        send({ type: 'status', soniox_activated: true, soniox_connected: false, caption_state: 'starting', session_started_at: 200 });
+        expect(screen.getByRole('status')).toHaveTextContent('Starting');
+        expect(screen.queryByText('Good morning.')).toBeNull();
+        expect(screen.queryByText('Selamat pagi.')).toBeNull();
+        expect(MockWebSocket.connections).toHaveLength(1);
     });
 });

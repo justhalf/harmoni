@@ -90,13 +90,51 @@ function useWakeLock() {
 
 type FontSize = 'small' | 'regular' | 'large';
 
+type CaptionState = 'standby' | 'starting' | 'live' | 'reconnecting' | 'ended';
+type DisplayStatus = CaptionState | 'connecting' | 'offline';
+
+interface StreamStatusMessage {
+    caption_state?: CaptionState;
+    session_started_at?: number | null;
+    soniox_activated?: boolean;
+    soniox_connected?: boolean;
+    soniox_active?: boolean;
+}
+
+const statusLabels: Record<DisplayStatus, { label: string; description: string; color: string }> = {
+    connecting: { label: 'Connecting…', description: 'Connecting to Harmoni.', color: 'text-yellow-500' },
+    standby: { label: 'Stand By', description: 'Waiting for the operator to start translation.', color: 'text-yellow-500' },
+    starting: { label: 'Starting', description: 'The operator has started translation. Captions will appear shortly.', color: 'text-yellow-500' },
+    live: { label: 'Live', description: 'Translation streaming is live.', color: 'text-emerald-500' },
+    reconnecting: { label: 'Reconnecting', description: 'Harmoni is restoring the caption stream.', color: 'text-yellow-500' },
+    ended: { label: 'Ended', description: 'Translation has ended. You can still review the captions.', color: 'text-gray-500 dark:text-gray-400' },
+    offline: { label: 'Offline', description: 'Harmoni is unreachable. A reconnect is scheduled.', color: 'text-red-500' },
+};
+
+function readCaptionState(payload: StreamStatusMessage): CaptionState {
+    if (payload.caption_state && Object.prototype.hasOwnProperty.call(statusLabels, payload.caption_state)) {
+        return payload.caption_state;
+    }
+    if (payload.soniox_activated === undefined) return payload.soniox_active ? 'live' : 'standby';
+    if (!payload.soniox_activated) return 'standby';
+    return payload.soniox_connected ? 'live' : 'starting';
+}
+
 export default function App() {
     const [sessionToken, setSessionToken] = useState<string | null>(null);
     const [connectionState, setConnectionState] = useState<'idle' | 'connecting' | 'connected' | 'error'>('idle');
     const [errorMsg, setErrorMsg] = useState('');
     const [isValidating, setIsValidating] = useState(false);
     const [hasConnectedOnce, setHasConnectedOnce] = useState(false);
-    const [sonioxActive, setSonioxActive] = useState(false);
+    const [captionState, setCaptionState] = useState<CaptionState>('standby');
+    const sessionStartedAtRef = useRef<number | null>(null);
+
+    let displayStatus: DisplayStatus = captionState;
+    if (connectionState !== 'connected') {
+        if (hasConnectedOnce) displayStatus = 'reconnecting';
+        else displayStatus = connectionState === 'error' ? 'offline' : 'connecting';
+    }
+    const status = statusLabels[displayStatus];
 
     // Desktop left panel Original stream
     const [draftTextOrig, setDraftTextOrig] = useState('');
@@ -436,9 +474,13 @@ export default function App() {
 
         ws.onopen = () => {
             ws.send(JSON.stringify({ token: sessionToken, is_admin: false }));
-            setConnectionState('connected');
-            setHasConnectedOnce(true);
-            setErrorMsg('');
+        };
+
+        const clearPendingCaptions = () => {
+            pendingOrigRef.current = '';
+            ttsBufferRef.current = '';
+            setDraftTextOrig('');
+            setDraftTextEn('');
         };
 
         ws.onmessage = (event) => {
@@ -451,7 +493,28 @@ export default function App() {
 
                 // Handle server-push status updates
                 if (payload.type === 'status') {
-                    setSonioxActive(payload.soniox_active ?? false);
+                    const statusMessage: StreamStatusMessage = payload;
+                    const nextCaptionState = readCaptionState(statusMessage);
+                    const nextStartedAt = statusMessage.session_started_at;
+
+                    if (typeof nextStartedAt === 'number' && nextStartedAt !== sessionStartedAtRef.current) {
+                        if (sessionStartedAtRef.current !== null) {
+                            clearPendingCaptions();
+                            const boundary: TextSpan = { id: generateId(), en: '', orig: '', isLineBreak: true };
+                            setSpans(prev => {
+                                const last = prev[prev.length - 1];
+                                if (!last || last.isLineBreak || last.isSystemMessage) return prev;
+                                return [...prev, boundary];
+                            });
+                        }
+                        sessionStartedAtRef.current = nextStartedAt;
+                    }
+
+                    if (nextCaptionState !== 'live') clearPendingCaptions();
+                    setCaptionState(nextCaptionState);
+                    setConnectionState('connected');
+                    setHasConnectedOnce(true);
+                    setErrorMsg('');
                     return;
                 }
 
@@ -598,6 +661,7 @@ export default function App() {
         // close code triggers a 3-second reconnect attempt.
         ws.onclose = (event) => {
             setConnectionState('error');
+            clearPendingCaptions();
             if (event.code === 1008) {
                 setErrorMsg('Invalid session token. You have been disconnected.');
                 setSessionToken(null);
@@ -614,6 +678,8 @@ export default function App() {
         };
 
         return () => {
+            ws.onopen = null;
+            ws.onmessage = null;
             ws.onclose = null;
             ws.onerror = null;
             ws.close();
@@ -783,47 +849,20 @@ export default function App() {
 
                     <div className="flex items-center space-x-2 shrink-0">
                         <span className="text-gray-500 dark:text-gray-400 font-medium text-sm">Status:</span>
-                        {connectionState === 'connecting' && !hasConnectedOnce && <span className="text-yellow-500 font-medium select-none">Connecting...</span>}
-                        {connectionState === 'connected' && sonioxActive && (
-                            <span
-                                className="relative group cursor-default text-emerald-500 font-medium flex items-center gap-1.5 select-none z-10"
-                                style={{ WebkitTapHighlightColor: 'transparent', touchAction: 'manipulation' }}
-                                onTouchStart={() => { }}
-                            >
-                                <span className="relative flex h-2.5 w-2.5 shrink-0">
-                                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                                    <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500"></span>
-                                </span>
-                                <span>Live</span>
-                                <span className="absolute top-full right-0 mt-2 px-3 py-1.5 bg-gray-800 dark:bg-gray-100 text-white dark:text-gray-900 text-xs rounded-lg whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none shadow-lg after:content-[''] after:absolute after:bottom-full after:right-4 after:-mb-px after:border-8 after:border-transparent after:border-b-gray-800 dark:after:border-b-gray-100">
-                                    Translation streaming is live.
-                                </span>
+                        <span
+                            className={`relative group cursor-default font-medium flex items-center gap-1.5 select-none z-10 ${status.color}`}
+                            style={{ WebkitTapHighlightColor: 'transparent', touchAction: 'manipulation' }}
+                            onTouchStart={() => { }}
+                        >
+                            <span aria-hidden="true" className="relative flex h-2.5 w-2.5 shrink-0">
+                                {displayStatus === 'live' && <span className="animate-ping motion-reduce:animate-none absolute inline-flex h-full w-full rounded-full bg-current opacity-75" />}
+                                <span className="relative inline-flex rounded-full h-full w-full bg-current" />
                             </span>
-                        )}
-                        {connectionState === 'connected' && !sonioxActive && (
-                            <span
-                                className="relative group cursor-default text-yellow-500 font-medium select-none z-10"
-                                style={{ WebkitTapHighlightColor: 'transparent', touchAction: 'manipulation' }}
-                                onTouchStart={() => { }}
-                            >
-                                ● Stand By
-                                <span className="absolute top-full right-0 mt-2 px-3 py-1.5 bg-gray-800 dark:bg-gray-100 text-white dark:text-gray-900 text-xs rounded-lg whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none shadow-lg after:content-[''] after:absolute after:bottom-full after:right-4 after:-mb-px after:border-8 after:border-transparent after:border-b-gray-800 dark:after:border-b-gray-100">
-                                    Wait for translation streaming to be activated.
-                                </span>
+                            <span role="status">{status.label}</span>
+                            <span aria-hidden="true" className="absolute top-full right-0 mt-2 w-max max-w-[min(14rem,70vw)] px-3 py-1.5 bg-gray-800 dark:bg-gray-100 text-white dark:text-gray-900 text-xs rounded-lg opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none shadow-lg after:content-[''] after:absolute after:bottom-full after:right-4 after:-mb-px after:border-8 after:border-transparent after:border-b-gray-800 dark:after:border-b-gray-100">
+                                {status.description}
                             </span>
-                        )}
-                        {(connectionState === 'idle' || connectionState === 'error' || (connectionState === 'connecting' && hasConnectedOnce)) && (
-                            <span
-                                className="relative group cursor-default text-red-500 font-medium select-none z-10"
-                                style={{ WebkitTapHighlightColor: 'transparent', touchAction: 'manipulation' }}
-                                onTouchStart={() => { }}
-                            >
-                                Offline
-                                <span className="absolute top-full right-0 mt-2 px-3 py-1.5 bg-gray-800 dark:bg-gray-100 text-white dark:text-gray-900 text-xs rounded-lg whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none shadow-lg after:content-[''] after:absolute after:bottom-full after:right-4 after:-mb-px after:border-8 after:border-transparent after:border-b-gray-800 dark:after:border-b-gray-100">
-                                    The server is not running. Check back later!
-                                </span>
-                            </span>
-                        )}
+                        </span>
                     </div>
                 </div>
 
@@ -861,7 +900,7 @@ export default function App() {
                                                     {spans.map((span, index) => {
                                                         if (span.isLineBreak) {
                                                             if (index === 0 || spans[index - 1]?.isLineBreak) return null;
-                                                            return <div key={`${span.id}-id`} className="h-4 sm:h-6 w-full shrink-0"></div>;
+                                                            return <span key={`${span.id}-id`} aria-hidden="true" className="block h-4 sm:h-6" />;
                                                         }
                                                         return <span key={`${span.id}-orig`} className="relative transition-colors">{span.orig}</span>;
                                                     })}
@@ -880,7 +919,7 @@ export default function App() {
                                                     {oldSpans.map((span, index) => {
                                                         if (span.isLineBreak) {
                                                             if (index === 0 || spans[index - 1]?.isLineBreak) return null;
-                                                            return <div key={`${span.id}-id`} className="h-4 sm:h-6 w-full shrink-0"></div>;
+                                                            return <span key={`${span.id}-id`} aria-hidden="true" className="block h-4 sm:h-6" />;
                                                         }
                                                         return <span key={`${span.id}-orig`} className="relative transition-colors">{span.orig}</span>;
                                                     })}
@@ -894,7 +933,7 @@ export default function App() {
                                                     {newSpans.map((span, index) => {
                                                         if (span.isLineBreak) {
                                                             if (index === 0 || newSpans[index - 1]?.isLineBreak) return null;
-                                                            return <div key={`${span.id}-id`} className="h-4 sm:h-6 w-full shrink-0"></div>;
+                                                            return <span key={`${span.id}-id`} aria-hidden="true" className="block h-4 sm:h-6" />;
                                                         }
                                                         return <span key={`${span.id}-orig`} className="relative transition-colors">{span.orig}</span>;
                                                     })}
@@ -943,7 +982,7 @@ export default function App() {
                                                     {spans.map((span, index) => {
                                                         if (span.isLineBreak) {
                                                             if (index === 0 || spans[index - 1]?.isLineBreak) return null;
-                                                            return <div key={span.id} className="h-4 sm:h-6 w-full shrink-0"></div>;
+                                                            return <span key={span.id} aria-hidden="true" className="block h-4 sm:h-6" />;
                                                         }
                                                         return (
                                                             <span
@@ -981,7 +1020,7 @@ export default function App() {
                                                     {oldSpans.map((span, index) => {
                                                         if (span.isLineBreak) {
                                                             if (index === 0 || spans[index - 1]?.isLineBreak) return null;
-                                                            return <div key={span.id} className="h-4 sm:h-6 w-full shrink-0"></div>;
+                                                            return <span key={span.id} aria-hidden="true" className="block h-4 sm:h-6" />;
                                                         }
                                                         return (
                                                             <span
@@ -1014,7 +1053,7 @@ export default function App() {
                                                     {newSpans.map((span, index) => {
                                                         if (span.isLineBreak) {
                                                             if (index === 0 || newSpans[index - 1]?.isLineBreak) return null;
-                                                            return <div key={span.id} className="h-4 sm:h-6 w-full shrink-0"></div>;
+                                                            return <span key={span.id} aria-hidden="true" className="block h-4 sm:h-6" />;
                                                         }
                                                         return (
                                                             <span
