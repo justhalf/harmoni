@@ -8,10 +8,10 @@ from models import ActiveSession, ConnectionManager
 class TestActiveSession:
     """Tests for ActiveSession default values and behavior."""
 
-    def test_default_admin_token(self):
-        """Default passphrase is set on initialization."""
+    def test_no_shipped_audience_passphrase(self):
+        """The booth must configure its own audience passphrase."""
         session = ActiveSession()
-        assert session.admin_token == "blue-ocean-42"
+        assert session.admin_token == ""
 
     def test_default_soniox_state(self):
         """Soniox should be inactive and disconnected by default."""

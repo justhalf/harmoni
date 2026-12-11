@@ -10,3 +10,4 @@ numpy>=1.26,<3
 soxr==1.0.0
 soniox==2.10.0
 PyJWT==2.11.0
+-r hosted_requirements.txt

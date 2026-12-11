@@ -1,0 +1,18 @@
+# Troubleshooting
+
+| What you see | First action | Recovery evidence |
+| --- | --- | --- |
+| Host cannot start | Open **Show component status**. Ask the maintainer to identify any existing port owner. | All three local routes identify the same run and bundle. Unrelated processes still run. |
+| Input level is flat or unavailable | Ask someone to speak, then check the intended input and channel in Admin. Check the saved connector and permissions if unavailable. | The expected channel moves when speech returns. |
+| Translation is reconnecting | Keep the current service running. Check component status and a separate Viewer phone. | The same service resumes with earlier text still present. |
+| One public route fails | Open **Validate site routes**. If Admin is affected, try **Use local Admin** from the booth and sign in. | The local dashboard shows the same active service and recording. An Access prompt still requires verification. |
+| Both Admin routes fail during a live service | Keep running while rechecking the routes. If the named live service must end, review the explicit emergency action in the Control Panel. | The interrupted service, capture outcome and pending day closure stay separate. |
+| Recording is pending or cannot be verified | Keep the booth PC on. Check space, drive and permissions. Use **Retry recording export** if the controller offers it. | The matching recording is playable and the panel confirms local safety. |
+| A verifier clip is unavailable | Continue checking the passage in text. Flag uncertain wording for a later check. | The same private passage stays available for review. |
+| Hosted transcript is pending | Retain the service and transfer reference. Ask the maintainer to check the separate text and access receipts. | The usual Viewer address can resolve the same service on a separate phone after booth shutdown. |
+
+### Report a problem without booth internet
+
+Open **Help → Report a problem**. Read the summary and keep its short ID. Scan the QR with a phone, then choose the maintainer's existing WhatsApp chat, review the message and press Send. Use **Copy message** or photograph the short summary if the scan is unavailable. Save the report when you need a booth copy.
+
+Sample message: “GPBB Harmoni support report 6a7b892d0f. Host interrupted. Please check with the booth operator.” Keep audio, transcript text and credentials out of the report.

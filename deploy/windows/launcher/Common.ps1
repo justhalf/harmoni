@@ -1,0 +1,96 @@
+$script:InstallRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
+$script:MachineRoot = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'GPBB Harmoni'
+$script:OperatorRoot = Join-Path $MachineRoot 'operator'
+$script:ProfilePath = Join-Path $MachineRoot 'site-profile.json'
+$script:PrivateSettings = Join-Path $OperatorRoot 'preferences.json'
+$script:IdentityPath = Join-Path $OperatorRoot 'controller.json'
+$script:JournalPath = Join-Path $OperatorRoot 'resources.json'
+$script:PowerShellPath = Join-Path $PSHOME 'powershell.exe'
+$script:Sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$script:PipeName = "GpbbHarmoni-$($Sid.Value)"
+$script:MutexName = "Global\$PipeName"
+$script:PythonPath = Join-Path $InstallRoot 'runtime/python.exe'
+
+function Read-JsonFile([string]$Path) {
+    if (Test-Path -LiteralPath $Path) { Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json }
+}
+
+function Write-JsonFile([string]$Path, $Value) {
+    $pending = "$Path.$PID.tmp"
+    [IO.File]::WriteAllText($pending, ($Value | ConvertTo-Json -Depth 12), [Text.UTF8Encoding]::new($false))
+    if ([IO.File]::Exists($Path)) { [IO.File]::Replace($pending, $Path, $null) }
+    else { [IO.File]::Move($pending, $Path) }
+}
+
+function Current-ProcessIdentity([int]$ProcessId = $PID) {
+    $process = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+    if ($process) { @{ id = $process.Id; started = $process.StartTime.ToUniversalTime().Ticks.ToString() } }
+}
+
+function Test-ProcessIdentity($Identity) {
+    if ($null -eq $Identity) { return $false }
+    $current = Current-ProcessIdentity ([int]$Identity.id)
+    return $null -ne $current -and $current.started -ceq $Identity.started
+}
+
+function ConvertFrom-PrivateValue([string]$Cipher) {
+    if (-not $Cipher) { return '' }
+    $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR((ConvertTo-SecureString $Cipher))
+    try { [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer) }
+}
+
+function Get-RecordingDirectory($Profile, $Preferences) {
+    $value = $Preferences.recordings_directory
+    if (-not $value) { $value = $Profile.recordings_directory }
+    if (-not $value) { $value = Join-Path $OperatorRoot 'recordings' }
+    if (-not [IO.Path]::IsPathRooted($value)) { throw 'Choose an absolute recording folder.' }
+    [IO.Path]::GetFullPath($value)
+}
+
+function Assert-RecordingDirectory([string]$Path) {
+    [void][IO.Directory]::CreateDirectory($Path)
+    $probe = Join-Path $Path ('.harmoni-write-' + [Guid]::NewGuid().ToString('N'))
+    try { [IO.File]::WriteAllText($probe, 'Harmoni write check') }
+    finally { if (Test-Path -LiteralPath $probe) { Remove-Item -LiteralPath $probe } }
+}
+
+function Open-RecordingDirectory([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
+        throw 'The recording folder is unavailable. Check its drive and permissions, then try again.'
+    }
+    $directory = (Get-Item -LiteralPath $Path).FullName
+    $start = [Diagnostics.ProcessStartInfo]::new($directory)
+    $start.UseShellExecute = $true
+    [void][Diagnostics.Process]::Start($start)
+}
+
+function Send-ControlRequest([string]$Action, $Payload, [int]$TimeoutMilliseconds = 175000) {
+    $identity = Read-JsonFile $IdentityPath
+    if (-not $identity -or -not (Test-ProcessIdentity $identity.process)) { throw 'The controller is unavailable.' }
+    $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', $PipeName, [IO.Pipes.PipeDirection]::InOut)
+    try {
+        $pipe.Connect(2500)
+        $writer = [IO.StreamWriter]::new($pipe, [Text.UTF8Encoding]::new($false), 1024, $true)
+        $reader = [IO.StreamReader]::new($pipe, [Text.UTF8Encoding]::new($false), $false, 1024, $true)
+        $nonce = [Guid]::NewGuid().ToString('N')
+        $writer.WriteLine((@{
+            identity = $identity.instance
+            nonce = $nonce
+            action = $Action
+            payload = $Payload
+        } | ConvertTo-Json -Depth 8 -Compress))
+        $writer.Flush()
+        $read = $reader.ReadLineAsync()
+        if (-not $read.Wait($TimeoutMilliseconds) -or -not $read.Result) {
+            throw 'The controller reply was unavailable. Open fresh status before retrying.'
+        }
+        $reply = $read.Result | ConvertFrom-Json
+        if ($reply.identity -cne $identity.instance -or $reply.nonce -cne $nonce) {
+            throw 'The controller identity changed. Try again.'
+        }
+        if (-not $reply.ok) { throw $reply.message }
+        return $reply.data
+    }
+    finally { $pipe.Dispose() }
+}

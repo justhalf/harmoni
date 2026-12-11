@@ -10,25 +10,47 @@ Architecture overview:
 
 See lessons.md for detailed bug history and design rationale.
 """
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Depends, HTTPException, Header
-import pyaudio
-from typing import AsyncIterator, Optional, Union
-from contextlib import asynccontextmanager
-from fastapi.middleware.cors import CORSMiddleware
 import asyncio
-import time
-from models import ActiveSession, CaptionSubscription, ConnectionManager
-from audio_ingest import RATE, audio_ingest_task
-from audio_samples import AUDIO_SAMPLES_DIR, list_audio_samples, open_audio_sample
-from rehearsal import RehearsalRequest, run_private_rehearsal, stop_rehearsal_for_live_start
-from soniox_client import soniox_translation_task
-from pydantic import BaseModel
-import os
+from contextlib import asynccontextmanager
+import ipaddress
+import json
 import logging
-import jwt
+import os
+from pathlib import Path
 import secrets
 import sys
+import sqlite3
+import time
+from typing import AsyncIterator, Literal, Optional, Union
+from uuid import uuid4
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Depends, HTTPException, Header, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+import jwt
+from pydantic import BaseModel, Field
+import pyaudio
 from uvicorn.logging import DefaultFormatter
+
+from models import ActiveSession, CaptionSubscription, ConnectionManager
+from audio_ingest import RATE, audio_ingest_task
+from audio_samples import audio_sample_path, list_audio_samples, open_audio_sample
+from hosted_api import load_producer_grants, make_hosted_router
+from hosted_archive import ArchiveTransfer
+from hosted_editorial import HostedStore
+from live_passages import LivePassages
+from recording import passage_clip, recording_status, recover_recordings
+from rehearsal import PrivateRehearsalRequest, RehearsalRequest, run_private_rehearsal, stop_rehearsal_for_live_start
+from service_store import DomainError, ServiceStore
+from service_api import check_write_origin, make_service_router, same_origin, verifier_identity, viewer_identity
+from soniox_client import soniox_translation_task
+from subtitle_export import export_subtitles, subtitle_path, subtitle_status
+
+load_dotenv()
+DATA_DIR = Path(os.environ.get("HARMONI_DATA_DIR", "harmoni_data")).resolve()
+RUN_ID = os.environ.get("HARMONI_RUN_ID") or uuid4().hex
+LOCAL_TOKEN = os.environ.get("HARMONI_LOCAL_TOKEN")
 
 # 1. Provide a timestamped formatter format
 log_format = "%(asctime)s | %(levelprefix)s %(name)s | %(message)s"
@@ -69,7 +91,14 @@ async def lifespan(app: FastAPI):
       Uses cooperative shutdown for audio ingest (Lesson #1) to avoid segfaults,
       then cancels the remaining tasks.
     """
-    # === STARTUP ===
+    session_state.stop_audio_ingest = False
+    app.state.hosting_draining = False
+    await asyncio.to_thread(apply_saved_audio_device)
+    await asyncio.to_thread(store.reconcile_interrupted, RUN_ID)
+    recovery_task = asyncio.create_task(asyncio.to_thread(recover_local_artifacts))
+    app.state.recovery_task = recovery_task
+    cutoff = asyncio.create_task(close_at_cutoff())
+    manager.caption_observer = observe_live_captions
     # Queue A: Soniox translation. maxsize=100 provides ~6 seconds of buffering
     # at 16kHz with 1024-sample chunks.
     app.state.audio_queue_a = asyncio.Queue(maxsize=100)
@@ -88,26 +117,32 @@ async def lifespan(app: FastAPI):
     # The soniox_task is now triggered manually via the Admin Dashboard
     app.state.soniox_task = None
     
-    yield
-    
-    # === SHUTDOWN ===
-    # Use cooperative shutdown for audio ingest (Lesson #1): set the flag and
-    # await the task's natural exit instead of cancelling it.
-    session_state.stop_audio_ingest = True
-    if getattr(app.state, "audio_ingest_task", None):
-        try:
-            await app.state.audio_ingest_task
-        except Exception:
-            pass
-    
-    # Viz and Soniox tasks don't wrap blocking C calls, so cancel() is safe.
-    if getattr(app.state, "audio_viz_task", None):
-        app.state.audio_viz_task.cancel()
-    await stop_soniox_task()
+    try:
+        yield
+    finally:
+        cutoff.cancel()
+        await asyncio.gather(cutoff, return_exceptions=True)
+        await stop_rehearsal_for_live_start()
+        await stop_soniox_task()
+        await stop_audio_ingest()
+        await session_state.drain_exports()
+        await recovery_task
+        if getattr(app.state, "audio_viz_task", None):
+            app.state.audio_viz_task.cancel()
+            await asyncio.gather(app.state.audio_viz_task, return_exceptions=True)
 
 manager = ConnectionManager()
-session_state = ActiveSession()
+session_state = ActiveSession(admin_token=os.getenv("HARMONI_AUDIENCE_PASSPHRASE", ""))
 service_controls_lock = asyncio.Lock()
+store = ServiceStore(DATA_DIR / "harmoni.sqlite3")
+hosted_store = HostedStore(store)
+archive_transfer = ArchiveTransfer(hosted_store)
+live_passages = LivePassages()
+durable_sockets: set[WebSocket] = set()
+admin_sessions: dict[str, tuple[int, str]] = {}
+admin_sockets: dict[WebSocket, str] = {}
+passage_backlog: dict[str, dict] = {}
+pending_end: tuple[str, str, int, bool] | None = None
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD")
 if not ADMIN_PASSWORD:
     raise ValueError("ADMIN_PASSWORD not set. Aborting.")
@@ -125,20 +160,22 @@ async def audio_viz_broadcaster_task(audio_queue_b: asyncio.Queue, manager: Conn
             logger.error(f"Broadcaster task error: {e}")
             break
 
-app = FastAPI(title="Soniox Translation Broadcast Hub", lifespan=lifespan)
+app = FastAPI(title="GPBB Harmoni", version="2.0", lifespan=lifespan)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # Tighten in production
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+if extra_origins := os.environ.get("HARMONI_CORS_ORIGINS"):
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[origin.strip() for origin in extra_origins.split(",") if origin.strip()],
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "DELETE"],
+        allow_headers=["Authorization", "Content-Type"],
+    )
 
-# Serve audio sample files at native quality for admin playback
-from starlette.staticfiles import StaticFiles
-if AUDIO_SAMPLES_DIR.is_dir():
-    app.mount("/audio_samples", StaticFiles(directory=AUDIO_SAMPLES_DIR), name="audio_samples")
+
+@app.exception_handler(DomainError)
+async def domain_error(_request: Request, error: DomainError) -> JSONResponse:
+    return JSONResponse({"detail": error.detail}, status_code=error.status)
+
 
 @app.websocket("/ws/listen")
 async def websocket_endpoint(websocket: WebSocket) -> None:
@@ -146,11 +183,26 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     await websocket.accept()
     try:
         auth_data = await asyncio.wait_for(websocket.receive_json(), timeout=5.0)
-        subscription = CaptionSubscription.model_validate(auth_data)
+        if not isinstance(auth_data, dict):
+            raise ValueError("Caption subscription must be an object.")
     except Exception:
         await websocket.close(code=1008, reason="Authentication timeout or invalid format")
         return
 
+    if auth_data.get("version") == 2:
+        await durable_listener(websocket, auth_data)
+        return
+    if session_state.current_service_id:
+        await websocket.close(code=1008, reason="Refresh Harmoni to follow this service.")
+        return
+    try:
+        subscription = CaptionSubscription.model_validate(auth_data)
+        # Legacy clients use the audience passphrase. Only the dedicated
+        # authenticated Admin socket may join the privileged connection pool.
+        subscription.is_admin = False
+    except ValueError:
+        await websocket.close(code=1008, reason="Invalid caption subscription.")
+        return
     connected = False
     try:
         connected = await manager.connect_caption_stream(websocket, session_state, subscription)
@@ -167,11 +219,13 @@ class TokenVerifyReq(BaseModel):
     token: str
 
 class TokenUpdateReq(BaseModel):
-    new_token: str
+    new_token: str = Field(min_length=1, max_length=128)
 
 @app.post("/api/verify-token")
 async def verify_token(req: TokenVerifyReq):
-    return {"valid": req.token == session_state.admin_token}
+    return {"valid": bool(session_state.admin_token) and secrets.compare_digest(
+        req.token.encode(), session_state.admin_token.encode(),
+    )}
 
 @app.get("/health")
 async def get_health():
@@ -182,9 +236,10 @@ async def get_health():
 
     return {
         "status": "online",
+        "run_id": RUN_ID,
         "audio_live": audio_is_live,
         **session_state.caption_status().model_dump(),
-        "active_clients": len(manager.active_connections),
+        "active_clients": len(manager.active_connections) + len(durable_sockets),
         "active_admins": len(manager.admin_connections),
         "audio_device_index": session_state.audio_device_index,
         "audio_device_channels": session_state.audio_device_channels
@@ -193,79 +248,81 @@ async def get_health():
 # --- Admin API Endpoints ---
 
 class AdminLoginReq(BaseModel):
-    password: str
+    password: str = Field(max_length=4096)
 
-@app.post("/api/admin/login")
-async def admin_login(req: AdminLoginReq):
-    """Authenticate with the server-side ADMIN_PASSWORD and receive a session token.
-    
-    Uses secrets.compare_digest() for timing-safe string comparison to prevent
-    timing attacks that could leak password length or character matches.
-    
-    The returned session token is a cryptographically signed JWT.
-    
-    Security note (Lesson #11): The frontend MUST send the actual password to
-    this endpoint and wait for a 200 OK before granting dashboard access.
-    Previously, the frontend simply checked if the password field was non-empty
-    and set isAuthenticated=true, completely bypassing server validation.
-    """
-    if secrets.compare_digest(req.password, ADMIN_PASSWORD):
-        access_exp = int(time.time()) + (15 * 60) # 15 minutes
-        refresh_exp = int(time.time()) + (12 * 60 * 60) # 12 hours
-        
-        access_token = jwt.encode(
-            {"role": "admin", "type": "access", "exp": access_exp}, 
-            session_state.jwt_secret, 
-            algorithm="HS256"
-        )
-        refresh_token = jwt.encode(
-            {"role": "admin", "type": "refresh", "exp": refresh_exp}, 
-            session_state.jwt_secret, 
-            algorithm="HS256"
-        )
-        return {"access_token": access_token, "refresh_token": refresh_token}
-    raise HTTPException(status_code=401, detail="Invalid Admin Password")
 
 class AdminRefreshReq(BaseModel):
     refresh_token: str
 
-@app.post("/api/admin/refresh")
-async def admin_refresh(req: AdminRefreshReq):
-    """Exchange a valid refresh token for a new access token (15m validity)."""
-    try:
-        payload = jwt.decode(req.refresh_token, session_state.jwt_secret, algorithms=["HS256"])
-        if payload.get("type") != "refresh":
-            raise HTTPException(status_code=401, detail="Invalid token type")
-            
-        access_exp = int(time.time()) + (15 * 60)
-        access_token = jwt.encode(
-            {"role": "admin", "type": "access", "exp": access_exp}, 
-            session_state.jwt_secret, 
-            algorithm="HS256"
-        )
-        return {"access_token": access_token}
-    except jwt.ExpiredSignatureError:
-        raise HTTPException(status_code=401, detail="Refresh token expired")
-    except jwt.InvalidTokenError:
-        raise HTTPException(status_code=401, detail="Invalid refresh token")
 
-async def verify_admin(authorization: str = Header(None)):
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Unauthorized Admin")
-    token = authorization.split(" ")[1]
-    
+def _admin_tokens(session_id: str, expires_at: int) -> dict:
+    refresh_id = uuid4().hex
+    admin_sessions[session_id] = (expires_at, refresh_id)
+    claims = {"role": "admin", "sid": session_id}
+    return {
+        "access_token": jwt.encode(
+            {**claims, "type": "access", "exp": min(int(time.time()) + 900, expires_at)},
+            session_state.jwt_secret, algorithm="HS256",
+        ),
+        "refresh_token": jwt.encode(
+            {**claims, "type": "refresh", "exp": expires_at, "jti": refresh_id},
+            session_state.jwt_secret, algorithm="HS256",
+        ),
+    }
+
+
+def _admin_claims(token: str, token_type: str) -> dict:
     try:
-        payload = jwt.decode(token, session_state.jwt_secret, algorithms=["HS256"])
-        if payload.get("type") != "access":
-            raise HTTPException(status_code=401, detail="Invalid token type")
-    except jwt.ExpiredSignatureError:
-        raise HTTPException(status_code=401, detail="Access token expired")
-    except jwt.InvalidTokenError:
-        raise HTTPException(status_code=401, detail="Invalid session token")
+        claims = jwt.decode(token, session_state.jwt_secret, algorithms=["HS256"])
+    except jwt.InvalidTokenError as error:
+        raise HTTPException(401, "Sign in to Admin again.") from error
+    session = admin_sessions.get(claims.get("sid"))
+    if (claims.get("role") != "admin" or claims.get("type") != token_type or not session
+            or session[0] <= time.time() or (token_type == "refresh" and claims.get("jti") != session[1])):
+        raise HTTPException(401, "Sign in to Admin again.")
+    return claims
+
+
+@app.post("/api/admin/login", dependencies=[Depends(check_write_origin)])
+async def admin_login(req: AdminLoginReq) -> dict:
+    if not secrets.compare_digest(req.password.encode(), ADMIN_PASSWORD.encode()):
+        raise HTTPException(401, "Invalid Admin password.")
+    now = int(time.time())
+    for expired in [sid for sid, session in admin_sessions.items() if session[0] <= now]:
+        admin_sessions.pop(expired, None)
+    return _admin_tokens(uuid4().hex, now + 12 * 3600)
+
+
+@app.post("/api/admin/refresh", dependencies=[Depends(check_write_origin)])
+async def admin_refresh(req: AdminRefreshReq) -> dict:
+    claims = _admin_claims(req.refresh_token, "refresh")
+    return _admin_tokens(claims["sid"], claims["exp"])
+
+
+async def verify_admin(authorization: str | None = Header(None)) -> dict:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(401, "Sign in to Admin.")
+    return _admin_claims(authorization[7:], "access")
+
+
+@app.post("/api/admin/logout", dependencies=[Depends(check_write_origin)])
+async def admin_logout(claims: dict = Depends(verify_admin)) -> dict:
+    session_id = claims["sid"]
+    admin_sessions.pop(session_id, None)
+    for websocket, owner in tuple(admin_sockets.items()):
+        if owner == session_id:
+            await close_socket(websocket, 1008, "Signed out.")
+    return {"status": "signed_out"}
+
 
 class SessionToggleReq(BaseModel):
     active: bool
-    session_name: Optional[str] = None
+    session_name: str | None = Field(default=None, max_length=100)
+    service_id: str | None = Field(default=None, max_length=128)
+    run_id: str | None = Field(default=None, max_length=128)
+    expected_sequence: int | None = Field(default=None, ge=0)
+    action_id: str | None = Field(default=None, max_length=128)
+
 
 async def serialize_service_controls(_=Depends(verify_admin)) -> AsyncIterator[None]:
     async with service_controls_lock:
@@ -296,58 +353,165 @@ async def stop_soniox_task(*, graceful: bool = False) -> None:
         app.state.soniox_finish_requested = None
 
 
-@app.post("/api/admin/session/toggle", dependencies=[Depends(serialize_service_controls)])
-async def toggle_session(req: SessionToggleReq):
-    # Start task
-    if req.active and not getattr(app.state, "soniox_task", None):
-        if not req.session_name:
-            raise HTTPException(status_code=400, detail="session_name is required to start a session")
-        if session_state.audio_device_index == -1:
-            raise HTTPException(status_code=400, detail="Select an audio input before starting captions.")
-            
-        # Empty queue first
-        while not app.state.audio_queue_a.empty():
-            try:
-                app.state.audio_queue_a.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-                
-        session_state.soniox_activated = True
-        session_state.soniox_connected = False
-        session_state.soniox_reconnecting = False
-        session_state.current_session_name = req.session_name
-        session_state.session_start_ts = time.time()
-        
-        await manager.broadcast(session_state.caption_status_message())
-        await stop_rehearsal_for_live_start()
-        start_soniox_task()
-        return {"status": "started", "session_name": session_state.current_session_name}
-        
-    # Stop task
-    elif not req.active and getattr(app.state, "soniox_task", None):
-        session_state.current_session_name = None
-        session_state.finish_recording()
+def _empty_queue(queue: asyncio.Queue) -> None:
+    while not queue.empty():
+        queue.get_nowait()
 
-        await stop_soniox_task(graceful=True)
-        session_state.soniox_activated = False
-        session_state.soniox_connected = False
-        session_state.soniox_reconnecting = False
-        await manager.broadcast(session_state.caption_status_message())
-        return {"status": "stopped"}
-        
-    return {"status": "no_change"}
+
+async def stop_audio_ingest() -> None:
+    session_state.stop_audio_ingest = True
+    if task := getattr(app.state, "audio_ingest_task", None):
+        # PortAudio may be performing a blocking C-level read.
+        await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+
+
+def apply_saved_audio_device() -> None:
+    value = os.environ.get("HARMONI_AUDIO_DEVICE")
+    if not value:
+        return
+    audio = None
+    try:
+        saved = json.loads(value)
+        audio = pyaudio.PyAudio()
+        matches = []
+        for index in range(audio.get_device_count()):
+            info = audio.get_device_info_by_index(index)
+            api = audio.get_host_api_info_by_index(info["hostApi"])["name"]
+            if info["name"] == saved["name"] and api == saved["host_api"] and info["maxInputChannels"] > 0:
+                matches.append((index, info))
+        if len(matches) != 1:
+            raise ValueError("Configured audio input is missing or ambiguous.")
+        index, info = matches[0]
+        session_state.audio_device_index = index
+        session_state.audio_device_name = saved["name"]
+        session_state.audio_host_api = saved["host_api"]
+        session_state.audio_device_channels = min(int(saved["channels"]), int(info["maxInputChannels"]))
+        session_state.audio_device_framerate = int(saved["sample_rate"])
+    except (ValueError, KeyError, OSError, TypeError):
+        session_state.audio_device_index = -1
+        session_state.audio_device_channels = 0
+        logger.warning("Saved audio input could not be matched. Select it in Control Panel.")
+    finally:
+        if audio is not None:
+            audio.terminate()
+
+
+async def _start_capture(name: str, service_id: str | None, started_at: float | None) -> None:
+    global live_passages
+    session_state.soniox_activated = True
+    session_state.soniox_connected = False
+    session_state.soniox_reconnecting = False
+    await stop_rehearsal_for_live_start()
+    _empty_queue(app.state.audio_queue_a)
+    session_state.production_input_paused = False
+    session_state.current_session_name = name
+    session_state.current_service_id = service_id
+    session_state.recording_error = None
+    session_state.session_start_ts = started_at or time.time()
+    live_passages = LivePassages()
+    if service_id:
+        await manager.kick_unauthorized()
+    await manager.broadcast(session_state.caption_status_message())
+    start_soniox_task()
+
+
+async def _end_capture() -> None:
+    session_state.production_input_paused = True
+    session_state.current_session_name = None
+    session_state.finish_recording()
+    await stop_soniox_task(graceful=True)
+    session_state.soniox_activated = False
+    session_state.soniox_connected = False
+    session_state.soniox_reconnecting = False
+    await manager.broadcast(session_state.caption_status_message())
+
+
+async def _end_durable(service_id: str, action_id: str, expected: int, *, interrupted: bool = False) -> dict:
+    global pending_end
+    await asyncio.to_thread(store.begin_end, service_id, action_id=action_id, expected_sequence=expected)
+    pending_end = (service_id, action_id, expected, interrupted)
+    if service_id == session_state.current_service_id and session_state.soniox_activated:
+        await _end_capture()
+    await persist_passages(service_id, live_passages.flush())
+    if service_id in passage_backlog and passage_backlog[service_id]:
+        raise HTTPException(503, "Final captions are pending storage. Retry the same End command.")
+    service = await asyncio.to_thread(store.end_service, service_id, action_id=action_id, interrupted=interrupted)
+    pending_end = None
+    await asyncio.to_thread(export_service_subtitles, service_id)
+    if not interrupted:
+        try:
+            await asyncio.to_thread(archive_transfer.queue_service, service_id)
+        except sqlite3.Error:
+            logger.warning("Hosted transfer remains pending for a sealed service.")
+        await asyncio.to_thread(store.close_due_days)
+    return service
+
+
+@app.post("/api/admin/session/toggle", dependencies=[Depends(check_write_origin), Depends(serialize_service_controls)])
+async def toggle_session(req: SessionToggleReq) -> dict:
+    if req.active and getattr(app.state, "hosting_draining", False):
+        raise HTTPException(409, "The booth is finishing. Start a new Harmoni run first.")
+    if req.service_id is None:
+        if session_state.current_service_id:
+            raise HTTPException(409, "Refresh Admin before controlling this service.")
+        if req.active and not getattr(app.state, "soniox_task", None):
+            if not req.session_name or not req.session_name.strip():
+                raise HTTPException(400, "Enter a service name.")
+            if session_state.audio_device_index == -1:
+                raise HTTPException(400, "Select an audio input before starting captions.")
+            await _start_capture(req.session_name.strip(), None, None)
+            return {"status": "started", "session_name": session_state.current_session_name}
+        if not req.active and getattr(app.state, "soniox_task", None):
+            await _end_capture()
+            return {"status": "stopped"}
+        return {"status": "no_change"}
+
+    if req.run_id != RUN_ID or req.expected_sequence is None or not req.action_id:
+        raise HTTPException(409, "Refresh the booth status and retry with the current service.")
+    current_status = await asyncio.to_thread(store.status, RUN_ID)
+    current = current_status["service"]
+    service_id = req.service_id
+    if req.active:
+        if session_state.audio_device_index == -1:
+            raise HTTPException(400, "Select an audio input before starting captions.")
+        if session_state.soniox_activated and session_state.current_service_id != service_id:
+            raise HTTPException(409, "End the active service first.")
+        service = await asyncio.to_thread(store.start_service, service_id, run_id=RUN_ID,
+                                          action_id=req.action_id, expected_sequence=req.expected_sequence)
+        # A repeated Start must never reopen the provider or an already ended service.
+        confirmed = (await asyncio.to_thread(store.status, RUN_ID))["service"]
+        if (not session_state.soniox_activated and confirmed is not None
+                and confirmed["service_id"] == service_id and confirmed["state"] == "live"):
+            await _start_capture(service["name"], service_id, service["started_at"])
+        outcome = "started" if confirmed and confirmed["service_id"] == service_id and confirmed["state"] == "live" else "no_change"
+    else:
+        if not current or current["service_id"] != service_id:
+            raise HTTPException(409, "That service is no longer the current booth service.")
+        service = await _end_durable(service_id, req.action_id, req.expected_sequence)
+        outcome = "stopped"
+    return {**await service_status(include_passages=False), "status": outcome, "service": service}
+
 
 @app.get("/api/admin/token")
 async def get_token(_=Depends(verify_admin)):
     return {"active_token": session_state.admin_token}
 
-@app.post("/api/admin/token")
-async def update_token(req: TokenUpdateReq, _=Depends(verify_admin)):
-    # Update active token
-    session_state.admin_token = req.new_token
-    
-    # Gracefully kick all currently connected clients that don't match the new token rules
-    await manager.kick_unauthorized()
+@app.post("/api/admin/token", dependencies=[Depends(check_write_origin), Depends(serialize_service_controls)])
+async def update_token(req: TokenUpdateReq):
+    new_passphrase = req.new_token.strip()
+    if not new_passphrase or len(new_passphrase) > 128:
+        raise HTTPException(422, "Enter an audience passphrase of up to 128 characters.")
+    if new_passphrase != session_state.admin_token:
+        previous = session_state.admin_token
+        session_state.admin_token = new_passphrase
+        try:
+            await asyncio.to_thread(store.revoke_readers)
+        except sqlite3.Error as error:
+            session_state.admin_token = previous
+            raise HTTPException(503, "Could not save audience access. The prior passphrase still works.") from error
+        await manager.kick_unauthorized()
+        for websocket in tuple(durable_sockets):
+            await close_socket(websocket, 1008, "Audience passphrase changed.")
     
     return {"status": "success", "active_token": session_state.admin_token}
     
@@ -445,11 +609,15 @@ async def get_audio_devices(_=Depends(verify_admin)):
 class AudioDeviceUpdateReq(BaseModel):
     device_index: Optional[Union[int, str]] = None
 
-@app.post("/api/admin/audio-device", dependencies=[Depends(serialize_service_controls)])
+@app.post("/api/admin/audio-device", dependencies=[Depends(check_write_origin), Depends(serialize_service_controls)])
 async def update_audio_device(req: AudioDeviceUpdateReq):
     """Validate the new source, then let the old ingest stop cooperatively."""
+    if getattr(app.state, "hosting_draining", False):
+        raise HTTPException(409, "The booth is finishing. Start a new Harmoni run first.")
     device_index = req.device_index
     sample = None
+    device_name = None
+    host_api = None
     rate = RATE
     channels = 1
     if isinstance(device_index, str):
@@ -471,17 +639,23 @@ async def update_audio_device(req: AudioDeviceUpdateReq):
             channels = info.get("maxInputChannels", 0)
             if channels <= 0:
                 raise ValueError("The device has no input channels.")
+            device_name = info.get("name")
+            if info.get("hostApi") is not None:
+                host_api = audio_interface.get_host_api_info_by_index(info["hostApi"])["name"]
+            if actual_rate := info.get("defaultSampleRate"):
+                rate = int(actual_rate)
         except (OSError, ValueError) as error:
             raise HTTPException(status_code=400, detail="Select an available audio input.") from error
         finally:
             audio_interface.terminate()
 
+    await stop_rehearsal_for_live_start()
     # Finish the old upstream before switching the PCM format or starting a new connection.
     resume_translation = getattr(app.state, "soniox_task", None) is not None
     if resume_translation:
+        await stop_soniox_task(graceful=True)
         session_state.soniox_connected = False
         session_state.soniox_reconnecting = True
-        await stop_soniox_task()
         await manager.broadcast(session_state.caption_status_message())
 
     session_state.stop_audio_ingest = True
@@ -491,6 +665,8 @@ async def update_audio_device(req: AudioDeviceUpdateReq):
         await asyncio.shield(asyncio.gather(old_ingest, return_exceptions=True))
 
     session_state.audio_device_index = device_index
+    session_state.audio_device_name = device_name
+    session_state.audio_host_api = host_api
     session_state.audio_device_channels = channels
     session_state.audio_device_framerate = rate
     session_state.audio_last_received_ts = 0.0
@@ -520,64 +696,483 @@ async def update_audio_device(req: AudioDeviceUpdateReq):
         "active_channels": session_state.audio_device_channels
     }
     
+async def receive_admin_auth(websocket: WebSocket, token: str) -> str:
+    if not same_origin(websocket):
+        raise HTTPException(401, "Invalid Admin origin.")
+    claims = await verify_admin(f"Bearer {token}")
+    admin_sockets[websocket] = claims["sid"]
+    return claims["sid"]
+
+
 @app.websocket("/ws/admin/rehearsal")
 async def admin_rehearsal(websocket: WebSocket) -> None:
     await websocket.accept()
     try:
         auth_data = await asyncio.wait_for(websocket.receive_json(), timeout=5.0)
-        request = RehearsalRequest.model_validate(auth_data)
-        await verify_admin(f"Bearer {request.token}")
+        versioned = "source" in auth_data
+        if versioned:
+            request = PrivateRehearsalRequest.model_validate(auth_data)
+            await receive_admin_auth(websocket, request.access_token)
+            filename = request.source.sample_id if request.source.type == "file" else None
+        else:
+            legacy = RehearsalRequest.model_validate(auth_data)
+            await receive_admin_auth(websocket, legacy.token)
+            filename = legacy.filename
     except WebSocketDisconnect:
         return
     except Exception:
-        await websocket.close(code=1008)
+        await close_socket(websocket, 1008)
         return
 
-    await run_private_rehearsal(
-        websocket,
-        request.filename,
-        live_connecting=session_state.soniox_activated and not session_state.soniox_connected,
-    )
+    try:
+        if getattr(app.state, "hosting_draining", False):
+            await websocket.send_json({"type": "error", "detail": "The booth is finishing."})
+            await close_socket(websocket, 1008)
+            return
+        await run_private_rehearsal(
+            websocket, filename, session=session_state, versioned=versioned,
+            live_connecting=session_state.soniox_activated and not session_state.soniox_connected,
+            live_active=session_state.soniox_activated,
+        )
+    finally:
+        admin_sockets.pop(websocket, None)
+
+
+async def admin_stream(websocket: WebSocket, *, audio: bool) -> None:
+    await websocket.accept()
+    connected = False
+    try:
+        auth = await asyncio.wait_for(websocket.receive_json(), timeout=5.0)
+        await receive_admin_auth(websocket, auth["token"])
+        if audio:
+            await manager.connect_viz(websocket)
+        else:
+            await manager.connect_admin_captions(websocket, session_state)
+        connected = True
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        await close_socket(websocket, 1008)
+    finally:
+        admin_sockets.pop(websocket, None)
+        if connected:
+            if audio:
+                manager.disconnect_viz(websocket)
+            else:
+                manager.disconnect(websocket, is_admin=True)
 
 
 @app.websocket("/ws/admin/audio")
-async def admin_audio_viz(websocket: WebSocket):
-    await websocket.accept()
-    
-    async def safe_close(code: int):
-        try:
-            await websocket.close(code=code)
-        except Exception:
-            pass
+async def admin_audio_viz(websocket: WebSocket) -> None:
+    await admin_stream(websocket, audio=True)
 
+
+@app.websocket("/ws/admin/captions")
+async def admin_captions(websocket: WebSocket) -> None:
+    await admin_stream(websocket, audio=False)
+
+
+async def close_socket(websocket: WebSocket, code: int, reason: str = "") -> None:
     try:
-        auth_data = await asyncio.wait_for(websocket.receive_json(), timeout=5.0)
-    except Exception:
-        await safe_close(1008)
+        await websocket.close(code=code, reason=reason)
+    except (RuntimeError, WebSocketDisconnect):
+        pass
+
+
+async def persist_passages(service_id: str, passages: list) -> None:
+    pending = passage_backlog.setdefault(service_id, {})
+    pending.update((passage.passage_id, passage) for passage in passages)
+    for passage in tuple(pending.values()):
+        try:
+            await asyncio.to_thread(
+                store.append_passage, service_id, passage.id_text, passage.en_text,
+                passage_id=passage.passage_id, start_ms=passage.start_ms, end_ms=passage.end_ms,
+                audio_ranges=passage.audio_ranges, gap=passage.gap,
+            )
+        except sqlite3.Error:
+            logger.warning("Caption storage unavailable. Machine captions remain active.")
+            break
+        pending.pop(passage.passage_id, None)
+
+
+async def observe_live_captions(message: dict) -> None:
+    service_id = session_state.current_service_id
+    if not service_id:
         return
-        
-    token = auth_data.get("token")
-    if not token:
-        await safe_close(1008)
+    if message.get("caption_state") in {"reconnecting", "ended"}:
+        passages = live_passages.flush()
+        if message["caption_state"] == "reconnecting":
+            live_passages.mark_discontinuity()
+    elif "tokens" in message or message.get("finished"):
+        passages = live_passages.observe(message)
+    else:
         return
-        
+    await persist_passages(service_id, passages)
+
+
+def _read_delivery(identity: str | None, service_id: str, cursor: int | None) -> tuple[dict | None, list[dict]]:
+    with store.transaction(write=False) as database:
+        store.authorize_reader(identity, service_id, database)
+        if cursor is not None:
+            try:
+                return None, store.events(service_id, cursor, database)
+            except DomainError as error:
+                if error.status != 409:
+                    raise
+        return store.snapshot(service_id, database), []
+
+
+async def durable_listener(websocket: WebSocket, auth: dict) -> None:
+    service_id = auth.get("service_id")
+    cursor = auth.get("after")
+    if (not same_origin(websocket) or not isinstance(service_id, str) or not service_id or len(service_id) > 128
+            or (cursor is not None and (not isinstance(cursor, int) or cursor < 0))):
+        await close_socket(websocket, 1008, "Service access unavailable.")
+        return
+    identity = viewer_identity(websocket)
+    last_runtime = None
+    live_ready = False
+    disconnected = asyncio.create_task(websocket.receive())
+    authorized_at = 0.0
     try:
-        payload = jwt.decode(token, session_state.jwt_secret, algorithms=["HS256"])
-        if payload.get("type") != "access":
-            await safe_close(1008)
-            return
-    except Exception:
-        # Catch expired or invalid signatures
-        await safe_close(1008)
-        return
-        
-    await manager.connect_viz(websocket)
-    try:
-        while True:
-            # Continually read to detect client disconnects
-            await websocket.receive_text()
-    except Exception as e:
-        # Catch WebSocketDisconnect and any other errors that cause disconnects
-        logger.info(f"Admin viz websocket disconnected: {e}")
+        await asyncio.to_thread(store.authorize_reader, identity, service_id)
+        durable_sockets.add(websocket)
+        while not disconnected.done():
+            try:
+                snapshot, events = await asyncio.to_thread(_read_delivery, identity, service_id, cursor)
+                authorized_at = time.monotonic()
+            except sqlite3.Error:
+                if not live_ready or time.monotonic() - authorized_at > 30:
+                    raise
+                snapshot, events = None, []
+            if snapshot is not None:
+                await websocket.send_json({"type": "snapshot", **snapshot})
+                cursor = snapshot["cursor"]
+            for event in events:
+                await websocket.send_json({**event, "replay": not live_ready})
+                cursor = event["cursor"]
+            if len(events) == 250:
+                continue
+            if not live_ready:
+                await websocket.send_json({"type": "ready", "service_id": service_id})
+                live_ready = True
+            if service_id == session_state.current_service_id:
+                state = session_state.caption_status().caption_state
+                interim = dict(live_passages.interim)
+                backlog = passage_backlog.get(service_id)
+                if backlog and not any(interim.values()):
+                    last = next(reversed(backlog.values()))
+                    interim = {"id": last.id_text, "en": last.en_text}
+                runtime = (state, interim, bool(backlog))
+                if runtime != last_runtime:
+                    await websocket.send_json({
+                        "type": "interim", "service_id": service_id, **interim,
+                        "status": state, "storage_pending": runtime[2],
+                    })
+                    last_runtime = runtime
+            await asyncio.wait((disconnected,), timeout=0.30)
+    except DomainError:
+        await close_socket(websocket, 1008, "Service access unavailable.")
+    except sqlite3.Error:
+        await close_socket(websocket, 1013, "Caption history temporarily unavailable.")
+    except (WebSocketDisconnect, RuntimeError):
+        pass
     finally:
-        manager.disconnect_viz(websocket)
+        durable_sockets.discard(websocket)
+        disconnected.cancel()
+        await asyncio.gather(disconnected, return_exceptions=True)
+
+
+async def close_at_cutoff() -> None:
+    while True:
+        try:
+            async with service_controls_lock:
+                if pending_end is not None:
+                    service_id, action_id, expected, interrupted = pending_end
+                    await _end_durable(service_id, action_id, expected, interrupted=interrupted)
+                await asyncio.to_thread(store.close_due_days)
+        except (sqlite3.Error, DomainError, HTTPException):
+            logger.warning("Could not reconcile automatic day closure.")
+        await asyncio.sleep(2 if pending_end is not None else 15)
+
+
+def lookup_clip(service_id: str, passage_id: str, context: int = 0) -> tuple[bytes, str] | None:
+    detail = store.passage_detail(service_id, passage_id)
+    ranges = detail["audio_ranges"]
+    result = passage_clip(service_id, ranges, context)
+    if result is None and ranges and service_id == session_state.current_service_id and session_state.soniox_activated:
+        return b"", "pending"
+    return result
+
+
+def export_service_subtitles(service_id: str) -> None:
+    try:
+        export_subtitles(store.snapshot(service_id))
+    except (OSError, ValueError, sqlite3.Error):
+        logger.warning("Sealed subtitle exports need recovery.")
+
+
+def recover_local_artifacts(service_id: str | None = None, *, recheck_ready: bool = False) -> None:
+    recover_recordings(service_id, recheck_ready=recheck_ready)
+    if service_id:
+        export_service_subtitles(service_id)
+        return
+    for service in store.services():
+        if service["state"] in {"ended", "interrupted"}:
+            export_service_subtitles(service["service_id"])
+
+
+def _booth_snapshot(include_passages: bool) -> dict:
+    snapshot = store.status(RUN_ID)
+    current = snapshot["service"]
+    service_id = current["service_id"] if current else None
+    runtime = session_state.caption_status().model_dump()
+    state = current["state"] if current else runtime["caption_state"]
+    if state == "live":
+        state = runtime["caption_state"]
+    records = recording_status()
+    service_records = [record for record in records if record["service_id"] == service_id]
+    recording = service_records[-1] if service_records else None
+    if session_state.recording_error:
+        recording = {**(recording or {}), "service_id": service_id, "state": "failed",
+                     "error": session_state.recording_error}
+    elif not recording and current and state in {"ended", "interrupted"}:
+        recording = {"service_id": service_id, "state": "failed", "error": "No service audio was verified."}
+    elif current and state in {"starting", "live", "reconnecting"} and not recording:
+        recording = {"service_id": service_id, "state": "pending"}
+    if recording is not None and service_id and state in {"ended", "interrupted"}:
+        recording["subtitles"] = subtitle_status(service_id) or {"state": "pending"}
+
+    receipts = {"text": "unavailable", "eligibility": "unavailable", "audio": "unavailable"}
+    if service_id and current["state"] == "ended":
+        archive_status = archive_transfer.status(service_id)
+        for kind, external in (("text", "transcript"), ("eligibility", "eligibility"), ("audio", "audio")):
+            receipts[kind] = "received" if archive_status.get(external, {}).get("state") == "acknowledged" else "pending"
+
+    now = time.time()
+    service_day = snapshot.get("service_day") or {}
+    services = sorted(store.services(RUN_ID), key=lambda item: item["created_at"])
+    production = {item["service_id"] for item in services if item["state"] != "prepared"}
+    recorded = {record["service_id"] for record in records if record["state"] == "ready"}
+    safe = (not session_state.soniox_activated and not session_state.recording_error and production <= recorded
+            and not any(record["state"] != "ready" for record in records)
+            and (not production or service_day.get("closed_at") is not None or state == "interrupted"))
+
+    return {
+        **snapshot,
+        "service_day_id": snapshot["day"],
+        "service_id": service_id,
+        "service_name": current["name"] if current else None,
+        "services": services,
+        "sequence": snapshot["sequence"],
+        "state": state,
+        "admission": "open" if current and current["state"] == "live" else "closed",
+        "local_safe": safe,
+        "recording": recording,
+        "recordings": records,
+        "handoff": receipts,
+        "captions": runtime,
+        "interim": dict(live_passages.interim) if service_id == session_state.current_service_id else {"id": "", "en": ""},
+        "passages": store.snapshot(service_id)["passages"] if include_passages and service_id else [],
+        "storage_pending": bool(passage_backlog.get(service_id)),
+        "observed_at": now,
+        "input": {
+            "index": session_state.audio_device_index, "channels": session_state.audio_device_channels,
+            "sample_rate": session_state.audio_device_framerate, "last_frame_at": session_state.audio_last_received_ts,
+            "signal": session_state.audio_signal if now - session_state.audio_last_received_ts < 5 else "unavailable",
+        },
+        "active_clients": len(manager.active_connections) + len(durable_sockets),
+        "active_admins": len(manager.admin_connections),
+    }
+
+
+async def service_status(*, include_passages: bool) -> dict:
+    return await asyncio.to_thread(_booth_snapshot, include_passages)
+
+
+@app.get("/api/admin/service-status", dependencies=[Depends(verify_admin)])
+async def admin_service_status() -> dict:
+    return await service_status(include_passages=True)
+
+
+@app.get("/api/admin/samples/{sample_id}", dependencies=[Depends(verify_admin)])
+async def get_admin_sample(sample_id: str) -> FileResponse:
+    try:
+        path = audio_sample_path(sample_id)
+    except ValueError as error:
+        raise HTTPException(404, "Sample unavailable.") from error
+    if sample_id not in list_audio_samples() or not path.is_file():
+        raise HTTPException(404, "Sample unavailable.")
+    return FileResponse(path, headers={"Cache-Control": "private, no-store"})
+
+
+@app.get("/api/admin/services/{service_id}/subtitles/{language}", dependencies=[Depends(verify_admin)])
+def get_admin_subtitles(service_id: str, language: Literal["id", "en"]) -> FileResponse:
+    try:
+        path = subtitle_path(service_id, language)
+    except ValueError:
+        path = None
+    if path is None:
+        raise HTTPException(404, "Sealed subtitle file unavailable.")
+    return FileResponse(path, filename=path.name, media_type="text/plain", headers={"Cache-Control": "private, no-store"})
+
+
+@app.get("/api/verifier/services/{service_id}/live-status")
+async def verifier_live_status(service_id: str, request: Request) -> dict:
+    await asyncio.to_thread(store.verifier_assignment, verifier_identity(request), service_id)
+    if session_state.current_service_id == service_id:
+        status = session_state.caption_status().caption_state
+        interim = dict(live_passages.interim)
+    else:
+        service = (await asyncio.to_thread(store.snapshot, service_id))["service"]
+        status = "ended" if service["state"] in {"ending", "ended", "interrupted"} else "standby"
+        interim = {"id": "", "en": ""}
+    return {"status": status, "interim": interim}
+
+
+@app.get("/health/probe")
+async def probe() -> dict:
+    return {"status": "online", "run_id": RUN_ID, "protocol": 2}
+
+
+async def verify_local(request: Request, authorization: str | None = Header(None)) -> None:
+    client = request.client
+    try:
+        is_loopback = client is not None and ipaddress.ip_address(client.host).is_loopback
+    except ValueError:
+        is_loopback = False
+    # Local management is never forwarded by nginx. Reject proxied requests
+    # independently, even if the loopback proxy itself is the socket peer.
+    proxy_headers = {"forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "cf-connecting-ip"}
+    if (not LOCAL_TOKEN or not is_loopback or proxy_headers.intersection(request.headers)
+            or not authorization or not secrets.compare_digest(
+                authorization.encode(), f"Bearer {LOCAL_TOKEN}".encode(),
+            )):
+        raise HTTPException(404, "Local management unavailable.")
+
+
+class LocalCommand(BaseModel):
+    command: Literal["close_day", "skip_ku2", "emergency_end", "drain"]
+    run_id: str = Field(max_length=128)
+    expected_sequence: int = Field(ge=0)
+    service_id: str | None = Field(default=None, max_length=128)
+    command_id: str = Field(min_length=1, max_length=128)
+    public_admin_failed: bool = False
+    local_admin_failed: bool = False
+    resume_command_id: str | None = Field(default=None, max_length=128)
+
+
+def local_journal(command_id: str, payload: str | None = None, result: dict | None = None) -> dict | None:
+    with store.transaction() as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS local_commands (
+            command_id TEXT PRIMARY KEY, payload TEXT NOT NULL, result TEXT
+        )""")
+        existing = db.execute("SELECT * FROM local_commands WHERE command_id=?", (command_id,)).fetchone()
+        if existing is not None:
+            if payload is not None and existing["payload"] != payload:
+                raise DomainError(409, "This command identifier is already in use.")
+            if result is None:
+                return json.loads(existing["result"]) if existing["result"] else {"status": "pending"}
+            db.execute("UPDATE local_commands SET result=? WHERE command_id=?", (json.dumps(result), command_id))
+        elif payload is not None:
+            db.execute("INSERT INTO local_commands VALUES (?, ?, NULL)", (command_id, payload))
+        return result
+
+
+def local_request(command_id: str) -> LocalCommand | None:
+    with store.connection() as db:
+        row = db.execute("SELECT payload FROM local_commands WHERE command_id=?", (command_id,)).fetchone()
+    return LocalCommand.model_validate_json(row["payload"]) if row else None
+
+
+@app.get("/api/local/status", dependencies=[Depends(verify_local)])
+async def local_status() -> dict:
+    return await service_status(include_passages=False)
+
+
+@app.get("/api/local/commands/{command_id}", dependencies=[Depends(verify_local)])
+async def command_receipt(command_id: str) -> dict:
+    result = await asyncio.to_thread(local_journal, command_id)
+    if result is None:
+        raise HTTPException(404, "Command receipt unavailable.")
+    return result
+
+
+app.include_router(make_service_router(
+    store, verify_admin, lambda: session_state.admin_token, lambda: RUN_ID,
+    clip_provider=lookup_clip, resolve_suggestion=hosted_store.resolve_live_suggestion,
+))
+app.include_router(make_hosted_router(hosted_store, producer_grants=load_producer_grants()))
+
+
+@app.post("/api/local/commands", dependencies=[Depends(verify_local)])
+async def local_command(req: LocalCommand) -> dict:
+    if req.run_id != RUN_ID:
+        raise HTTPException(409, "Recheck the current Harmoni run.")
+    async with service_controls_lock:
+        payload = req.model_dump_json()
+        previous = await asyncio.to_thread(local_journal, req.command_id, payload)
+        if previous and previous.get("status") != "pending":
+            return previous
+        snapshot = await asyncio.to_thread(store.status, RUN_ID)
+        current = snapshot["service"]
+        if req.command == "emergency_end":
+            if (not req.public_admin_failed or not req.local_admin_failed or not req.service_id
+                    or not current or current["service_id"] != req.service_id):
+                raise HTTPException(409, "Recheck both Admin routes and the named live service.")
+            await asyncio.to_thread(store.begin_end, req.service_id, action_id=req.command_id,
+                                    expected_sequence=req.expected_sequence)
+            app.state.hosting_draining = True
+            session_state.production_input_paused = True
+            session_state.current_session_name = None
+            result = {**await service_status(include_passages=False), "status": "accepted",
+                      "requires_drain": True, "command_id": req.command_id}
+            await asyncio.to_thread(local_journal, req.command_id, payload, result)
+            return result
+        if req.command == "drain" and req.resume_command_id:
+            original = await asyncio.to_thread(local_request, req.resume_command_id)
+            receipt = await asyncio.to_thread(local_journal, req.resume_command_id)
+            if (not original or original.command != "emergency_end" or not receipt
+                    or original.run_id != RUN_ID or not current or not req.service_id
+                    or original.service_id != req.service_id or current["service_id"] != req.service_id
+                    or req.expected_sequence != snapshot["sequence"]):
+                raise HTTPException(409, "The confirmed emergency command no longer matches the booth state.")
+            if receipt["status"] == "accepted" and current["state"] == "ending":
+                await _end_durable(req.service_id, original.command_id, original.expected_sequence, interrupted=True)
+            elif current["state"] != "interrupted":
+                raise HTTPException(409, "The selected service is not awaiting emergency drain.")
+            await stop_audio_ingest()
+            await session_state.drain_exports()
+            result = {**await service_status(include_passages=False), "status": "acknowledged",
+                      "command_id": original.command_id}
+            await asyncio.to_thread(local_journal, original.command_id, original.model_dump_json(), result)
+            response = {**result, "command_id": req.command_id}
+            await asyncio.to_thread(local_journal, req.command_id, payload, response)
+            return response
+        if req.command in {"close_day", "skip_ku2"}:
+            if session_state.soniox_activated:
+                raise HTTPException(409, "End the live service in Admin first.")
+            await asyncio.to_thread(
+                store.close_day, RUN_ID, req.expected_sequence, req.command_id, skip=req.command == "skip_ku2",
+            )
+            app.state.hosting_draining = True
+        elif snapshot["sequence"] != req.expected_sequence or session_state.soniox_activated:
+            raise HTTPException(409, "Refresh the service state before retrying recording recovery.")
+        if req.command == "drain":
+            await app.state.recovery_task
+            await session_state.drain_exports()
+            await asyncio.to_thread(recover_local_artifacts, req.service_id, recheck_ready=True)
+            records = await asyncio.to_thread(recording_status)
+            recovered = [record for record in records if record["service_id"] == req.service_id]
+            if recovered and all(record["state"] == "ready" for record in recovered):
+                session_state.recording_error = None
+        else:
+            await stop_rehearsal_for_live_start()
+            await stop_audio_ingest()
+            await session_state.drain_exports()
+        result = {**await service_status(include_passages=False), "status": "acknowledged",
+                  "command_id": req.command_id}
+        await asyncio.to_thread(local_journal, req.command_id, payload, result)
+        return result

@@ -1,0 +1,621 @@
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { UIEvent } from 'react';
+import LegacyViewer from './App';
+import type { FontSize } from './components/DisplaySettings';
+import { focusRing, HarmoniBrand, Icon } from './components/HarmoniUi';
+import { FlagComposer, FlagReceipt, PassageDetails, PassageText, ReaderPanel, ReaderServices, ReaderSettings, primaryButton, secondaryButton } from './components/ReaderPanels';
+import type { Appearance, Receipt } from './components/ReaderPanels';
+import TokenPrompt from './components/TokenPrompt';
+import { useReaderSpeech } from './hooks/useReaderSpeech';
+import useReaderTranscript, { cachedReaderSnapshot, readerCacheKey } from './hooks/useReaderTranscript';
+import useWakeLock from './hooks/useWakeLock';
+import { readPreference, readerRequest, ReaderRequestError, readTabValue, resolveReader, savePreference, saveTabValue, serviceDate, servicePath } from './readerProtocol';
+import type { Edition, Passage, Resolution, ResolveRequest, Service, Snapshot } from './readerProtocol';
+
+const resolutionRefresh = 5_000;
+const appearanceKey = 'harmoni-reader-appearance';
+const expiringCacheKey = 'harmoni-transcription-v1';
+const sizeClasses: Record<FontSize, string> = {
+    small: 'text-lg',
+    regular: 'text-[1.375rem] lg:text-2xl',
+    large: 'text-[1.75rem] lg:text-[2rem]',
+};
+
+function initialAppearance(): Appearance {
+    const saved = readPreference(appearanceKey);
+    if (saved === 'system' || saved === 'day' || saved === 'night') return saved;
+    const legacy = readPreference('theme');
+    return legacy === 'light' ? 'day' : legacy === 'dark' ? 'night' : 'system';
+}
+
+function pinnedService(): string | undefined {
+    const pin: unknown = window.history.state?.harmoniService;
+    return typeof pin === 'string' ? pin : undefined;
+}
+
+function rememberService(serviceId: string | undefined) {
+    window.history.replaceState({ ...window.history.state, harmoniService: serviceId }, '');
+}
+
+const screenText = {
+    connecting: ['Connecting', 'Connecting to Harmoni', 'Captions will appear here once you are connected.'],
+    standby: ['On standby', 'Waiting for the next service', 'New captions will appear when the church team starts the service.'],
+    starting: ['Starting', 'Captions are starting', 'Stay on this page while the translation service connects.'],
+    live: ['Live', 'Waiting for the speaker', 'English captions appear as the service is spoken.'],
+    reconnecting: ['Reconnecting', 'Reconnecting captions', 'Harmoni will check the connection again automatically.'],
+    ended: ['Service ended', 'The service has ended', 'The transcript remains available for this service.'],
+    pending: ['Pending', 'Transcript is unavailable', 'Harmoni has not confirmed that this service’s transcript is available yet.'],
+    auth: ['Join', 'Join the service', 'Enter the audience passphrase to view eligible services.'],
+} as const;
+
+type Status = keyof typeof screenText;
+type Panel = 'settings' | 'services' | 'passage' | 'flag' | null;
+
+interface ReadingAnchor {
+    id: string;
+    offset: number;
+}
+
+function paneAnchor(pane: HTMLElement | null): ReadingAnchor | null {
+    if (!pane) return null;
+    const top = pane.getBoundingClientRect().top;
+    const first = Array.from(pane.querySelectorAll<HTMLElement>('[data-passage]')).find(item => item.getBoundingClientRect().bottom > top);
+    return first?.dataset.passage ? { id: first.dataset.passage, offset: first.getBoundingClientRect().top - top } : null;
+}
+
+function findPassage(pane: HTMLElement | null, passageId: string) {
+    if (!pane) return null;
+    return Array.from(pane.querySelectorAll<HTMLElement>('[data-passage]')).find(item => item.dataset.passage === passageId) ?? null;
+}
+
+function ViewerSwitch({ label, checked, disabled, reason, onClick }: {
+    label: string;
+    checked: boolean;
+    disabled: boolean;
+    reason?: string;
+    onClick: () => void;
+}) {
+    return (
+        <button type="button" role="switch" aria-checked={checked} disabled={disabled} title={reason}
+            className={`flex min-h-11 min-w-0 items-center justify-center gap-1.5 rounded-lg px-1.5 text-xs font-semibold disabled:opacity-55 sm:gap-2 sm:px-3 sm:text-sm ${focusRing}`}
+            onClick={onClick}>
+            {label}
+            <span aria-hidden="true" className={`flex h-[1.125rem] w-8 shrink-0 items-center rounded-full border px-0.5 ${checked
+                ? 'justify-end border-[var(--harmoni-primary)] bg-[var(--harmoni-primary)] text-[var(--harmoni-on-primary)]'
+                : 'justify-start border-[var(--harmoni-boundary)] bg-[var(--harmoni-field)] text-[var(--harmoni-secondary)]'}`}>
+                <span className="size-3 shrink-0 rounded-full border border-current bg-current" />
+            </span>
+        </button>
+    );
+}
+
+const dockIconClass = `grid size-11 place-items-center rounded-lg border border-[var(--harmoni-boundary)] aria-expanded:border-[var(--harmoni-primary)] aria-expanded:bg-[var(--harmoni-primary)] aria-expanded:text-[var(--harmoni-on-primary)] ${focusRing}`;
+
+function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
+    const [resolution, setResolution] = useState<Resolution | null>(null);
+    const [offline, setOffline] = useState(false);
+    const [error, setError] = useState('');
+    const [busy, setBusy] = useState(false);
+    const [panel, setPanel] = useState<Panel>(null);
+    const [theme, setTheme] = useState<Appearance>(initialAppearance);
+    const [size, setSize] = useState<FontSize>(() => {
+        const stored = readPreference('fontSize');
+        return stored === 'large' || stored === 'small' ? stored : 'regular';
+    });
+    const [showOriginal, setShowOriginal] = useState(() => readPreference('showOriginal') === 'true');
+    const [following, setFollowing] = useState(true);
+    const [selected, setSelected] = useState<string | null>(null);
+    const [flag, setFlag] = useState<{ passage: Passage; editionId: string | null } | null>(null);
+    const [flagReceipts, setFlagReceipts] = useState<Record<string, Receipt>>({});
+    const [seenCorrections, setSeenCorrections] = useState<Record<string, number>>({});
+    const main = useRef<HTMLElement>(null);
+    const english = useRef<HTMLDivElement>(null);
+    const indonesian = useRef<HTMLDivElement>(null);
+    const settingsTrigger = useRef<HTMLButtonElement>(null);
+    const servicesTrigger = useRef<HTMLButtonElement>(null);
+    const passageTrigger = useRef<HTMLElement | null>(null);
+    const flagTrigger = useRef<HTMLButtonElement>(null);
+    const backToFlag = useRef(false);
+    const pin = useRef(pinnedService());
+    const activeRequest = useRef<AbortController | null>(null);
+    const resolutionRef = useRef<Resolution | null>(null);
+    const trackScroll = useRef(new WeakMap<HTMLDivElement, { top: number; scripted?: number; anchor: ReadingAnchor | null }>());
+    const savedReturn = useRef<{ anchor: ReadingAnchor | null; top: number; following: boolean } | null>(null);
+    const followingRef = useRef(true);
+
+    const selectedService = resolution?.service ?? null;
+    const serviceId = selectedService?.service_id;
+    const isLive = resolution?.phase === 'live';
+    const hasContent = resolution?.phase === 'live' || resolution?.phase === 'ended';
+    const speech = useReaderSpeech(Boolean(isLive && !offline), serviceId);
+    const { requestWakeLock, releaseWakeLock } = useWakeLock();
+
+    const updateResolution = useCallback((value: Resolution) => {
+        if (value.service && value.service.service_id !== pin.current) {
+            pin.current = value.service.service_id;
+            rememberService(pin.current);
+        }
+        resolutionRef.current = value;
+        setResolution(value);
+    }, []);
+
+    const loseAccess = useCallback((id: string) => {
+        saveTabValue(readerCacheKey(id), null);
+        updateResolution({ phase: 'auth', service: null, services: [], current_service: null });
+        setPanel(null);
+        setError('Enter the current passphrase to restore access.');
+    }, [updateResolution]);
+
+    const updateService = useCallback((service: Service) => {
+        const current = resolutionRef.current;
+        if (!current || current.service?.service_id !== service.service_id) return;
+        const phase = service.state === 'interrupted' ? 'pending'
+            : service.state === 'ended' ? 'ended' : current.phase;
+        updateResolution({ ...current, phase, service });
+    }, [updateResolution]);
+
+    const transcript = useReaderTranscript({
+        service: selectedService,
+        available: hasContent,
+        live: Boolean(isLive),
+        offline,
+        onAccessLost: loseAccess,
+        onService: updateService,
+        onNewEnglish: speech.speakLatest,
+        onInterruption: speech.cancel,
+    });
+
+    const resolve = useCallback(async (request: ResolveRequest, explicit = false) => {
+        if (activeRequest.current && !explicit) return false;
+        activeRequest.current?.abort();
+        const controller = new AbortController();
+        activeRequest.current = controller;
+        if (explicit) {
+            setBusy(true);
+            setError('');
+        }
+        try {
+            const value = await resolveReader(request, controller.signal);
+            if (controller.signal.aborted) return false;
+            setOffline(false);
+            if (value.phase === 'auth' && pin.current) saveTabValue(readerCacheKey(pin.current), null);
+            if (value.phase !== 'auth') {
+                savePreference(expiringCacheKey, null);
+                setError('');
+            }
+            updateResolution(value);
+            return value.phase !== 'auth';
+        } catch (failure) {
+            if (controller.signal.aborted) return false;
+            const restoreOffline = () => {
+                setOffline(true);
+                const cached = pin.current && !resolutionRef.current ? cachedReaderSnapshot(pin.current) : null;
+                if (cached) {
+                    updateResolution({ phase: cached.service.state === 'live' ? 'live' : 'ended', service: cached.service, services: [], current_service: null });
+                }
+            };
+            if (failure instanceof ReaderRequestError) {
+                if ([404, 405].includes(failure.status) && !pin.current && !resolutionRef.current) {
+                    onLegacy();
+                } else if (failure.status === 401) {
+                    if (pin.current) saveTabValue(readerCacheKey(pin.current), null);
+                    updateResolution({ phase: 'auth', service: null, services: [], current_service: null });
+                    setError('Invalid passphrase. Ask the church team for the current passphrase.');
+                } else if ([403, 404].includes(failure.status)) {
+                    if (pin.current) saveTabValue(readerCacheKey(pin.current), null);
+                    if (!explicit || !resolutionRef.current) {
+                        updateResolution({ phase: 'pending', service: null, services: [], current_service: null });
+                    }
+                    setError('This service is unavailable to this browser.');
+                } else if (failure.status === 409 && explicit) {
+                    setError('The current service changed. Check the available service and try again.');
+                } else {
+                    restoreOffline();
+                    setError('Harmoni could not confirm service access. Try again when the connection returns.');
+                }
+            } else {
+                restoreOffline();
+                if (explicit) setError('Harmoni could not confirm service access. Try again when the connection returns.');
+            }
+            return false;
+        } finally {
+            if (activeRequest.current === controller) {
+                activeRequest.current = null;
+                if (explicit) setBusy(false);
+            }
+        }
+    }, [onLegacy, updateResolution]);
+
+    useEffect(() => {
+        const refresh = () => {
+            if (document.visibilityState === 'hidden') return;
+            if (resolutionRef.current?.phase === 'auth') return;
+            void resolve(pin.current ? { service_id: pin.current } : {});
+        };
+        refresh();
+        const poll = window.setInterval(refresh, resolutionRefresh);
+        window.addEventListener('online', refresh);
+        document.addEventListener('visibilitychange', refresh);
+        return () => {
+            window.clearInterval(poll);
+            window.removeEventListener('online', refresh);
+            document.removeEventListener('visibilitychange', refresh);
+            activeRequest.current?.abort();
+            activeRequest.current = null;
+        };
+    }, [resolve]);
+
+    useEffect(() => {
+        const scheme = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: dark)') : null;
+        const apply = () => {
+            const dark = theme === 'night' || (theme === 'system' && Boolean(scheme?.matches));
+            document.documentElement.dataset.harmoniTheme = theme;
+            document.documentElement.classList.toggle('dark', dark);
+        };
+        apply();
+        savePreference(appearanceKey, theme);
+        if (theme !== 'system' || !scheme) return;
+        scheme.addEventListener('change', apply);
+        return () => scheme.removeEventListener('change', apply);
+    }, [theme]);
+    useEffect(() => savePreference('fontSize', size), [size]);
+    useEffect(() => savePreference('showOriginal', String(showOriginal)), [showOriginal]);
+    useEffect(() => {
+        if (isLive) void requestWakeLock();
+        else releaseWakeLock();
+    }, [isLive, requestWakeLock, releaseWakeLock]);
+
+    useEffect(() => {
+        const viewport = window.visualViewport;
+        if (!viewport) return;
+        const resize = () => {
+            if (viewport.scale !== 1) {
+                main.current?.style.removeProperty('--reader-viewport');
+                return;
+            }
+            main.current?.style.setProperty('--reader-viewport', `${viewport.height}px`);
+            if (document.activeElement instanceof HTMLInputElement) {
+                document.activeElement.scrollIntoView?.({ block: 'nearest' });
+            }
+        };
+        resize();
+        viewport.addEventListener('resize', resize);
+        return () => viewport.removeEventListener('resize', resize);
+    }, []);
+
+    const moveScroll = useCallback((pane: HTMLDivElement | null, top: number) => {
+        if (!pane) return;
+        const previous = pane.scrollTop;
+        pane.scrollTop = top;
+        trackScroll.current.set(pane, {
+            top: pane.scrollTop, scripted: previous !== pane.scrollTop ? pane.scrollTop : undefined, anchor: paneAnchor(pane),
+        });
+    }, []);
+
+    const anchorScroll = useCallback((pane: HTMLDivElement | null, anchor: ReadingAnchor | null) => {
+        const item = anchor && findPassage(pane, anchor.id);
+        if (pane && item && anchor) {
+            moveScroll(pane, pane.scrollTop + item.getBoundingClientRect().top - pane.getBoundingClientRect().top - anchor.offset);
+        }
+    }, [moveScroll]);
+
+    const setFollow = useCallback((value: boolean) => {
+        followingRef.current = value;
+        setFollowing(value);
+    }, []);
+
+    const followLive = useCallback(() => {
+        setFollow(true);
+        for (const pane of [english.current, indonesian.current]) {
+            if (pane) moveScroll(pane, pane.scrollHeight);
+        }
+    }, [moveScroll, setFollow]);
+
+    useEffect(() => {
+        savedReturn.current = null;
+        trackScroll.current = new WeakMap();
+        setSelected(null);
+        setFlag(null);
+        setSeenCorrections(readTabValue<Record<string, number>>(`harmoni-corrections-seen:${serviceId}`) ?? {});
+        setFollow(Boolean(resolutionRef.current?.phase === 'live'));
+        if (english.current) moveScroll(english.current, 0);
+        if (indonesian.current) moveScroll(indonesian.current, 0);
+    }, [serviceId, moveScroll, setFollow]);
+
+    useLayoutEffect(() => {
+        if (!panel && isLive && followingRef.current) {
+            followLive();
+            return;
+        }
+        for (const pane of [english.current, indonesian.current]) {
+            if (!pane) continue;
+            anchorScroll(pane, trackScroll.current.get(pane)?.anchor ?? null);
+        }
+    // Dismissal must not move a reading anchor held while the panel was open.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [transcript.passages, transcript.draft, showOriginal, size, isLive, followLive, anchorScroll]);
+
+    const handleScroll = (event: UIEvent<HTMLDivElement>) => {
+        const pane = event.currentTarget;
+        const stored = trackScroll.current.get(pane);
+        const anchor = paneAnchor(pane);
+        const top = pane.scrollTop;
+        trackScroll.current.set(pane, { anchor, top });
+        if (stored?.scripted === top) return;
+        if (top < (stored?.top ?? 0) - 3) setFollow(false);
+        if (isLive && top > (stored?.top ?? 0) && pane.scrollHeight - top - pane.clientHeight < 20) setFollow(true);
+        if (!followingRef.current) anchorScroll(pane === english.current ? indonesian.current : english.current, anchor);
+    };
+
+    const closePanel = () => {
+        if (panel === 'flag') {
+            backToFlag.current = true;
+            setPanel('passage');
+            setFlag(null);
+            return;
+        }
+        if (panel === 'passage' && savedReturn.current) {
+            const previous = savedReturn.current;
+            savedReturn.current = null;
+            if (previous.anchor) anchorScroll(english.current, previous.anchor);
+            else moveScroll(english.current, previous.top);
+            anchorScroll(indonesian.current, previous.anchor);
+            setFollow(previous.following);
+        }
+        const returnTo = panel === 'settings' ? settingsTrigger.current : panel === 'services' ? servicesTrigger.current : passageTrigger.current;
+        setPanel(null);
+        const previousPassage = findPassage(english.current, paneAnchor(english.current)?.id ?? '')?.querySelector('button');
+        (returnTo?.isConnected ? returnTo : previousPassage)?.focus({ preventScroll: true });
+    };
+
+    useLayoutEffect(() => {
+        if (panel === 'passage' && backToFlag.current) {
+            backToFlag.current = false;
+            // Run after the new sheet's default focus.
+            queueMicrotask(() => flagTrigger.current?.focus({ preventScroll: true }));
+        }
+    }, [panel]);
+
+    const openPassage = (passage: Passage, trigger: HTMLElement) => {
+        passageTrigger.current = trigger;
+        setSelected(passage.passage_id);
+        if (transcript.corrections.includes(passage.passage_id)) {
+            const next = { ...seenCorrections, [passage.passage_id]: passage.revision };
+            setSeenCorrections(next);
+            saveTabValue(`harmoni-corrections-seen:${serviceId}`, next);
+        }
+        setPanel('passage');
+    };
+
+    const currentPassage = transcript.passages.find(item => item.passage_id === selected);
+    const earlier = transcript.corrections.map(id => transcript.passages.find(passage => passage.passage_id === id))
+        .filter((passage): passage is Passage => {
+            if (!passage || seenCorrections[passage.passage_id] === passage.revision) return false;
+            const element = findPassage(english.current, passage.passage_id);
+            return Boolean(element && english.current && element.getBoundingClientRect().bottom < english.current.getBoundingClientRect().top);
+        });
+    const openEarlier = (trigger: HTMLElement) => {
+        const passage = earlier[0];
+        if (!passage) return;
+        savedReturn.current = { anchor: paneAnchor(english.current), top: english.current?.scrollTop ?? 0, following: followingRef.current };
+        setFollow(false);
+        anchorScroll(english.current, { id: passage.passage_id, offset: 0 });
+        anchorScroll(indonesian.current, { id: passage.passage_id, offset: 0 });
+        openPassage(passage, trigger);
+    };
+
+    const openService = async (service: Service, join = false) => {
+        if (await resolve({ service_id: service.service_id, ...(join ? { join: true } : {}) }, true)) closePanel();
+    };
+    const openLatest = () => {
+        pin.current = undefined;
+        rememberService(undefined);
+        void resolve({}, true);
+    };
+    const checkFlag = async () => {
+        if (!flag || !serviceId) return false;
+        const checked = await resolveReader({ service_id: serviceId });
+        if (checked.service?.service_id !== serviceId || !['live', 'ended'].includes(checked.phase)) return false;
+        if (flag.editionId) {
+            const edition = await readerRequest<Edition>(servicePath(serviceId, 'editions/current'));
+            return edition.edition_id === flag.editionId && edition.passages.some(passage =>
+                passage.passage_id === flag.passage.passage_id && passage.revision === flag.passage.revision);
+        }
+        const snapshot = await readerRequest<Snapshot>(servicePath(serviceId, 'snapshot'));
+        return snapshot.passages.some(passage => passage.passage_id === flag.passage.passage_id && passage.revision === flag.passage.revision);
+    };
+
+    const status: Status = resolution?.phase === 'auth' ? 'auth'
+        : offline ? 'reconnecting'
+        : resolution?.phase === 'waiting' ? 'standby'
+        : resolution?.phase === 'pending' ? 'pending'
+        : isLive ? transcript.status
+        : resolution?.phase === 'ended' ? 'ended' : 'connecting';
+    const [statusLabel, heading, description] = screenText[status];
+    const editionId = transcript.edition?.edition_id ?? null;
+    const receiptKey = (passage: Passage, edition: string | null) =>
+        `harmoni-flag-receipt-v2:${serviceId}:${edition ?? 'live'}:${passage.passage_id}:${passage.revision}`;
+    const receipt = currentPassage
+        ? flagReceipts[receiptKey(currentPassage, editionId)] ?? readTabValue<Receipt>(receiptKey(currentPassage, editionId))
+        : null;
+    const lastReceived = transcript.lastReceived === null ? null : new Date(transcript.lastReceived);
+    const listenReason = !speech.available ? 'Read-aloud is unavailable on this device.'
+        : !isLive || offline ? 'Read-aloud is available during a connected live service.' : null;
+    const textClass = `break-words font-display leading-[1.5] ${sizeClasses[size]}`;
+    const canShowSource = hasContent && (transcript.passages.length > 0 || isLive);
+    const showSource = showOriginal && canShowSource;
+    const restartLabel = selectedService ? 'Check connection again' : 'Open latest available service';
+    const headerLabel = selectedService ? `${selectedService.name} · ${showSource ? 'English + Indonesian' : 'English'}` : 'English captions';
+
+    return (
+        <main ref={main} onClick={() => { if (isLive) void requestWakeLock(); }}
+            onKeyDown={event => { if (event.key === 'Escape' && panel) closePanel(); }}
+            className="grid h-[var(--reader-viewport,100dvh)] grid-rows-[auto_minmax(0,1fr)_auto] bg-[var(--harmoni-canvas)] text-[var(--harmoni-text)]">
+            <header className="bg-[var(--harmoni-masthead)] px-[max(0.75rem,env(safe-area-inset-left))] pt-[env(safe-area-inset-top)] text-[var(--harmoni-on-masthead)]">
+                <div className="mx-auto flex min-h-11 max-w-6xl items-center gap-2 py-1 sm:gap-4">
+                    <HarmoniBrand masthead />
+                    <span title={headerLabel} className="min-w-0 flex-1 truncate text-xs font-medium sm:text-sm">{headerLabel}</span>
+                    <span role="status" className="flex shrink-0 items-center gap-1 text-xs font-semibold sm:text-sm">
+                        <Icon name={status === 'live' ? 'wave' : status === 'ended' ? 'check' : status === 'reconnecting' ? 'refresh' : 'clock'}
+                            className={`size-3.5 ${status === 'live' ? 'text-[#A2D2BA]' : 'text-[#EDC463]'}`} />
+                        {statusLabel}
+                    </span>
+                </div>
+            </header>
+            <div className="relative min-h-0">
+                {resolution?.phase === 'auth' ? (
+                    <div className="h-full overflow-y-auto">
+                        <TokenPrompt embedded error={error} isLoading={busy}
+                            onTokenSubmit={passphrase => void resolve({ passphrase, ...(pin.current ? { service_id: pin.current } : {}) }, true)} />
+                        {error && pin.current && <button className={`${secondaryButton} m-3`} type="button" onClick={openLatest}>Open latest available service</button>}
+                    </div>
+                ) : hasContent ? (
+                    <div className={`mx-auto grid h-full max-w-6xl grid-cols-1 ${showSource ? 'grid-rows-[minmax(0,3fr)_minmax(0,2fr)] lg:grid-cols-2 lg:grid-rows-1' : 'max-w-3xl'}`}>
+                        <div ref={english} role="region" aria-label="English caption transcript" onScroll={handleScroll}
+                            className="relative min-h-0 overflow-y-auto overscroll-contain bg-[var(--harmoni-surface)] px-4 pb-20 pt-2 [overflow-anchor:none] sm:px-8">
+                            {showSource && <p className="mb-1 text-xs font-semibold text-[var(--harmoni-secondary)]">English translation</p>}
+                            {editionId && selectedService && (
+                                <p className="mb-3 flex flex-wrap items-center gap-2 text-xs font-semibold text-[var(--harmoni-secondary)]">
+                                    <Icon name="check" className="size-4 text-[var(--harmoni-live)]" /> Polished edition · {serviceDate(selectedService)}
+                                </p>
+                            )}
+                            {transcript.passages.length === 0 && !transcript.draft.en && (
+                                <div className="p-4 sm:p-8">
+                                    <h1 className="text-2xl font-semibold">{heading}</h1>
+                                    <p className="mt-2 text-sm text-[var(--harmoni-secondary)]">{description}</p>
+                                </div>
+                            )}
+                            {transcript.passages.map(passage => (
+                                <div key={passage.passage_id}>
+                                    {passage.gap && <p className="my-3 border-y border-[var(--harmoni-divider)] py-1 text-center text-xs text-[var(--harmoni-secondary)]">Caption connection interrupted</p>}
+                                    {passage.en && (
+                                        <p data-passage={passage.passage_id} lang="en" className={`mb-3 ${textClass}`}>
+                                            {passage.id ? (
+                                                <button type="button" onClick={event => {
+                                                    if (!event.detail || !window.getSelection()?.toString().trim()) openPassage(passage, event.currentTarget);
+                                                }}
+                                                    aria-expanded={(panel === 'passage' || panel === 'flag') && selected === passage.passage_id}
+                                                    aria-controls={(panel === 'passage' || panel === 'flag') && selected === passage.passage_id ? `reader-${panel}` : undefined}
+                                                    className={`inline select-text rounded text-left hover:bg-[var(--harmoni-field)] ${focusRing}`}>
+                                                    <PassageText passage={passage} before={transcript.previous[passage.passage_id]} language="en" />
+                                                </button>
+                                            ) : <PassageText passage={passage} before={transcript.previous[passage.passage_id]} language="en" />}
+                                        </p>
+                                    )}
+                                </div>
+                            ))}
+                            {transcript.draft.en && <p lang="en" className={`mb-3 text-[var(--harmoni-secondary)] ${textClass}`}>{transcript.draft.en}</p>}
+                            {transcript.storagePending && <p className="text-xs text-[var(--harmoni-caution)]">Recent captions are waiting to be saved.</p>}
+                            {(offline || status === 'reconnecting') && lastReceived && (
+                                <p className="mt-2 text-xs text-[var(--harmoni-secondary)]">Last received <time dateTime={lastReceived.toISOString()}>{lastReceived.toLocaleString('en-SG')}</time></p>
+                            )}
+                            {!isLive && selectedService && transcript.passages.length > 0 && (
+                                <div className="mt-5 border-t border-[var(--harmoni-divider)] pt-3">
+                                    <p className="mb-2 text-sm font-semibold">{selectedService.name} · {serviceDate(selectedService)}</p>
+                                    <button className={secondaryButton} type="button" onClick={() => setPanel('services')}>Bilingual PDF and email delivery</button>
+                                </div>
+                            )}
+                        </div>
+                        {showSource && (
+                            <div ref={indonesian} role="region" aria-label="Original Indonesian transcript" onScroll={handleScroll}
+                                className="relative min-h-0 overflow-y-auto overscroll-contain border-t border-[var(--harmoni-divider)] bg-[var(--harmoni-field)] px-4 pb-16 pt-3 [overflow-anchor:none] sm:px-8 lg:border-l lg:border-t-0">
+                                <p className="mb-1 text-xs font-semibold text-[var(--harmoni-secondary)]">Original Indonesian</p>
+                                {transcript.passages.filter(passage => passage.id).map(passage => (
+                                    <p key={passage.passage_id} data-passage={passage.passage_id} lang="id" className={`mb-3 ${textClass}`}>
+                                        <PassageText passage={passage} before={transcript.previous[passage.passage_id]} language="id" />
+                                    </p>
+                                ))}
+                                {transcript.draft.id && <p lang="id" className={`text-[var(--harmoni-secondary)] ${textClass}`}>{transcript.draft.id}</p>}
+                            </div>
+                        )}
+                    </div>
+                ) : (
+                    <div className="mx-auto flex h-full max-w-lg flex-col items-start justify-center gap-3 overflow-y-auto px-6 py-4">
+                        <h1 className="text-2xl font-semibold">{heading}</h1>
+                        <p className="text-sm leading-relaxed text-[var(--harmoni-secondary)]">{description}</p>
+                        {(offline || resolution?.phase === 'pending') && (
+                            <button className={secondaryButton} type="button" onClick={selectedService ? () => void resolve({ service_id: selectedService.service_id }, true) : openLatest} disabled={busy}>{restartLabel}</button>
+                        )}
+                        {error && <p role="alert" className="text-sm text-[var(--harmoni-fault)]">{error}</p>}
+                    </div>
+                )}
+
+                {!panel && hasContent && (
+                    <div className="pointer-events-none absolute inset-x-3 bottom-2 z-10 flex flex-wrap justify-center gap-2">
+                        {earlier.length > 0 && (
+                            <button className={`${secondaryButton} pointer-events-auto bg-[var(--harmoni-field)] shadow`} type="button" onClick={event => openEarlier(event.currentTarget)}>
+                                Earlier correction{earlier.length > 1 ? ` · ${earlier.length}` : ''}
+                            </button>
+                        )}
+                        {!following && isLive && (
+                            <button className={`${primaryButton} pointer-events-auto inline-flex items-center gap-2 shadow`} type="button" onClick={followLive}>
+                                Jump to live <Icon name="arrowDown" className="size-4" />
+                            </button>
+                        )}
+                    </div>
+                )}
+
+                {panel === 'settings' && (
+                    <ReaderPanel id="reader-settings" title="Settings" onClose={closePanel}>
+                        <ReaderSettings size={size} setSize={setSize} theme={theme} setTheme={setTheme} voices={speech.voices}
+                            voiceURI={speech.voiceURI} setVoiceURI={speech.setVoiceURI} volume={speech.volume}
+                            setVolume={speech.setVolume} listenReason={listenReason} />
+                    </ReaderPanel>
+                )}
+                {panel === 'services' && (
+                    <ReaderPanel id="reader-services" title="Your services" onClose={closePanel}>
+                        <ReaderServices service={hasContent ? selectedService : null} services={resolution?.services ?? []}
+                            current={resolution?.current_service ?? null} editionId={editionId} busy={busy} error={error}
+                            onOpen={service => void openService(service)} onJoin={service => void openService(service, true)} />
+                    </ReaderPanel>
+                )}
+                {panel === 'passage' && currentPassage && (
+                    <ReaderPanel id="reader-passage" title="Selected passage" onClose={closePanel}
+                        titleAction={<button ref={flagTrigger} type="button" aria-label="Flag this passage" title="Flag this passage"
+                            className={`relative grid size-[22px] shrink-0 place-items-center rounded after:absolute after:-inset-[11px] after:content-[''] ${focusRing}`}
+                            onClick={() => { setFlag({ passage: currentPassage, editionId }); setPanel('flag'); }}>
+                            <Icon name="flag" className="size-3.5" />
+                        </button>}>
+                        <PassageDetails passage={currentPassage} before={transcript.previous[currentPassage.passage_id]} />
+                        {receipt && selectedService && <FlagReceipt receipt={receipt} passage={currentPassage} service={selectedService} />}
+                        {savedReturn.current && <button className={`${secondaryButton} mt-3`} type="button" onClick={closePanel}>Back to reading</button>}
+                    </ReaderPanel>
+                )}
+                {panel === 'flag' && flag && selectedService && (
+                    <ReaderPanel id="reader-flag" title="Flag passage" onClose={closePanel} modal>
+                        <FlagComposer key={`${flag.passage.passage_id}:${flag.passage.revision}:${flag.editionId}`} service={selectedService} passage={flag.passage}
+                            editionId={flag.editionId} online={!offline} recheck={checkFlag} onCancel={closePanel}
+                            onReceipt={value => {
+                                const key = receiptKey(flag.passage, flag.editionId);
+                                saveTabValue(key, value);
+                                setFlagReceipts(previous => ({ ...previous, [key]: value }));
+                                closePanel();
+                            }} />
+                    </ReaderPanel>
+                )}
+            </div>
+            <footer className="border-t border-[var(--harmoni-divider)] bg-[var(--harmoni-field)] pb-[max(0.25rem,env(safe-area-inset-bottom))] pt-1">
+                <div role="group" aria-label="Reading controls" className="mx-auto grid w-fit grid-cols-[minmax(0,auto)_minmax(0,auto)_44px_44px] gap-1 px-2 sm:gap-2">
+                    <ViewerSwitch label="Listen" checked={speech.enabled && !listenReason} disabled={Boolean(listenReason)} reason={listenReason ?? undefined} onClick={speech.toggle} />
+                    <ViewerSwitch label="Original" checked={showSource} disabled={!canShowSource} reason={!canShowSource ? 'Original Indonesian is available with a service transcript.' : undefined} onClick={() => setShowOriginal(value => !value)} />
+                    <button ref={servicesTrigger} type="button" title="Your services" aria-label="User" aria-expanded={panel === 'services'}
+                        aria-controls={panel === 'services' ? 'reader-services' : undefined} className={dockIconClass}
+                        onClick={() => panel === 'services' ? closePanel() : setPanel('services')}>
+                        <Icon name="user" />
+                    </button>
+                    <button ref={settingsTrigger} type="button" title="Reading settings" aria-label="Settings" aria-expanded={panel === 'settings'}
+                        aria-controls={panel === 'settings' ? 'reader-settings' : undefined} className={dockIconClass}
+                        onClick={() => panel === 'settings' ? closePanel() : setPanel('settings')}>
+                        <Icon name="settings" />
+                    </button>
+                </div>
+            </footer>
+        </main>
+    );
+}
+
+export default function Viewer() {
+    const [legacy, setLegacy] = useState(false);
+    const useLegacy = useCallback(() => setLegacy(true), []);
+    return legacy ? <LegacyViewer /> : <ScopedViewer onLegacy={useLegacy} />;
+}

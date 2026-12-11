@@ -1,0 +1,47 @@
+# Hosted reader, review and delivery
+
+The booth remains the authority for live captions, attendance and service end. The archive can run on a separate machine. It becomes authoritative for private editing and published editions of an acknowledged service. Keep the Viewer and Verifier addresses stable when routing switches. Choose the hosting operator, region, sender, provider and retention policy with GPBB before exposing production content.
+
+## Start a test archive
+
+Install the pinned dependencies from `server/requirements.txt` and retain the repository's `shared/brand/assets/` beside the server directory. Use a separate data directory for the archive and give only the archive runtime and its delivery worker access to it.
+
+| Setting | Purpose |
+| --- | --- |
+| `HARMONI_ARCHIVE_DATA_DIR` | Writable directory on the hosted machine. Keep its database and backups together. |
+| `HARMONI_AUDIENCE_PASSPHRASE` | Announced passphrase used on the standalone Viewer. Keep it synchronized with the live reader policy. |
+| `HARMONI_ARCHIVE_KEY` | Shared transfer secret of at least 32 bytes. Supply it to the booth uploader and the archive receiver through private configuration. |
+| `HARMONI_ARCHIVE_MAINTAINER_TOKEN` | Independent bearer token for archive-side invitation reissue and revocation. Route these operations through the maintainer's private ingress. |
+| `HARMONI_PRODUCER_GRANTS` | Optional JSON map from SHA-256 bearer-token digest to `{"producer_id":"fixture","services":["a-prepared-service-id"]}`. A grant has passage and suggestion access for those service IDs only. |
+
+From `server/`, run `python -m uvicorn hosted_main:app_from_environment --factory --host 127.0.0.1 --port 8200`. A fresh health response identifies the archive and its protocol. Keep the public ingress HTTPS. Route the shipped Viewer and Verifier builds and their APIs at the appropriate existing origins, preserving host-only cookies and the request Host.
+
+- Route live readership, captions, verification and Admin traffic to the booth while it owns the active service. Test WebSocket forwarding at the usual Viewer origin.
+- Route archived service API operations and editorial work to the archive after the transcript and eligibility acknowledgments. Switch service-scoped flag writes to the same authority as the edition being displayed. Keep the booth routes for active and other unsealed services.
+- Route `/api/archive/v1/transfer` only to the private archive intake. Restrict archive maintenance paths to named maintainers.
+- Keep archived routing and the web bundles up while the booth is off. Probe the archive and the live application separately. A lost live route alone gives no new reading entitlement. An acknowledged recording on the booth and an acknowledged archive component have separate outcomes.
+
+## Transfer a service
+
+Start a test KU1, let a test phone join, and accept a named verifier invitation. Settle one pair, such as Indonesian **Paulus menulis kepada jemaat di Filipi.** and English **Paul wrote to the church in Philippi.** End the real test session in Admin. Confirm recording status independently.
+
+On the booth, set `HARMONI_ARCHIVE_URL` to the HTTPS archive ingress and set `HARMONI_ARCHIVE_KEY` to the same approved transfer secret. Use the same `HARMONI_DATA_DIR` and `HARMONI_RECORDINGS_DIR` as the installed booth. To transfer the approved bounded verifier clips, set `HARMONI_ARCHIVE_CLIPS=1`. Then run `python -m hosted_worker upload` from `server/`. Schedule this command while booth hosting is running so service-day changes and later private reports, cancellations and revocations can be mirrored. Run it again after confirmed day closure. If an original recording was restored later, retry clips from that same service with `python -m hosted_worker upload --retry-audio-for SERVICE_ID`.
+
+The uploader signs ordered messages containing sealed text, entitlement and verification state, and optionally the bounded clip objects. A receipt verifies the exact payload and records its sequence. A retry sends durable pending work. The latest reviewed transcript remains readable when mail is unavailable. After an interruption, inspect the transcript, eligibility and audio acknowledgments individually and retry using the original booth database. New devices receive the last eligible closed-day service only after the required receipts exist. Known attendees retain their own service. Confirm both outcomes with the booth stopped before cutover.
+
+## Preview, publish and deliver
+
+1. Use the named verifier sign-in for the test service. A maintainer can reissue the invitation for an existing assignment on the archive when its previous session expires. Test both revoked and wrong-service access.
+2. Open the private draft. Correct **karunya** to Indonesian **karunia**, leaving the correct English **We live by grace.** unchanged. Save, then preview the complete bilingual draft. A refreshed draft requires a refreshed preview.
+3. Confirm the service name and draft version. Publishing stores one immutable edition and queues only opted-in recipients for that service. Concurrent confirmations of one draft return the same edition. A later release emails subscribers only when the verifier explicitly selects resend.
+4. Open the released PDF from an eligible reader and with the phone offline. Check the Indonesian section followed by the English section, full text, order and page numbers. Try the old service while the new one is live.
+5. Configure an approved provider adapter and set `HARMONI_MAIL_FACTORY` to its `module:factory` and `HARMONI_MAIL_FROM` to the authorized sender address. The factory returns an implementation of `MailProvider` in `server/hosted_editorial.py`. Each send has a stable idempotency key. Return a confirmed provider receipt for an accepted send, a proven failure for a rejection, or an uncertain result if no definitive receipt exists.
+6. Run `python -m hosted_worker deliver --limit 25` on the archive. Test cancellation before dispatch. Use `python -m hosted_worker jobs` for recent outstanding job IDs. The listing omits addresses. For an uncertain send, use the private edition and subscription IDs with `python -m hosted_worker reconcile EDITION_ID SUBSCRIPTION_ID`. The adapter must prove the original send did not occur before a retry can be queued. A confirmed send is never dispatched again.
+
+Use approved fixture addresses and delivery adapters for commissioning. Retain the transaction database during rollback or store migration, including its sequence, outstanding work and provider receipts. Configure and prove backups, restore, per-category retention and deletion before loading GPBB production data.
+
+## Verify the integration with fixtures
+
+Run `python -m pytest -q tests/test_hosted_archive.py` from `server/`. The archive fixture uses a signed handoff, two services, private audio, named verifier revocation, edited editions and a simulated uncertain delivery. It does not contact a mail provider or use production credentials.
+
+A suggestion producer can fetch `GET /api/producer/services/{service_id}/passages?after=0` and submit a private suggestion to `POST /api/producer/services/{service_id}/suggestions`. For the pair Indonesian **Jangan putus asa.** and English **Lose hope.**, use the actual passage ID and current revision from the producer response. Resume with the returned `next` and `edition_id` values. Submit an external ID and `{"changes":{"en":"Do not lose hope."}}` alongside those fields. A scoped bearer credential permits those two actions only. Confirm that the Viewer still reads **Lose hope.** until a named verifier accepts or edits and publishes the correction.

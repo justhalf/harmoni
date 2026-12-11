@@ -55,3 +55,6 @@ venv.bak/
 Thumbs.db
 
 server/sessions/
+# Local recordings, service data and diagnostic state
+server/audio_recordings/
+server/harmoni_data/

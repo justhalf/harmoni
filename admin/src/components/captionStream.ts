@@ -15,6 +15,7 @@ export interface CaptionSpan {
     sessionStartedAt?: number;
     isLineBreak?: boolean;
     isSystemMessage?: boolean;
+    changed?: Array<'id' | 'en'>;
 }
 
 export function readCaptionBatch(

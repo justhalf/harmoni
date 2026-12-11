@@ -1,0 +1,76 @@
+# Live service protocol v2
+
+The booth owns live service transitions and settled passage revisions. Send browser requests to the origin that served the app. Use the Viewer and Verifier's own host-scoped cookies. Admin sends its authenticated bearer token. The booth reads and writes the durable SQLite database locally. [Control Panel integration](control-panel-integration.md) · [Hosted review and delivery](hosted-review-and-delivery.md)
+
+## Service and access
+
+| Role | Request | Result |
+| --- | --- | --- |
+| Viewer | `POST /api/viewer/resolve` with `{}` | Current access outcome and permitted service, if any. |
+| Viewer | Same route with `{"passphrase":"example only"}` | Verifies the phrase and issues the host-only reader cookie. It records attendance if the browser joins a live production service. |
+| Viewer | Same route with `{"service_id":"service-ku1"}` | Resolves an eligible pinned service for this tab. |
+| Viewer | Same route with `{"service_id":"service-ku2","join":true}` | Explicitly joins KU2 if it is still admitting readers. This advances the browser's latest live join. |
+| Admin | `POST /api/admin/services` with `{"name":"KU1","expected_sequence":0}` | Creates or reuses a prepared service and its durable ID. |
+| Admin | `POST /api/admin/session/toggle` with `active`, `service_id`, `run_id`, `expected_sequence` and `action_id` | Applies the transition once at the given run and sequence. A stale sequence returns 409. |
+| Admin | `POST /api/admin/verifiers`, then `POST /api/admin/services/{service_id}/invitations` with `verifier_id` | Returns a named invitation, its one-use code and its expiration as Unix seconds. Display the code or use a URL fragment for the link and QR. |
+| Verifier | `POST /api/verifier/invitations/preview` with `{"code":"example only"}` | Returns the name, service and accept-by time. |
+| Verifier | `POST /api/verifier/invitations/accept` with the same body | Consumes the invitation, records assignment and issues the verifier cookie. `GET /api/verifier/session` returns the currently effective assignment while its sign-in remains valid. |
+
+Viewer resolution returns `phase`, `service`, `services` and `current_service`. The phases are `auth`, `waiting`, `live`, `ended` and `pending`. For an authorized service, its separate state is `prepared`, `live`, `ending`, `ended` or `interrupted`. A KU1 attendee can keep reading KU1 during the gap and during KU2. A newcomer in the gap waits. A newcomer after confirmed day closure can open the final ended service. Only current live joins establish attendance. Reader credential validity defaults to 90 days and can be set through `HARMONI_READER_RETENTION_DAYS`. Set the full production data retention policy with GPBB before hosted deployment.
+
+Withdraw a pending invitation, revoke an assignment or revoke one device under `/api/admin/services/{service_id}`. An accepted assignment survives the unused invitation's original deadline. A verifier can receive a new code for another device. Follow the [audience and verifier guide](audience-and-verifier.md) for the operator flow.
+
+## Snapshot and replay
+
+The negotiated Viewer WebSocket uses `/ws/listen`. Subscribe with the selected service and last applied cursor. Omit `after` for an initial snapshot. Use the same service ID through temporary disconnects.
+
+```json
+{"version":2,"service_id":"service-ku1","after":7}
+```
+
+A snapshot carries the service, the ordered settled passages and the cursor. Each event after that cursor adds or replaces a passage, or changes service state. The service records one event for a bilingual correction. The receipt below reflects a single revision of passage `p1`.
+
+```json
+{
+  "type":"passage.replaced",
+  "service_id":"service-ku1",
+  "cursor":8,
+  "passage":{
+    "passage_id":"p1","order":1,"revision":2,
+    "id":"Paulus menulis kepada jemaat di Filipi.",
+    "en":"Paul wrote to the church in Philippi.",
+    "start_ms":11000,"end_ms":14300,
+    "origin":"verifier","changed":["id","en"],"gap":false
+  }
+}
+```
+
+Apply each event to its matching service in cursor order. Ignore a repeated event or an older passage revision. On a gap, fetch a fresh authorized snapshot before resuming. `GET /api/viewer/services/{service_id}/snapshot` and `GET /api/viewer/services/{service_id}/events?after=7` support the same boundary. `replay` on a socket event marks catch-up. `ready` identifies the end of catch-up, and `interim` carries separate live machine text and upstream status. A connection closed with code 1008 must return to authorization or refresh. Temporary transport or storage errors can retry against the selected service. Keep older Viewer bundles on the compatible token stream before the switch. Publish the v2 bundle before starting a correction-enabled service.
+
+A named verifier uses the parallel `/api/verifier/services/{service_id}/snapshot` and `/events?after=7` routes. `/live-status` supplies transient Indonesian and English updates with the provider state. `/passages/{passage_id}/clip?context=1` is an authorized WAV request. `X-Clip-State` distinguishes `ready`, `partial`, `pending` (409) and `unavailable` (404). Perform text review independently of clip availability.
+
+## Corrections and private reports
+
+A live correction is `POST /api/verifier/services/{service_id}/passages/{passage_id}/corrections`. Include only the edited language fields. English-only, Indonesian-only and bilingual edits use the same contract.
+
+```json
+{
+  "base_revision":1,
+  "changes":{"id":"Paulus menulis kepada jemaat di Filipi.","en":"Paul wrote to the church in Philippi."},
+  "action_id":"ed0f4fbb-62e2-4db9-8a02-4a36b19928ab"
+}
+```
+
+The committed receipt contains `action_id`, `passage`, `changed` and `cursor`. Retry an identical action with its original ID, or fetch `GET /api/verifier/services/{service_id}/actions/{action_id}` after a lost response. For 409 with `detail.current`, preserve the draft and compare against the current wording. Undo creates a new attributed revision. A publish can resolve a private flag by sending its `case_id` and `case_version` together. Edits to a private automated suggestion can send `suggestion_id` to record the disposition with the publication.
+
+Audience reports use `POST /api/viewer/services/{service_id}/passages/{passage_id}/flags` with `observed_revision`, optional `edition_id`, `action_id` and nullable `language`. The four choices encode as `null`, `"id"`, `"en"` and `"both"`. The private receipt contains only the accepted `receipt_id` and `language`. The first accepted contribution from a browser holds for a service, edition, passage and revision. The assigned verifier can inspect grouped counts and wording via `GET /api/verifier/services/{service_id}/flags`. Private disposition accepts `state`, `version` and `action_id` at `POST /api/verifier/services/{service_id}/flags/{case_id}/disposition`.
+
+| Result | Client response |
+| --- | --- |
+| 401 | Authenticate with the appropriate role. Revoked sessions lose scoped access. |
+| 403 | Reopen the correct Harmoni origin. |
+| 404 | The requested scope or private item is unavailable. |
+| 409 | Refresh the current state or reconcile the action before retrying. |
+| 422 | Correct the supplied fields or language selection. |
+| 429 | Respect `Retry-After`. Retain the unsent intent. |
+| 503 | Keep machine captioning available and show durable writes as pending until acknowledged. |

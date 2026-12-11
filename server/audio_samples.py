@@ -63,11 +63,14 @@ def list_audio_samples() -> list[str]:
     )
 
 
-def open_audio_sample(filename: str) -> AudioSample:
+def audio_sample_path(filename: str) -> Path:
     path = (AUDIO_SAMPLES_DIR / filename).resolve()
     if Path(filename).name != filename or path.parent != AUDIO_SAMPLES_DIR.resolve():
         raise ValueError("Select a file from the audio samples directory.")
+    return path
 
+def open_audio_sample(filename: str) -> AudioSample:
+    path = audio_sample_path(filename)
     with ExitStack() as resources:
         if path.suffix.lower() == ".mp3":
             ffmpeg = shutil.which("ffmpeg")

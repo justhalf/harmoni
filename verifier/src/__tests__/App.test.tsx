@@ -1,348 +1,192 @@
-/**
- * Tests for client App.tsx — ID generation, token validation, and placeholder rendering.
- *
- * Key behaviors tested:
- * - generateId fallback for non-HTTPS contexts (Lesson #5)
- * - Token validation: correct passphrase shows content, wrong is rejected
- * - TokenPrompt renders with proper placeholder and server status
- */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import App from '../App';
+import type { Changes, Correction, Passage } from '../api';
 
-// Mock WebSocket
-class MockWebSocket {
-    static OPEN = 1;
-    static latest: MockWebSocket | undefined;
-    readyState = MockWebSocket.OPEN;
-    onopen: ((ev: any) => void) | null = null;
-    onmessage: ((ev: any) => void) | null = null;
-    onclose: ((ev: any) => void) | null = null;
-    onerror: ((ev: any) => void) | null = null;
-    send = vi.fn();
-    close = vi.fn();
-    constructor(public url: string) {
-        MockWebSocket.latest = this;
-        setTimeout(() => {
-            this.onopen?.({} as any);
-        }, 0);
-    }
+const service = { service_id: 'ku1-service', name: 'KU1', day: '2026-12-11', state: 'live' };
+const assignment = { assignment_id: 'maya-ku1', name: 'Maya', service };
+const passage: Passage = {
+    passage_id: 'philippi', order: 1, revision: 1, start_ms: 18_000,
+    id: 'Paulus menulis kepada jemaat di Filipina.',
+    en: 'Paul wrote to the church in the Philippines.',
+};
+const rootPath = `/api/verifier/services/${service.service_id}`;
+const correctionPath = `${rootPath}/passages/${passage.passage_id}/corrections`;
 
-    emit(payload: object) {
-        act(() => this.onmessage?.({ data: JSON.stringify(payload) }));
-    }
+function json(payload: unknown, status = 200) {
+    return new Response(JSON.stringify(payload), { status, headers: { 'Content-Type': 'application/json' } });
 }
-vi.stubGlobal('WebSocket', MockWebSocket);
 
-// Mock speechSynthesis
-vi.stubGlobal('speechSynthesis', {
-    getVoices: () => [],
-    cancel: vi.fn(),
-    speak: vi.fn(),
-    onvoiceschanged: null,
+function mockServer(overrides: (path: string, options?: RequestInit) => Response | Promise<Response> | undefined = () => undefined) {
+    return vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, options) => {
+        const path = String(input);
+        const override = overrides(path, options);
+        if (override) return override;
+        if (path === '/api/verifier/session') return json(assignment);
+        if (path === `${rootPath}/snapshot`) return json({ service, cursor: 1, passages: [passage] });
+        if (path.startsWith(`${rootPath}/events?`)) return json({ events: [] });
+        if (path === `${rootPath}/live-status`) return json({ status: 'live', interim: { id: '', en: '' } });
+        if (path === `${rootPath}/flags`) return json({ cases: [] });
+        if (path === `${rootPath}/editorial`) return json({ suggestions: [], draft: null, current_edition_id: null, ready: false });
+        return json({ detail: 'Not found' }, 404);
+    });
+}
+
+function receipt(request: Correction, current = passage) {
+    return {
+        action_id: request.action_id,
+        cursor: 2,
+        changed: Object.keys(request.changes),
+        passage: { ...current, ...request.changes, revision: current.revision + 1 },
+    };
+}
+
+async function openEditor() {
+    fireEvent.click(await screen.findByRole('button', { name: /Paulus menulis/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit passage' }));
+}
+
+beforeEach(() => {
+    vi.restoreAllMocks();
+    sessionStorage.clear();
+    localStorage.clear();
+    window.history.replaceState(null, '', '/');
 });
 
-describe('generateId fallback', () => {
-    it('generates a string ID when crypto.randomUUID is available', () => {
-        const id1 = crypto.randomUUID();
-        const id2 = crypto.randomUUID();
-        expect(typeof id1).toBe('string');
-        expect(id1).not.toBe(id2);
-        expect(id1.length).toBeGreaterThan(0);
+describe('Verifier assignment', () => {
+    it('does not admit an audience passphrase and waits for explicit named confirmation', async () => {
+        const fetcher = mockServer((path) => {
+            if (path === '/api/verifier/session') return json({ detail: 'Sign in' }, 401);
+            if (path === '/api/verifier/invitations/preview') return json({ name: 'Maya', service, expires_at: 1_797_000_000 });
+            if (path === '/api/verifier/invitations/accept') return json(assignment);
+        });
+        render(<App />);
+        const input = await screen.findByLabelText('Verifier invitation code');
+        fireEvent.change(input, { target: { value: 'private-code' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Find my invitation' }));
+        const accept = await screen.findByRole('button', { name: 'Accept as Maya · KU1' });
+        expect(fetcher.mock.calls.map(([path]) => path)).not.toContain('/api/verifier/invitations/accept');
+        expect(screen.getByText('Awaiting invitation acceptance')).toBeInTheDocument();
+        fireEvent.click(accept);
+        expect(await screen.findByRole('button', { name: /Paulus menulis/ })).toBeInTheDocument();
+        const acceptRequest = fetcher.mock.calls.find(([path]) => path === '/api/verifier/invitations/accept');
+        expect(acceptRequest?.[1]).toMatchObject({ method: 'POST', credentials: 'same-origin', body: '{"code":"private-code"}' });
+        expect(fetcher.mock.calls.map(([path]) => path)).not.toContain('/api/verify-token');
     });
 
-    it('falls back to Math.random when crypto.randomUUID is unavailable', () => {
-        const originalRandomUUID = crypto.randomUUID;
-        (crypto as any).randomUUID = undefined;
+    it('opens a code link as a preview and removes the credential from the address', async () => {
+        window.history.replaceState(null, '', '/#invite=private-link-code');
+        const fetcher = mockServer((path) => {
+            if (path === '/api/verifier/invitations/preview') return json({ name: 'Maya', service, expires_at: 1_797_000_000 });
+        });
+        render(<App />);
+        expect(await screen.findByRole('button', { name: 'Accept as Maya · KU1' })).toBeInTheDocument();
+        expect(window.location.hash).toBe('');
+        expect(fetcher.mock.calls.map(([path]) => path)).toEqual(['/api/verifier/invitations/preview']);
+    });
 
-        const id = Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
-        expect(typeof id).toBe('string');
-        expect(id.length).toBeGreaterThan(0);
-
-        (crypto as any).randomUUID = originalRandomUUID;
+    it('removes previous service drafts if the assignment is revoked', async () => {
+        const key = `harmoni-verifier-draft-v1:${service.service_id}:${assignment.assignment_id}`;
+        sessionStorage.setItem(key, JSON.stringify({ [passage.passage_id]: { base: passage, edited: passage } }));
+        mockServer((path) => path === `${rootPath}/snapshot` ? json({}, 401) : undefined);
+        render(<App />);
+        expect(await screen.findByRole('alert')).toHaveTextContent('Verifier access ended');
+        expect(sessionStorage.getItem(key)).toBeNull();
+        expect(screen.queryByText(passage.id)).not.toBeInTheDocument();
     });
 });
 
-describe('Token Prompt', () => {
-    beforeEach(() => {
-        vi.restoreAllMocks();
-        localStorage.clear();
-        MockWebSocket.latest = undefined;
-    });
-
-    it('shows passphrase input on load', async () => {
-        vi.spyOn(globalThis, 'fetch').mockResolvedValue({
-            ok: true,
-            json: () => Promise.resolve({ status: 'online' }),
-        } as Response);
-
-        render(<App />);
-
-        await waitFor(() => {
-            expect(screen.getByPlaceholderText(/enter passphrase/i)).toBeInTheDocument();
+describe('Live corrections', () => {
+    it.each<[string, Changes]>([
+        ['Indonesian-only', { id: 'Paulus menulis kepada jemaat di Filipi.' }],
+        ['English-only', { en: 'Paul wrote to the church in Philippi.' }],
+        ['bilingual', { id: 'Paulus menulis kepada jemaat di Filipi.', en: 'Paul wrote to the church in Philippi.' }],
+    ])('commits the %s changed fields in one attributed revision', async (_case, changes) => {
+        const requests: Correction[] = [];
+        mockServer((path, options) => {
+            if (path !== correctionPath) return;
+            const request = JSON.parse(String(options?.body)) as Correction;
+            requests.push(request);
+            return json(receipt(request));
         });
+        render(<App />);
+        await openEditor();
+        if (changes.id) fireEvent.change(screen.getByRole('textbox', { name: 'Indonesian (ID)' }), { target: { value: changes.id } });
+        if (changes.en) fireEvent.change(screen.getByRole('textbox', { name: 'English (EN)' }), { target: { value: changes.en } });
+        fireEvent.click(screen.getByRole('button', { name: 'Publish correction' }));
+        expect(await screen.findByText(/correction published for KU1/)).toBeInTheDocument();
+        expect(requests).toHaveLength(1);
+        expect(requests[0]).toMatchObject({ base_revision: 1, changes, action_id: expect.any(String) });
+        expect(requests[0].changes).toEqual(changes);
     });
 
-    it('shows session title text', async () => {
-        vi.spyOn(globalThis, 'fetch').mockResolvedValue({
-            ok: true,
-            json: () => Promise.resolve({ status: 'online' }),
-        } as Response);
-
-        render(<App />);
-
-        await waitFor(() => {
-            expect(screen.getByText('Live Translation Session')).toBeInTheDocument();
+    it('keeps an edit on conflict and preserves the other verifier’s field when reapplied', async () => {
+        const current = { ...passage, revision: 2, id: 'Paulus menulis kepada saudara-saudara di Filipi.' };
+        const requests: Correction[] = [];
+        mockServer((path, options) => {
+            if (path !== correctionPath) return;
+            const request = JSON.parse(String(options?.body)) as Correction;
+            requests.push(request);
+            return requests.length === 1 ? json({ detail: { current } }, 409) : json(receipt(request, current));
         });
+        render(<App />);
+        await openEditor();
+        fireEvent.change(screen.getByRole('textbox', { name: 'English (EN)' }), { target: { value: 'Paul wrote to the church in Philippi.' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Publish correction' }));
+        expect(await screen.findByText(/A newer revision is published/)).toBeInTheDocument();
+        expect(screen.getByRole('textbox', { name: 'English (EN)' })).toHaveValue('Paul wrote to the church in Philippi.');
+        fireEvent.click(screen.getByRole('button', { name: 'Reapply changed fields to revision 2' }));
+        expect(screen.getByRole('textbox', { name: 'Indonesian (ID)' })).toHaveValue(current.id);
+        fireEvent.click(screen.getByRole('button', { name: 'Publish correction' }));
+        expect(await screen.findByText('English correction published for KU1.')).toBeInTheDocument();
+        expect(requests[1]).toMatchObject({ base_revision: 2, changes: { en: 'Paul wrote to the church in Philippi.' } });
+        expect(requests[1].changes.id).toBeUndefined();
     });
 
-    it('validates correct token and transitions to connected state', async () => {
-        const fetchSpy = vi.spyOn(globalThis, 'fetch');
-
-        // First call: /health → online
-        fetchSpy.mockResolvedValueOnce({
-            ok: true,
-            json: () => Promise.resolve({ status: 'online' }),
-        } as Response);
-
-        // Second call: /api/verify-token → valid
-        fetchSpy.mockResolvedValueOnce({
-            ok: true,
-            json: () => Promise.resolve({ valid: true }),
-        } as Response);
-
-        render(<App />);
-
-        await waitFor(() => {
-            expect(screen.getByPlaceholderText(/enter passphrase/i)).not.toBeDisabled();
+    it('checks an unconfirmed request by its existing action ID before resubmitting', async () => {
+        let written: Correction | undefined;
+        const fetcher = mockServer((path, options) => {
+            if (path === correctionPath) {
+                written = JSON.parse(String(options?.body)) as Correction;
+                return Promise.reject(new TypeError('Connection lost'));
+            }
+            if (written && path === `${rootPath}/actions/${written.action_id}`) return json(receipt(written));
         });
+        render(<App />);
+        await openEditor();
+        fireEvent.change(screen.getByRole('textbox', { name: 'English (EN)' }), { target: { value: 'Paul wrote to the church in Philippi.' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Publish correction' }));
+        fireEvent.click(await screen.findByRole('button', { name: 'Check publication' }));
+        expect(await screen.findByText('English correction published for KU1.')).toBeInTheDocument();
+        expect(fetcher.mock.calls.filter(([path]) => path === correctionPath)).toHaveLength(1);
+        expect(fetcher.mock.calls.some(([path]) => path === `${rootPath}/actions/${written?.action_id}`)).toBe(true);
+    });
+});
 
-        const input = screen.getByPlaceholderText(/enter passphrase/i);
-        const button = screen.getByText('Connect to Stream');
-
-        fireEvent.change(input, { target: { value: 'blue-ocean-42' } });
-        fireEvent.click(button);
-
-        await waitFor(() => {
-            expect(fetchSpy).toHaveBeenCalledWith('/api/verify-token', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ token: 'blue-ocean-42' }),
-            });
+describe('Private review', () => {
+    it('shows exclusive reporting groups and resolves a case with its reviewed version', async () => {
+        let resolved = false;
+        const reports = [{ case_id: 'report-1', source: 'audience', version: 2, state: 'open', passage_id: passage.passage_id,
+            observed_revision: 1, created_at: 1_797_000_000, counts: { passage: 1, id: 1, en: 1, both: 1 }, current: passage }];
+        const fetcher = mockServer((path) => {
+            if (path === `${rootPath}/flags`) return json({ cases: resolved ? [] : reports });
+            if (path === `${rootPath}/flags/report-1/disposition`) {
+                resolved = true;
+                return json({ state: 'resolved' });
+            }
         });
-    });
-
-    it('shows error on invalid token', async () => {
-        const fetchSpy = vi.spyOn(globalThis, 'fetch');
-
-        // First call: /health → online
-        fetchSpy.mockResolvedValueOnce({
-            ok: true,
-            json: () => Promise.resolve({ status: 'online' }),
-        } as Response);
-
-        // Second call: /api/verify-token → invalid
-        fetchSpy.mockResolvedValueOnce({
-            ok: true,
-            json: () => Promise.resolve({ valid: false }),
-        } as Response);
-
         render(<App />);
-
-        await waitFor(() => {
-            expect(screen.getByPlaceholderText(/enter passphrase/i)).not.toBeDisabled();
-        });
-
-        const input = screen.getByPlaceholderText(/enter passphrase/i);
-        const button = screen.getByText('Connect to Stream');
-
-        fireEvent.change(input, { target: { value: 'wrong-token' } });
-        fireEvent.click(button);
-
-        await waitFor(() => {
-            expect(screen.getByText(/invalid/i)).toBeInTheDocument();
-        });
-    });
-
-    it('tracks the live caption status and keeps completed captions for verification', async () => {
-        vi.spyOn(globalThis, 'fetch')
-            .mockResolvedValueOnce({ ok: true, json: async () => ({ status: 'online' }) } as Response)
-            .mockResolvedValueOnce({ ok: true, json: async () => ({ valid: true }) } as Response);
-
-        render(<App />);
-
-        const input = screen.getByPlaceholderText(/enter passphrase/i);
-        await waitFor(() => expect(input).toBeEnabled());
-        fireEvent.change(input, { target: { value: 'sample-passphrase' } });
-        fireEvent.click(screen.getByText('Connect to Stream'));
-
-        await waitFor(() => expect(MockWebSocket.latest?.send).toHaveBeenCalled());
-        const socket = MockWebSocket.latest!;
-        const status = screen.getByRole('status');
-
-        socket.emit({ type: 'status', soniox_activated: true, soniox_connected: false });
-        expect(status).toHaveTextContent('Starting');
-
-        socket.emit({ type: 'status', soniox_activated: true, soniox_connected: true });
-        expect(status).toHaveTextContent('Live');
-
-        socket.emit({ type: 'status', caption_state: 'live', session_started_at: 1 });
-        socket.emit({ tokens: [
-            { text: 'First service caption', is_final: true, translation_status: 'translation' },
-            { text: 'Unfinished thought', is_final: false, translation_status: 'translation' },
-        ] });
-        expect(screen.getByText('Unfinished thought')).toBeInTheDocument();
-
-        socket.emit({ type: 'status', caption_state: 'reconnecting', session_started_at: 1 });
-        expect(status).toHaveTextContent('Reconnecting');
-        expect(screen.queryByText('Unfinished thought')).not.toBeInTheDocument();
-        expect(screen.getByText('First service caption')).toBeInTheDocument();
-
-        socket.emit({ type: 'status', caption_state: 'ended', session_started_at: 1 });
-        expect(status).toHaveTextContent('Ended');
-
-        socket.emit({ type: 'status', caption_state: 'starting', session_started_at: 2 });
-        socket.emit({ type: 'status', caption_state: 'live', session_started_at: 2 });
-        socket.emit({ tokens: [{ text: 'Next service caption', is_final: true, translation_status: 'translation' }] });
-        expect(screen.getByText('First service caption')).toBeInTheDocument();
-        expect(screen.getByText('Next service caption')).toBeInTheDocument();
-    });
-
-    it('exposes the current status explanation as a dismissible disclosure', async () => {
-        vi.spyOn(globalThis, 'fetch')
-            .mockResolvedValueOnce({ ok: true, json: async () => ({ status: 'online' }) } as Response)
-            .mockResolvedValueOnce({ ok: true, json: async () => ({ valid: true }) } as Response);
-
-        render(<App />);
-
-        const input = screen.getByPlaceholderText(/enter passphrase/i);
-        await waitFor(() => expect(input).toBeEnabled());
-        fireEvent.change(input, { target: { value: 'sample-passphrase' } });
-        fireEvent.click(screen.getByText('Connect to Stream'));
-        await waitFor(() => expect(MockWebSocket.latest?.send).toHaveBeenCalled());
-
-        const socket = MockWebSocket.latest!;
-        socket.emit({ type: 'status', caption_state: 'live', session_started_at: 1 });
-        const statusButton = screen.getByRole('button', { name: 'Caption status: Live' });
-        const explanation = screen.getByText('Translation streaming is live.');
-        expect(statusButton).toHaveAttribute('aria-controls', explanation.id);
-        expect(statusButton).toHaveAccessibleDescription(explanation.textContent);
-        expect(statusButton).toHaveAttribute('aria-expanded', 'false');
-        expect(explanation).not.toBeVisible();
-
-        statusButton.focus();
-        fireEvent.click(statusButton);
-        expect(statusButton).toHaveAttribute('aria-expanded', 'true');
-        expect(explanation).toBeVisible();
-
-        socket.emit({ type: 'status', caption_state: 'reconnecting', session_started_at: 1 });
-        expect(screen.getByRole('status')).toHaveTextContent('Reconnecting');
-        expect(statusButton).toHaveAccessibleDescription('Harmoni is restoring the caption stream.');
-        expect(explanation).toBeVisible();
-
-        fireEvent.keyDown(statusButton, { key: 'Escape' });
-        expect(statusButton).toHaveAttribute('aria-expanded', 'false');
-        expect(statusButton).toHaveFocus();
-        expect(explanation).not.toBeVisible();
-
-        fireEvent.click(statusButton);
-        fireEvent.click(screen.getByRole('region', { name: 'English caption transcript' }));
-        expect(explanation).not.toBeVisible();
-    });
-
-    it('keeps both panels at the reviewed caption until More Below is selected', async () => {
-        vi.spyOn(globalThis, 'fetch')
-            .mockResolvedValueOnce({ ok: true, json: async () => ({ status: 'online' }) } as Response)
-            .mockResolvedValueOnce({ ok: true, json: async () => ({ valid: true }) } as Response);
-
-        render(<App />);
-
-        const input = screen.getByPlaceholderText(/enter passphrase/i);
-        await waitFor(() => expect(input).toBeEnabled());
-        fireEvent.change(input, { target: { value: 'sample-passphrase' } });
-        fireEvent.click(screen.getByText('Connect to Stream'));
-        await waitFor(() => expect(MockWebSocket.latest?.send).toHaveBeenCalled());
-
-        const english = screen.getByRole('region', { name: 'English caption transcript' });
-        const original = screen.getByRole('region', { name: 'Original Indonesian transcript' });
-        let panelHeight = 500;
-        for (const panel of [english, original]) {
-            vi.spyOn(panel, 'scrollHeight', 'get').mockImplementation(() => panelHeight);
-            vi.spyOn(panel, 'clientHeight', 'get').mockReturnValue(200);
-            let top = 0;
-            Object.defineProperty(panel, 'scrollTop', {
-                get: () => top,
-                set: (value: number) => { top = Math.min(value, panelHeight - 200); },
-            });
-        }
-
-        const socket = MockWebSocket.latest!;
-        const emitFinalCaption = (text: string) => socket.emit({
-            tokens: [{ text, is_final: true, translation_status: 'none' }],
-        });
-
-        socket.emit({ type: 'status', caption_state: 'live', session_started_at: 1 });
-        emitFinalCaption('First caption');
-        expect(english.scrollTop).toBe(300);
-        expect(original.scrollTop).toBe(300);
-
-        original.scrollTop = 100;
-        fireEvent.scroll(original);
-        expect(english.scrollTop).toBe(100);
-
-        panelHeight = 550;
-        emitFinalCaption('More captions');
-        expect(original.scrollTop).toBe(100);
-        expect(english.scrollTop).toBe(100);
-
-        const jump = screen.getByRole('button', { name: 'More Below' });
-        expect(english).not.toContainElement(jump);
-        fireEvent.click(jump);
-        expect(english.scrollTop).toBe(350);
-        expect(original.scrollTop).toBe(350);
-        expect(screen.queryByRole('button', { name: 'More Below' })).not.toBeInTheDocument();
-    });
-
-    it('shows finalized Indonesian before its English packet and keeps repeated utterances', async () => {
-        vi.spyOn(globalThis, 'fetch')
-            .mockResolvedValueOnce({ ok: true, json: async () => ({ status: 'online' }) } as Response)
-            .mockResolvedValueOnce({ ok: true, json: async () => ({ valid: true }) } as Response);
-
-        render(<App />);
-        const input = screen.getByPlaceholderText(/enter passphrase/i);
-        await waitFor(() => expect(input).toBeEnabled());
-        fireEvent.change(input, { target: { value: 'sample-passphrase' } });
-        fireEvent.click(screen.getByText('Connect to Stream'));
-        await waitFor(() => expect(MockWebSocket.latest?.send).toHaveBeenCalled());
-
-        const socket = MockWebSocket.latest!;
-        const source = { text: 'Amin.', translation_status: 'original', is_final: true };
-        const translation = { text: 'Amen.', translation_status: 'translation', is_final: true };
-        const original = screen.getByRole('region', { name: 'Original Indonesian transcript' });
-        const english = screen.getByRole('region', { name: 'English caption transcript' });
-
-        socket.emit({ type: 'status', caption_state: 'live', session_started_at: 1 });
-        socket.emit({ tokens: [source] });
-        expect(original).toHaveTextContent('Amin.');
-
-        socket.emit({ tokens: [translation, { text: '<fin>', is_final: true }] });
-        socket.emit({ tokens: [source, translation, { text: '<end>', is_final: true }] });
-        expect(original.textContent).toBe('Amin.Amin.');
-        expect(english.textContent).toBe('Amen.Amen.');
-
-        socket.emit({ tokens: [{ ...source, text: 'Firman Tuhan.' }] });
-        socket.emit({ type: 'status', caption_state: 'reconnecting', session_started_at: 1 });
-        expect(original).toHaveTextContent('Firman Tuhan.');
-    });
-
-    it('disables input when server is offline', async () => {
-        vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Network error'));
-
-        render(<App />);
-
-        await waitFor(() => {
-            const input = screen.getByPlaceholderText(/enter passphrase/i);
-            expect(input).toBeDisabled();
-        });
+        await screen.findByRole('button', { name: /Paulus menulis/ });
+        fireEvent.click(screen.getByRole('button', { name: 'Review queue' }));
+        fireEvent.click(await screen.findByRole('button', { name: 'Open flag' }));
+        const details = within(screen.getByRole('region', { name: 'Private flag details' }));
+        expect(details.getByText('4 reporting browsers')).toBeInTheDocument();
+        expect(details.getByText('ID and EN')).toBeInTheDocument();
+        fireEvent.click(details.getByRole('button', { name: 'Resolve as reviewed' }));
+        await waitFor(() => expect(resolved).toBe(true));
+        const [, options] = fetcher.mock.calls.find(([path]) => String(path).endsWith('/disposition'))!;
+        expect(JSON.parse(String(options?.body))).toMatchObject({ state: 'resolved', version: 2 });
+        expect(await screen.findByText('Flag resolved.')).toBeInTheDocument();
+        expect(fetcher.mock.calls.some(([path]) => path === correctionPath)).toBe(false);
     });
 });

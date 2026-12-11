@@ -1,0 +1,62 @@
+name: Windows qualification package
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release candidate version
+        required: true
+        default: pilot
+  pull_request:
+    paths:
+      - 'deploy/windows/**'
+      - '.github/workflows/windows-package.yml'
+      - 'server/**'
+      - 'client/**'
+      - 'admin/**'
+      - 'verifier/**'
+      - 'shared/**'
+      - 'docs/**'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            client/package-lock.json
+            admin/package-lock.json
+            verifier/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13.12'
+          architecture: x64
+      - name: Verify PowerShell and build the Windows package
+        shell: pwsh
+        env:
+          HARMONI_PACKAGE_VERSION: ${{ inputs.version || 'pr-candidate' }}
+        run: |
+          Get-ChildItem deploy/windows -Recurse -Filter *.ps1 | ForEach-Object {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
+          }
+          python -m pip install markdown-it-py==4.0.0
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install the Help renderer.' }
+          deploy/windows/package/Build-Package.ps1 -OutputPath $env:RUNNER_TEMP/harmoni-release -Version $env:HARMONI_PACKAGE_VERSION
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GPBB-Harmoni-Windows-Qualification
+          path: ${{ runner.temp }}/harmoni-release/
+          if-no-files-found: error

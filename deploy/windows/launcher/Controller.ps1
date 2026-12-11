@@ -1,0 +1,465 @@
+[CmdletBinding()]
+param()
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'Common.ps1')
+
+$controllerMutex = [Threading.Mutex]::new($false, $MutexName)
+try {
+    try { $ownsMutex = $controllerMutex.WaitOne(0) }
+    catch [Threading.AbandonedMutexException] { $ownsMutex = $true }
+    if (-not $ownsMutex) { return }
+    $profile = Read-JsonFile $ProfilePath
+    if ($null -eq $profile) { return }
+    if ($profile.nginx_service -cne 'GpbbHarmoniNginx' -or $profile.connector_service -cne 'GpbbHarmoniConnector') {
+        throw 'The installed site profile does not name the dedicated Harmoni services.'
+    }
+
+    $instance = [Guid]::NewGuid().ToString('N')
+    $runId = $null
+    $serviceToken = $null
+    $backendProcess = $null
+    $captureMutex = [Threading.Mutex]::new($false, "$MutexName-Capture")
+    $ownsCapture = $false
+    $confirmed = $null
+    $phase = 'stopped'
+    $startError = $null
+    $focusRequest = 0
+    $startRequest = 0
+    $routeResults = $null
+    $pendingCommand = $null
+    $completedCommand = $null
+    $lastChecked = [DateTime]::MinValue
+    $previous = Read-JsonFile $JournalPath
+    $backendBase = "http://127.0.0.1:$($profile.backend_port)"
+    Write-JsonFile $IdentityPath @{ instance = $instance; process = (Current-ProcessIdentity) }
+
+    function Set-ResourceJournal([string]$State) {
+        $backendIdentity = if ($backendProcess -and -not $backendProcess.HasExited) {
+            Current-ProcessIdentity $backendProcess.Id
+        }
+        Write-JsonFile $JournalPath @{
+            run_id = $runId
+            state = $State
+            controller = (Current-ProcessIdentity)
+            backend = $backendIdentity
+            updated_at = [DateTime]::UtcNow.ToString('o')
+            owned_services = @($profile.nginx_service, $profile.connector_service)
+            pending_command = $pendingCommand
+        }
+    }
+
+    function Read-Local([string]$Suffix = 'status', $Body = $null) {
+        $request = @{
+            Uri = "$backendBase/api/local/$Suffix"
+            Headers = @{ Authorization = "Bearer $serviceToken" }
+            TimeoutSec = 4
+            UseBasicParsing = $true
+            ErrorAction = 'Stop'
+        }
+        if ($Body) {
+            $request.Method = 'Post'
+            $request.ContentType = 'application/json'
+            $request.Body = $Body | ConvertTo-Json -Depth 8 -Compress
+            $request.TimeoutSec = 60
+        }
+        Invoke-RestMethod @request
+    }
+
+    function Read-Status {
+        if (-not $runId) { return $false }
+        try {
+            $current = Read-Local
+            if ($current.run_id -cne $runId) { return $false }
+            if (-not $confirmed -or [long]$current.sequence -ge [long]$confirmed.sequence) {
+                $script:confirmed = $current
+                return $true
+            }
+        } catch { }
+        return $false
+    }
+
+    function Get-PortOwners {
+        $ports = @([int]$profile.backend_port)
+        foreach ($role in @('viewer', 'admin', 'verifier')) {
+            $ports += [int]$profile.hosts.$role.port
+            $ports += [int]$profile.hosts.$role.local_port
+        }
+        Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+            Where-Object { $_.LocalPort -in $ports }
+    }
+
+    function Test-Route([string]$Origin, [string]$Role) {
+        try {
+            $client = [Net.Http.HttpClient]::new()
+            try {
+                $client.Timeout = [TimeSpan]::FromSeconds(3)
+                $probe = [Guid]::NewGuid().ToString('N')
+                $uri = "$Origin/health/probe?probe=$probe"
+                $op = $client.GetAsync($uri).GetAwaiter().GetResult()
+                if ($op.RequestMessage.RequestUri.AbsoluteUri -cne $uri -or
+                    [int]$op.StatusCode -in @(401, 403)) {
+                    return 'awaiting verification'
+                }
+                if (-not $op.IsSuccessStatusCode) { return 'unavailable' }
+                $raw = $op.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                try { $health = $raw | ConvertFrom-Json }
+                catch { return 'awaiting verification' }
+                if ($health.run_id -cne $runId) { return 'different host run' }
+                $asset = $client.GetStringAsync("$Origin/harmoni-build.json?probe=$probe").GetAwaiter().GetResult() | ConvertFrom-Json
+                if ($asset.role -cne $Role) { return 'incorrect web build' }
+                $release = Read-JsonFile (Join-Path $InstallRoot 'release.json')
+                if ($release -and $release.revision -cne $asset.revision) { return 'different web build version' }
+                if ($asset.asset -notmatch '^/assets/[A-Za-z0-9._-]+$') { return 'incorrect web asset' }
+                $web = $client.GetAsync("$Origin$($asset.asset)").GetAwaiter().GetResult()
+                if (-not $web.IsSuccessStatusCode -or $web.Content.Headers.ContentType.MediaType -notmatch 'javascript') {
+                    return 'web asset unavailable'
+                }
+                return 'ready'
+            } finally { $client.Dispose() }
+        } catch { return 'unavailable' }
+    }
+
+    function Test-AdminAuthentication([string]$Origin) {
+        $handler = [Net.Http.HttpClientHandler]::new()
+        $handler.AllowAutoRedirect = $false
+        $client = [Net.Http.HttpClient]::new($handler)
+        $client.Timeout = [TimeSpan]::FromSeconds(3)
+        try {
+            $preferences = Read-JsonFile $PrivateSettings
+            $password = ConvertFrom-PrivateValue $preferences.admin_password
+            if (-not $password) { return 'sign-in needs attention' }
+            $payload = @{ password = $password } | ConvertTo-Json -Compress
+            $body = [Net.Http.StringContent]::new($payload, [Text.Encoding]::UTF8, 'application/json')
+            $login = $client.PostAsync("$Origin/api/admin/login", $body).GetAwaiter().GetResult()
+            if ([int]$login.StatusCode -in @(301, 302, 303, 307, 308, 403)) { return 'awaiting verification' }
+            if ([int]$login.StatusCode -eq 401) { return 'sign-in needs attention' }
+            if (-not $login.IsSuccessStatusCode) { return 'unavailable' }
+            $session = $login.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+            if (-not $session.token -and -not $session.access_token) { return 'awaiting verification' }
+            $token = if ($session.access_token) { $session.access_token } else { $session.token }
+            $client.DefaultRequestHeaders.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $token)
+            try {
+                $result = $client.GetAsync("$Origin/api/admin/service-status").GetAwaiter().GetResult()
+                if (-not $result.IsSuccessStatusCode) { return 'unavailable' }
+                $status = $result.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+                if ($status.run_id -cne $runId) { return 'different host run' }
+                return 'ready'
+            } finally {
+                try {
+                    $empty = [Net.Http.StringContent]::new('')
+                    [void]$client.PostAsync("$Origin/api/admin/logout", $empty).GetAwaiter().GetResult()
+                } catch { }
+            }
+        } catch { return 'unavailable' }
+        finally { $client.Dispose() }
+    }
+
+    function Check-Routes([switch]$LocalOnly) {
+        $result = [ordered]@{}
+        foreach ($role in @('admin', 'viewer', 'verifier')) {
+            $site = $profile.hosts.$role
+            $localOrigin = "http://127.0.0.1:$($site.local_port)"
+            $publicOrigin = "https://$($site.hostname)"
+            $local = Test-Route $localOrigin $role
+            $public = if ($LocalOnly) { 'not probed' } else { Test-Route $publicOrigin $role }
+            if ($role -eq 'admin') {
+                if ($local -eq 'ready') { $local = Test-AdminAuthentication $localOrigin }
+                if ($public -eq 'ready') { $public = Test-AdminAuthentication $publicOrigin }
+            }
+            $result[$role] = @{ local = $local; public = $public }
+        }
+        $script:routeResults = $result
+        return $result
+    }
+
+    function Stop-OwnedService([string]$Name) {
+        $service = Get-Service -Name $Name
+        if ($service.Status -ne [ServiceProcess.ServiceControllerStatus]::Stopped) {
+            $service.Stop()
+            $service.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(20))
+        }
+    }
+
+    function Release-Capture {
+        if ($ownsCapture) {
+            $captureMutex.ReleaseMutex()
+            $script:ownsCapture = $false
+        }
+    }
+
+    function Stop-OwnedRuntime {
+        if ($backendProcess -and -not $backendProcess.HasExited) {
+            try { $backendProcess.StandardInput.WriteLine('stop'); $backendProcess.StandardInput.Flush() }
+            catch [IO.IOException] {
+                if (-not $backendProcess.HasExited) { throw 'The runtime has not acknowledged its exit.' }
+            }
+            if (-not $backendProcess.WaitForExit(25000)) { throw 'The runtime is still closing audio. Keep the booth PC on.' }
+        }
+        Release-Capture
+    }
+
+    function Start-Host {
+        if ($phase -eq 'running') { return }
+        if ($phase -notin @('stopped', 'complete', 'interrupted')) { throw 'Recover the previous run before starting a new one.' }
+        if ($previous -and (Test-ProcessIdentity $previous.backend)) {
+            throw 'The previous runtime is still closing audio. Keep the PC on and retry after it exits.'
+        }
+        $listener = @(Get-PortOwners)
+        if ($listener.Count) {
+            $ports = ($listener | ForEach-Object { "$($_.LocalPort) (PID $($_.OwningProcess))" }) -join ', '
+            throw "An existing listener owns $ports. Ask the maintainer to identify it. Harmoni left it running."
+        }
+        foreach ($name in @($profile.nginx_service, $profile.connector_service)) {
+            if ((Get-Service -Name $name).Status -ne 'Stopped') { throw "The dedicated $name service is already running." }
+        }
+        $watchdog = Get-ScheduledTask -TaskName 'GPBB Harmoni orphan cleanup' -ErrorAction SilentlyContinue
+        if (-not $watchdog -or $watchdog.State -eq 'Disabled') { throw 'The Harmoni cleanup task needs installation repair.' }
+        $preferences = Read-JsonFile $PrivateSettings
+        $recordings = Get-RecordingDirectory $profile $preferences
+        Assert-RecordingDirectory $recordings
+        $values = @{
+            ADMIN_PASSWORD = ConvertFrom-PrivateValue $preferences.admin_password
+            HARMONI_AUDIENCE_PASSPHRASE = ConvertFrom-PrivateValue $preferences.audience_passphrase
+            HARMONI_JWT_SECRET = ConvertFrom-PrivateValue $preferences.signing_secret
+            SONIOX_API_KEY = ConvertFrom-PrivateValue $preferences.soniox_key
+            SONIOX_REGION = $profile.soniox_region
+            HARMONI_DATA_DIR = Join-Path $OperatorRoot 'data'
+            HARMONI_RECORDINGS_DIR = $recordings
+            HARMONI_AUDIO_DEVICE = ($preferences.audio_device | ConvertTo-Json -Compress)
+            PYTHONUTF8 = '1'
+            PATH = (Join-Path $InstallRoot 'tools') + ';' + $env:PATH
+        }
+        if (-not $values.ADMIN_PASSWORD -or -not $values.HARMONI_AUDIENCE_PASSPHRASE -or -not $values.SONIOX_API_KEY) {
+            throw 'Open Maintenance and save the booth access settings before starting.'
+        }
+
+        $nginxConfig = Join-Path $MachineRoot 'nginx/nginx.conf'
+        if (-not (Test-Path -LiteralPath $nginxConfig -PathType Leaf)) { throw 'The installed nginx configuration needs maintenance.' }
+
+        try { $script:ownsCapture = $captureMutex.WaitOne(0) }
+        catch [Threading.AbandonedMutexException] { $script:ownsCapture = $true }
+        if (-not $ownsCapture) { throw 'Close Configure audio input to release the booth capture before starting.' }
+        $script:runId = [Guid]::NewGuid().ToString('N')
+        $script:serviceToken = [Guid]::NewGuid().ToString('N') + [Guid]::NewGuid().ToString('N')
+        $script:confirmed = $null
+        $script:pendingCommand = $null
+        $script:completedCommand = $null
+        $script:phase = 'starting'
+        $script:startError = $null
+        $values.HARMONI_RUN_ID = $runId
+        $values.HARMONI_LOCAL_TOKEN = $serviceToken
+        try {
+            Set-ResourceJournal 'starting'
+            $server = Join-Path $InstallRoot 'server'
+            $start = [Diagnostics.ProcessStartInfo]::new($PythonPath, ('"{0}" {1}' -f (Join-Path $server 'runtime.py'), $profile.backend_port))
+            $start.WorkingDirectory = $server
+            $start.UseShellExecute = $false
+            $start.CreateNoWindow = $true
+            $start.RedirectStandardInput = $true
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            foreach ($key in $values.Keys) { $start.EnvironmentVariables[$key] = [string]$values[$key] }
+            $script:backendProcess = [Diagnostics.Process]::Start($start)
+            $backendProcess.BeginOutputReadLine()
+            $backendProcess.BeginErrorReadLine()
+            Set-ResourceJournal 'starting'
+            $deadline = [DateTime]::UtcNow.AddSeconds(18)
+            while ([DateTime]::UtcNow -lt $deadline -and -not $backendProcess.HasExited) {
+                if (Read-Status) { break }
+                Start-Sleep -Milliseconds 200
+            }
+            if (-not $confirmed) { throw 'The private runtime did not confirm readiness.' }
+            Start-Service -Name $profile.nginx_service
+            (Get-Service -Name $profile.nginx_service).WaitForStatus('Running', [TimeSpan]::FromSeconds(10))
+            $localRoutes = Check-Routes -LocalOnly
+            if (@($localRoutes.Values | Where-Object { $_.local -ne 'ready' }).Count) {
+                throw 'A local web route failed the run identity or build check.'
+            }
+            Set-ResourceJournal 'running'
+            Start-Service -Name $profile.connector_service
+            (Get-Service -Name $profile.connector_service).WaitForStatus('Running', [TimeSpan]::FromSeconds(10))
+            $script:phase = 'running'
+            [void](Check-Routes)
+        }
+        catch {
+            $script:startError = $_.Exception.Message
+            try {
+                Stop-OwnedService $profile.connector_service
+                Stop-OwnedRuntime
+                Stop-OwnedService $profile.nginx_service
+                Set-ResourceJournal 'stopped'
+                $script:phase = 'stopped'
+                $script:runId = $null
+            }
+            catch {
+                $script:phase = 'recovery'
+                Set-ResourceJournal 'recovery'
+            }
+            throw $script:startError
+        }
+    }
+
+    function Resolve-Command($Request) {
+        try { return Read-Local 'commands' $Request }
+        catch {
+            try { return Read-Local ("commands/" + $Request.command_id) }
+            catch { throw 'The stop command was not confirmed. Read the current status before deciding whether to retry.' }
+        }
+    }
+
+    function Confirm-Stop($Payload, [string]$Command) {
+        if (-not (Read-Status) -or $Payload.run_id -cne $runId -or
+            [long]$Payload.expected_sequence -ne [long]$confirmed.sequence) {
+            throw 'The host or service changed while this dialog was open. Review fresh status and try again.'
+        }
+        $resumeEmergency = $Command -eq 'drain' -and $pendingCommand.command -eq 'emergency_end'
+        $live = $confirmed.state -in @('starting', 'live', 'reconnecting', 'ending')
+        if ($Command -eq 'emergency_end') {
+            if (-not $live -or $Payload.service_id -cne $confirmed.service_id) { throw 'The named service is no longer active.' }
+            $routes = Check-Routes
+            if ($routes.admin.local -ne 'unavailable' -or $routes.admin.public -ne 'unavailable') {
+                throw 'At least one Admin route can still be checked. Open Admin to end the service.'
+            }
+        } elseif ($live -and -not $resumeEmergency) { throw 'End the live service in Admin before stopping Harmoni.' }
+        if ($Payload.command_id -notmatch '^[a-f0-9]{32}$') { throw 'This stop request has an invalid command ID.' }
+
+        if ($resumeEmergency) {
+            $outcome = Read-Local ("commands/" + $pendingCommand.command_id)
+        } else {
+            $script:pendingCommand = @{
+                command = $Command
+                run_id = $runId
+                expected_sequence = $Payload.expected_sequence
+                service_id = $Payload.service_id
+                command_id = $Payload.command_id
+                public_admin_failed = ($Command -eq 'emergency_end')
+                local_admin_failed = ($Command -eq 'emergency_end')
+            }
+            Set-ResourceJournal 'running'
+            $outcome = Resolve-Command $pendingCommand
+        }
+        if ($pendingCommand.command -eq 'emergency_end' -and $outcome.status -ceq 'accepted' -and $outcome.requires_drain) {
+            $script:phase = 'recovery'
+            Set-ResourceJournal 'recovery'
+            Stop-OwnedService $profile.connector_service
+            if (-not (Read-Status) -or $pendingCommand.service_id -cne $confirmed.service_id) {
+                throw 'The service needs a fresh local check before the interrupted recording can drain.'
+            }
+            $drain = @{
+                command = 'drain'
+                run_id = $runId
+                expected_sequence = $confirmed.sequence
+                service_id = $pendingCommand.service_id
+                command_id = [Guid]::NewGuid().ToString('N')
+                resume_command_id = $pendingCommand.command_id
+            }
+            $outcome = Resolve-Command $drain
+        }
+        if ($outcome.status -cne 'acknowledged') { throw 'The stop command outcome is pending. Verify fresh status before retrying.' }
+        $script:phase = 'saving'
+        Stop-OwnedService $profile.connector_service
+        if (-not (Read-Status) -or -not $confirmed.local_safe) {
+            $script:phase = 'recovery'
+            Set-ResourceJournal 'recovery'
+            throw 'Recording export is pending or needs recovery. Keep the booth PC on.'
+        }
+        Stop-OwnedRuntime
+        Stop-OwnedService $profile.nginx_service
+        if (@(Get-PortOwners).Count -ne 0) { throw 'A port is still listening. Check component status before shutting down.' }
+        $script:completedCommand = $pendingCommand.command
+        $script:pendingCommand = $null
+        Set-ResourceJournal 'complete'
+        $script:phase = 'complete'
+        $script:runId = $null
+    }
+
+    function Get-ControllerStatus {
+        $fresh = $false
+        if ($runId -and $phase -notin @('complete', 'stopped')) {
+            $fresh = Read-Status
+            if ($backendProcess -and $backendProcess.HasExited) { $script:phase = 'interrupted' }
+        } elseif ($previous -and $previous.state -in @('starting', 'running', 'recovery') -and -not $confirmed) {
+            $phase = 'interrupted'
+        }
+        @{
+            phase = $phase
+            fresh = $fresh
+            snapshot = $confirmed
+            error = $startError
+            focus_request = $focusRequest
+            start_request = $startRequest
+            routes = $routeResults
+            pending_command = $pendingCommand
+            completed_command = $completedCommand
+        }
+    }
+
+    Add-Type -AssemblyName System.Net.Http
+    $security = [IO.Pipes.PipeSecurity]::new()
+    $security.SetAccessRuleProtection($true, $false)
+    $networkSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-2')
+    $security.AddAccessRule([IO.Pipes.PipeAccessRule]::new($networkSid, 'FullControl', 'Deny'))
+    $security.AddAccessRule([IO.Pipes.PipeAccessRule]::new($Sid, 'ReadWrite', 'Allow'))
+    $security.AddAccessRule([IO.Pipes.PipeAccessRule]::new($Sid, 'FullControl', 'Allow'))
+
+    while ($true) {
+        $pipe = [IO.Pipes.NamedPipeServerStream]::new($PipeName, 'InOut', 1, 'Byte', 'Asynchronous', 4096, 4096, $security)
+        try {
+            $waiting = $pipe.BeginWaitForConnection($null, $null)
+            while (-not $waiting.AsyncWaitHandle.WaitOne(750)) {
+                if ($runId -and $backendProcess -and $backendProcess.HasExited -and $phase -eq 'running') {
+                    $phase = 'interrupted'
+                    Release-Capture
+                    try { Stop-OwnedService $profile.connector_service } catch { }
+                    try { Stop-OwnedService $profile.nginx_service } catch { }
+                    Set-ResourceJournal 'interrupted'
+                }
+            }
+            $pipe.EndWaitForConnection($waiting)
+            $reader = [IO.StreamReader]::new($pipe, [Text.UTF8Encoding]::new($false), $false, 1024, $true)
+            $writer = [IO.StreamWriter]::new($pipe, [Text.UTF8Encoding]::new($false), 1024, $true)
+            $line = $reader.ReadLineAsync()
+            if (-not $line.Wait(1600) -or $line.Result.Length -gt 8192) { continue }
+            $request = $line.Result | ConvertFrom-Json
+            if ($request.identity -cne $instance -or $request.nonce -notmatch '^[a-f0-9]{32}$') { continue }
+            $reply = @{ identity = $instance; nonce = $request.nonce; ok = $true }
+            try {
+                $reply.data = switch -Exact ($request.action) {
+                    'status' { Get-ControllerStatus }
+                    'focus' {
+                        $focusRequest += 1
+                        if ($request.payload.start) { $startRequest += 1 }
+                        Get-ControllerStatus
+                    }
+                    'start' { Start-Host; Get-ControllerStatus }
+                    'routes' { [void](Check-Routes); Get-ControllerStatus }
+                    'close_day' { Confirm-Stop $request.payload 'close_day'; Get-ControllerStatus }
+                    'skip_ku2' { Confirm-Stop $request.payload 'skip_ku2'; Get-ControllerStatus }
+                    'drain' { Confirm-Stop $request.payload 'drain'; Get-ControllerStatus }
+                    'emergency_end' { Confirm-Stop $request.payload 'emergency_end'; Get-ControllerStatus }
+                    default { throw 'Unsupported Harmoni controller action.' }
+                }
+            }
+            catch {
+                $reply.ok = $false
+                $reply.message = $_.Exception.Message
+            }
+            $writer.WriteLine(($reply | ConvertTo-Json -Depth 12 -Compress))
+            $writer.Flush()
+        }
+        catch [IO.IOException] { }
+        catch [ArgumentException] { }
+        finally { $pipe.Dispose() }
+    }
+}
+finally {
+    if ($ownsMutex) {
+        if ($captureMutex) {
+            Release-Capture
+            $captureMutex.Dispose()
+        }
+        Remove-Item -LiteralPath $IdentityPath -ErrorAction SilentlyContinue
+        $controllerMutex.ReleaseMutex()
+    }
+    $controllerMutex.Dispose()
+}

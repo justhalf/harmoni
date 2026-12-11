@@ -1,105 +1,108 @@
 import { useState } from 'react';
-import LiveTranscription from './LiveTranscription';
+import LiveTranscription, { type BroadcastEvent, type RehearsalSource } from './LiveTranscription';
+import { ACTION, FIELD, PANEL, PRIMARY, type Appearance } from '../serviceDesk';
 
 interface RehearsalDeskProps {
     audioFiles: string[];
     currentSample: string;
+    mixerName: string;
+    mixerDisabled: boolean;
     samplesLoading: boolean;
     sampleError: string;
+    activeService?: string;
+    appearance: Appearance;
+    onAppearanceChange: (theme: Appearance) => void;
     refreshSamples: () => void;
     getAccessToken: () => Promise<string>;
 }
 
 interface RehearsalRun {
     id: number;
-    filename: string;
+    source: RehearsalSource;
     token: string;
 }
 
-const focus = 'focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-harmoni-gold';
-
 export default function RehearsalDesk({
-    audioFiles, currentSample, samplesLoading, sampleError, refreshSamples, getAccessToken,
+    audioFiles, currentSample, mixerName, mixerDisabled, samplesLoading, sampleError, activeService,
+    appearance, onAppearanceChange, refreshSamples, getAccessToken,
 }: RehearsalDeskProps) {
+    const [mode, setMode] = useState<'mixer' | 'file'>(mixerDisabled ? 'file' : 'mixer');
     const [selectedSample, setSelectedSample] = useState('');
     const [run, setRun] = useState<RehearsalRun | null>(null);
     const [starting, setStarting] = useState(false);
     const [stopping, setStopping] = useState(false);
     const [finished, setFinished] = useState(false);
-    const [startError, setStartError] = useState('');
+    const [error, setError] = useState('');
+    const [meter, setMeter] = useState<Pick<BroadcastEvent, 'level' | 'signal'> | null>(null);
+    const [ended, setEnded] = useState(false);
     const running = run !== null && !finished;
     const fallbackSample = audioFiles.includes(currentSample) ? currentSample : audioFiles[0] ?? '';
     const filename = audioFiles.includes(selectedSample) ? selectedSample : fallbackSample;
 
     const startRehearsal = async () => {
+        if (starting || activeService) return;
         setStarting(true);
-        setStartError('');
+        setError('');
+        setMeter(null);
+        setEnded(false);
         try {
             const token = await getAccessToken();
+            const source: RehearsalSource = mode === 'mixer' ? { type: 'mixer' } : { type: 'file', sample_id: filename };
             setFinished(false);
             setStopping(false);
-            setRun(previous => ({ id: (previous?.id ?? 0) + 1, filename, token }));
+            setRun(previous => ({ id: (previous?.id ?? 0) + 1, source, token }));
         } catch {
-            setStartError('Could not verify admin access. Try starting again.');
+            setError('Could not verify admin access. Try starting again.');
         } finally {
             setStarting(false);
         }
     };
+    const sampleMode = mode === 'file';
+    const meterStatus = ended || !running ? 'Rehearsal input idle'
+        : meter?.signal === 'moving' ? 'Signal moving' : meter?.signal === 'quiet' ? 'No signal'
+            : sampleMode ? 'Waiting for recording audio' : 'Waiting for mixer audio';
 
-    return (
-        <main className="mx-auto max-w-[90rem] px-4 pb-8 pt-6 sm:px-6 sm:pt-8 lg:px-8">
-            <div className="mb-5 sm:mb-7">
-                <h1 className="font-serif text-4xl leading-tight sm:text-5xl">Private rehearsal</h1>
-                <p className="mt-1 text-sm text-harmoni-muted">Rehearsal captions are visible only in this admin preview.</p>
-            </div>
-            <div className="grid items-start gap-4 sm:gap-5 lg:grid-cols-[minmax(0,23rem)_minmax(0,1fr)]">
-                <section className="min-w-0 rounded-2xl border border-harmoni-border bg-harmoni-surface p-4 sm:p-5" aria-labelledby="rehearsal-sample-heading">
-                    <h2 id="rehearsal-sample-heading" className="font-serif text-2xl">Test recording</h2>
-                    <label htmlFor="rehearsal-sample" className="mb-2 mt-4 block text-sm font-medium">Sample recording</label>
-                    <select
-                        id="rehearsal-sample"
-                        value={running ? run.filename : filename}
-                        onChange={(event) => setSelectedSample(event.target.value)}
-                        disabled={running || starting || samplesLoading || !audioFiles.length}
-                        className={`min-h-11 w-full min-w-0 truncate rounded-lg border border-harmoni-border bg-harmoni-inset px-3 py-2 text-base disabled:opacity-60 ${focus}`}
-                    >
+    return <section aria-labelledby="rehearsal-heading" className="space-y-3">
+        <div>
+            <h1 id="rehearsal-heading" className="text-xl font-bold">Private rehearsal</h1>
+            <p className="text-sm text-harmoni-muted">Rehearsal captions are visible only in this admin preview.</p>
+        </div>
+        <div className="grid items-start gap-3 min-[700px]:grid-cols-[minmax(0,2fr)_minmax(14rem,1fr)]">
+            <LiveTranscription key={run?.id ?? 0} appearance={appearance} onAppearanceChange={onAppearanceChange}
+                onEvent={event => {
+                    if (event.type === 'meter') setMeter({ level: event.level, signal: event.signal });
+                    if (event.type === 'status' && event.caption_state === 'ended') setEnded(true);
+                }} rehearsal={{ request: run, stopping, onClose: () => setFinished(true) }} />
+            <section className={`${PANEL} order-first min-[700px]:order-none`} aria-labelledby="rehearsal-source-heading">
+                <h2 id="rehearsal-source-heading" className="text-lg font-bold">Rehearsal source</h2>
+                <label className="mt-3 grid gap-1 text-sm font-semibold">Source<select className={FIELD} value={mode} onChange={event => setMode(event.target.value as typeof mode)} disabled={running || starting}>
+                    <option value="mixer">Booth mixer</option>
+                    <option value="file">Prerecorded file</option>
+                </select></label>
+                {sampleMode ? <>
+                    <label className="mt-3 grid gap-1 text-sm font-semibold">Sample recording<select className={FIELD}
+                        value={filename} onChange={event => setSelectedSample(event.target.value)} disabled={running || starting || samplesLoading || !audioFiles.length}>
                         {!audioFiles.length && <option value="">{samplesLoading ? 'Loading recordings…' : 'No sample recordings'}</option>}
-                        {running && !audioFiles.includes(run.filename) && <option value={run.filename}>{run.filename}</option>}
-                        {audioFiles.map(file => <option key={file} value={file}>{file}</option>)}
-                    </select>
-                    {sampleError && <p role="alert" className="mt-2 text-sm text-rose-300">{sampleError}</p>}
-                    {!audioFiles.length && !samplesLoading && (
-                        <button type="button" onClick={refreshSamples} className={`mt-2 min-h-11 rounded-lg px-2 text-sm font-semibold text-harmoni-gold hover:bg-white/10 ${focus}`}>
-                            Refresh recordings
-                        </button>
-                    )}
-                    <p className="mt-3 text-sm text-harmoni-muted">Starting a rehearsal plays the recording from the beginning.</p>
-                    {running ? (
-                        <button
-                            type="button"
-                            disabled={stopping}
-                            onClick={() => setStopping(true)}
-                            className={`mt-4 min-h-11 w-full rounded-lg border border-harmoni-gold bg-harmoni-inset px-4 py-2 text-sm font-bold text-harmoni-gold hover:bg-white/10 disabled:opacity-50 ${focus}`}
-                        >
-                            {stopping ? 'Ending rehearsal…' : 'End rehearsal'}
-                        </button>
-                    ) : (
-                        <button
-                            type="button"
-                            disabled={starting || samplesLoading || !filename}
-                            onClick={startRehearsal}
-                            className={`mt-4 min-h-11 w-full rounded-lg bg-harmoni-gold px-4 py-2 text-sm font-bold text-harmoni-shell hover:bg-amber-200 disabled:opacity-50 ${focus}`}
-                        >
-                            {starting ? 'Verifying admin access…' : 'Start rehearsal'}
-                        </button>
-                    )}
-                    {startError && <p role="alert" className="mt-3 text-sm text-rose-300">{startError}</p>}
-                </section>
-                <LiveTranscription
-                    key={run?.id ?? 0}
-                    rehearsal={{ request: run, stopping, onClose: () => setFinished(true) }}
-                />
-            </div>
-        </main>
-    );
+                        {audioFiles.map(file => <option value={file} key={file}>{file}</option>)}
+                    </select></label>
+                    {sampleError && <p className="mt-2 text-sm text-harmoni-fault">{sampleError}</p>}
+                    <button type="button" onClick={refreshSamples} disabled={running || starting || samplesLoading} className={`${ACTION} mt-2`}>Refresh recordings</button>
+                    <p className="mt-2 text-sm text-harmoni-muted">The recording starts from the beginning.</p>
+                </> : <p className="mt-2 text-sm text-harmoni-muted">{mixerDisabled ? 'Select a booth input in the live desk before rehearsing with the mixer.' : mixerName}</p>}
+                <div className="mt-3 space-y-1 border-t border-harmoni-divider pt-2">
+                    <label className="block text-sm font-semibold" htmlFor="private-level">Private audio input level</label>
+                    <meter className="block w-full" id="private-level" max={1} min={0} value={running && !ended ? meter?.level ?? 0 : 0} />
+                    <p className="text-xs text-harmoni-muted" aria-live="polite">{meterStatus}</p>
+                </div>
+                {activeService && <p className="mt-2 text-sm text-harmoni-caution">{activeService} is live. End the live session before starting a rehearsal.</p>}
+                {running ? <button type="button" onClick={() => setStopping(true)} disabled={stopping || ended} className={`${ACTION} mt-3 w-full`}>
+                    {stopping || ended ? 'Ending rehearsal…' : 'End rehearsal'}
+                </button> : <button type="button" onClick={() => void startRehearsal()}
+                    disabled={starting || Boolean(activeService) || (sampleMode ? !filename || samplesLoading : mixerDisabled)} className={`${PRIMARY} mt-3 w-full`}>
+                    {starting ? 'Verifying admin access…' : 'Start rehearsal'}
+                </button>}
+                {error && <p role="alert" className="mt-3 text-sm text-harmoni-fault">{error}</p>}
+            </section>
+        </div>
+    </section>;
 }

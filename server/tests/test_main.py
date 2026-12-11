@@ -23,6 +23,7 @@ def reset_session_state():
     session_state.soniox_connected = False
     session_state.soniox_reconnecting = False
     session_state.current_session_name = None
+    session_state.current_service_id = None
     session_state.session_start_ts = 0.0
     session_state.audio_device_index = None
     session_state.audio_device_channels = 1
@@ -30,20 +31,10 @@ def reset_session_state():
     yield
 
 
-@pytest.fixture
-def admin_token():
-    """Create a valid admin session JWT for use in authenticated requests."""
-    import jwt
-    import time
-    from main import session_state
-    
-    access_exp = int(time.time()) + (15 * 60)
-    token = jwt.encode(
-        {"role": "admin", "type": "access", "exp": access_exp}, 
-        session_state.jwt_secret, 
-        algorithm="HS256"
-    )
-    return token
+@pytest_asyncio.fixture
+async def admin_token(client):
+    response = await client.post("/api/admin/login", json={"password": "test-admin-password"})
+    return response.json()["access_token"]
 
 
 @pytest_asyncio.fixture
@@ -87,10 +78,7 @@ class TestAdminLogin:
     @pytest.mark.asyncio
     async def test_multiple_logins_create_separate_tokens(self, client):
         """Each login should create uniquely signed session tokens."""
-        # Due to temporal signing timestamps, successive calls should be unique
-        # We sleep for 1.1s to ensure the integer `exp` timestamp ticks over.
         res1 = await client.post("/api/admin/login", json={"password": "test-admin-password"})
-        await asyncio.sleep(1.1)
         res2 = await client.post("/api/admin/login", json={"password": "test-admin-password"})
         token1 = res1.json()["access_token"]
         token2 = res2.json()["access_token"]

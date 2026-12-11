@@ -21,7 +21,7 @@ import soniox_client
 
 @pytest.fixture
 def rehearsal_client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
-    monkeypatch.setattr(main, "session_state", ActiveSession(audio_device_index=-1))
+    monkeypatch.setattr(main, "session_state", ActiveSession(audio_device_index=-1, admin_token="test-audience-passphrase"))
     monkeypatch.setattr(main, "manager", ConnectionManager())
     with TestClient(main.app) as client:
         yield client
@@ -114,14 +114,11 @@ def test_rehearsal_runs_from_first_audio_frame_without_publishing_to_listeners(
 ) -> None:
     contents = write_sample(monkeypatch, tmp_path)
     token = get_access_token(rehearsal_client)
-    main.session_state.soniox_activated = True
-    main.session_state.soniox_connected = True
-    main.session_state.session_start_ts = 1000.0
     before = main.session_state.model_dump()
 
     with rehearsal_client.websocket_connect("/ws/listen") as audience:
         audience.send_json({"token": main.session_state.admin_token})
-        assert audience.receive_json()["caption_state"] == "live"
+        assert audience.receive_json()["caption_state"] == "standby"
         for _ in range(2):
             with rehearsal_client.websocket_connect("/ws/admin/rehearsal") as socket:
                 socket.send_json({"token": token, "filename": "test sermon.wav"})
@@ -221,4 +218,16 @@ def test_rehearsal_waits_for_live_provider_to_connect(rehearsal_client: TestClie
         socket.send_json({"token": token, "filename": "test sermon.wav"})
         assert socket.receive_json() == {
             "type": "error", "detail": "Wait for the live service to connect before starting a rehearsal.",
+        }
+
+
+
+def test_live_production_refuses_new_rehearsal(rehearsal_client: TestClient) -> None:
+    token = get_access_token(rehearsal_client)
+    main.session_state.soniox_activated = True
+    main.session_state.soniox_connected = True
+    with rehearsal_client.websocket_connect("/ws/admin/rehearsal") as socket:
+        socket.send_json({"token": token, "filename": "test sermon.wav"})
+        assert socket.receive_json() == {
+            "type": "error", "detail": "End the live service before starting a private rehearsal.",
         }

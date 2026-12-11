@@ -1,4 +1,6 @@
 import type { ReactNode } from 'react';
+import brandDay from '../../../shared/brand/assets/harmoni-lockup-day.svg';
+import brandNight from '../../../shared/brand/assets/harmoni-lockup-night.svg';
 
 const icons = {
     wave: <path d="M3 12h2m2-4v8m5-12v16m5-12v8m2-4h2" />,
@@ -8,6 +10,12 @@ const icons = {
     headphones: <path d="M4 13v-2a8 8 0 0 1 16 0v2M4 13h3a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H6a2 2 0 0 1-2-2v-4Zm16 0h-3a1 1 0 0 0-1 1v4a1 1 0 0 0 1 1h1a2 2 0 0 0 2-2v-4Z" />,
     original: <><rect x="3" y="5" width="18" height="14" rx="3" /><path d="M12 5v14m-5-8h2m-2 3h2m6-3h2m-2 3h2" /></>,
     display: <path d="m2 18 5-12 5 12M4 14h6m5 4v-4a2.5 2.5 0 0 1 5 0v4m-5-2h5" />,
+    user: <><circle cx="12" cy="8" r="3.25" /><path d="M4.5 20v-1.5a5 5 0 0 1 5-5h5a5 5 0 0 1 5 5V20" /></>,
+    settings: <><path d="m10 3-.5 2.4-1.8 1-2.4-.8-2 3.4 1.8 1.7v2.4L3.3 15l2 3.4 2.4-.8 1.8 1 .5 2.4h4l.5-2.4 1.8-1 2.4.8 2-3.4-1.8-1.9v-2.4l1.8-1.7-2-3.4-2.4.8-1.8-1-.5-2.4z" /><circle cx="12" cy="12" r="3" /></>,
+    flag: <path d="M5 21V4m0 1c4-4 8 4 14 0v10c-6 4-10-4-14 0" />,
+    check: <path d="m5 12 4 4L19 6" />,
+    clock: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>,
+    refresh: <path d="M20 10a8 8 0 1 0-2 8m2-14v6h-6" />,
     close: <path d="m6 6 12 12M18 6 6 18" />,
 } satisfies Record<string, ReactNode>;
 
@@ -19,17 +27,15 @@ export function Icon({ name, className = 'size-5' }: { name: keyof typeof icons;
     );
 }
 
-export function HarmoniBrand() {
+export function HarmoniBrand({ masthead = false }: { masthead?: boolean }) {
+    if (masthead) {
+        return <img src={brandNight} alt="GPBB Harmoni" width="107" height="24" className="h-6 w-[98px] shrink-0 object-contain sm:w-[107px]" />;
+    }
     return (
-        <div className="flex min-w-0 items-center gap-3">
-            <span className="grid size-10 shrink-0 place-items-center rounded-xl border border-gold/40 bg-gold/10 text-gold-ink dark:text-gold sm:size-11">
-                <Icon name="wave" className="size-5 sm:size-6" />
-            </span>
-            <div className="min-w-0">
-                <span className="block text-[11px] font-bold leading-tight tracking-[.16em] text-muted-light dark:text-muted">GPBB</span>
-                <span className="block text-lg font-semibold leading-tight tracking-tight sm:text-xl">Harmoni</span>
-            </div>
-        </div>
+        <span className="inline-block h-8 w-36 shrink-0">
+            <img src={brandDay} alt="GPBB Harmoni" width="144" height="32" className="h-8 w-36 object-contain dark:hidden" />
+            <img src={brandNight} alt="GPBB Harmoni" width="144" height="32" className="hidden h-8 w-36 object-contain dark:block" />
+        </span>
     );
 }
 

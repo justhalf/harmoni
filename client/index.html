@@ -1,10 +1,26 @@
 <!DOCTYPE html>
-<html lang="en" class="dark bg-paper dark:bg-navy dark:[color-scheme:dark]">
+<html lang="en" data-harmoni-theme="system">
 
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="description" content="Follow GPBB church services with live English captions translated from Indonesian speech." />
+    <link rel="icon" type="image/svg+xml" href="../shared/brand/assets/harmoni-app-icon.svg" />
+    <link rel="apple-touch-icon" href="../shared/brand/assets/harmoni-app-180.png" />
+    <script>
+        try {
+            const modern = localStorage.getItem('harmoni-reader-appearance');
+            const legacy = localStorage.getItem('theme');
+            const theme = modern === 'day' || modern === 'night' || modern === 'system'
+                ? modern
+                : legacy === 'light' ? 'day' : legacy === 'dark' ? 'night' : 'system';
+            document.documentElement.dataset.harmoniTheme = theme;
+            document.documentElement.classList.toggle('dark', theme === 'night' ||
+                (theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches));
+        } catch {
+            // System appearance remains available through the stylesheet.
+        }
+    </script>
     <title>GPBB Harmoni | Live English Captions</title>
 </head>
 

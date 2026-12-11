@@ -1,0 +1,392 @@
+"""Versioned HTTP access to live Harmoni services and private review."""
+
+from collections import defaultdict, deque
+from collections.abc import Callable
+import inspect
+import logging
+import sqlite3
+from threading import Lock
+from time import monotonic
+from typing import Annotated, Awaitable, Literal, TypeVar
+from urllib.parse import urlsplit
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from starlette.concurrency import run_in_threadpool
+
+from service_store import (
+    DomainError, Language, Record, ServiceStore, SuggestionResolver, VERIFIER_SESSION_SECONDS,
+)
+
+
+READER_COOKIE = "harmoni_reader"
+VERIFIER_COOKIE = "harmoni_verifier"
+ActionId = Annotated[str, StringConstraints(min_length=1, max_length=100)]
+PassageText = Annotated[str, StringConstraints(max_length=20000)]
+Clip = tuple[bytes, Literal["ready", "partial", "pending", "unavailable"]] | None
+ClipProvider = Callable[[str, str, int], Clip | Awaitable[Clip]]
+Result = TypeVar("Result")
+logger = logging.getLogger("harmoni")
+
+
+def viewer_identity(connection: Request | WebSocket) -> str | None:
+    return connection.cookies.get(READER_COOKIE)
+
+
+def verifier_identity(connection: Request | WebSocket) -> str | None:
+    return connection.cookies.get(VERIFIER_COOKIE)
+
+
+def same_origin(connection: Request | WebSocket) -> bool:
+    if connection.headers.get("sec-fetch-site") in ("cross-site", "same-site"):
+        return False
+    origin = connection.headers.get("origin")
+    if origin is None:
+        return True
+    try:
+        url = urlsplit(origin)
+    except ValueError:
+        return False
+    return (
+        url.scheme in ("http", "https")
+        and url.netloc.casefold() == connection.headers.get("host", "").casefold()
+        and not (connection.url.scheme in ("https", "wss") and url.scheme != "https")
+    )
+
+
+def check_write_origin(request: Request) -> None:
+    if not same_origin(request):
+        raise HTTPException(status_code=403, detail={"message": "Open Harmoni from its own address."})
+
+
+def _secure_cookie(request: Request) -> bool:
+    return request.url.scheme == "https" or request.url.hostname in {
+        "harmoni-gpbb.justhalf.page", "harmoni-verifier-gpbb.justhalf.page",
+    }
+
+
+def _set_cookie(request: Request, response: Response, name: str, value: str, seconds: int) -> None:
+    response.set_cookie(name, value, max_age=seconds, httponly=True, samesite="strict", secure=_secure_cookie(request))
+
+
+def _uncache(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+
+
+def domain_http_error(error: DomainError) -> HTTPException:
+    headers = {"Cache-Control": "no-store"}
+    if "retry_after" in error.detail:
+        headers["Retry-After"] = str(error.detail["retry_after"])
+    return HTTPException(status_code=error.status, detail=error.detail, headers=headers)
+
+
+def _call(operation: Callable[..., Result], *args: object, **kwargs: object) -> Result:
+    try:
+        return operation(*args, **kwargs)
+    except DomainError as error:
+        raise domain_http_error(error) from error
+    except sqlite3.Error as error:
+        logger.error("Harmoni storage failure (%s)", type(error).__name__)
+        raise HTTPException(status_code=503, detail={"message": "Service storage is temporarily unavailable."}) from error
+
+
+class PrepareIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    expected_sequence: int | None = Field(default=None, ge=0)
+
+
+class VerifierIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+
+
+class InviteIn(BaseModel):
+    verifier_id: str = Field(min_length=1, max_length=100)
+
+
+class CodeIn(BaseModel):
+    code: str = Field(min_length=1, max_length=100)
+
+
+class ResolveIn(BaseModel):
+    passphrase: str | None = Field(default=None, max_length=256)
+    service_id: str | None = Field(default=None, max_length=100)
+    join: bool = False
+
+
+class CorrectionIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    base_revision: int = Field(ge=1)
+    changes: dict[Literal["id", "en"], PassageText] = Field(min_length=1, max_length=2)
+    action_id: ActionId
+    case_id: str | None = Field(default=None, max_length=100)
+    case_version: int | None = Field(default=None, ge=0)
+    suggestion_id: str | None = Field(default=None, max_length=100)
+
+    @model_validator(mode="after")
+    def paired_case(self) -> "CorrectionIn":
+        if (self.case_id is None) != (self.case_version is None):
+            raise ValueError("A review case and its version must be submitted together.")
+        return self
+
+
+def _language(value: object) -> Language:
+    if value is None or value in ("id", "en", "both"):
+        return value
+    if isinstance(value, (list, tuple, set)) and all(item in ("id", "en") for item in value):
+        fields = set(value)
+        if not fields:
+            return None
+        if len(fields) == 2:
+            return "both"
+        return fields.pop()
+    raise ValueError("Choose Indonesian, English, both or neither.")
+
+
+class FlagIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    observed_revision: int = Field(ge=1)
+    action_id: ActionId
+    language: Language = None
+    edition_id: str | None = Field(default=None, max_length=100)
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_target(cls, value: object) -> object:
+        if not isinstance(value, dict):
+            return value
+        data = dict(value)
+        if "language" in data:
+            data["language"] = _language(data["language"])
+        if "target" in data:
+            target = _language(data.pop("target"))
+            if "language" in data and data["language"] != target:
+                raise ValueError("The report applies to a single language selection.")
+            data["language"] = target
+        return data
+
+
+class DispositionIn(BaseModel):
+    state: Literal["resolved", "dismissed"]
+    version: int = Field(ge=0)
+    action_id: ActionId
+
+
+class _AttemptLimit:
+    """Bound in-process abuse buckets without retaining request contents."""
+
+    def __init__(self, limit: int, seconds: int) -> None:
+        self.limit = limit
+        self.seconds = seconds
+        self.attempts: dict[str, deque[float]] = defaultdict(deque)
+        self.lock = Lock()
+
+    def check(self, request: Request) -> None:
+        key = request.client.host if request.client else "unknown"
+        now = monotonic()
+        with self.lock:
+            if len(self.attempts) >= 1024 and key not in self.attempts:
+                for address, attempts in list(self.attempts.items()):
+                    if not attempts or now - attempts[-1] >= self.seconds:
+                        del self.attempts[address]
+                if len(self.attempts) >= 1024:
+                    key = "overflow"
+            attempts = self.attempts[key]
+            while attempts and now - attempts[0] >= self.seconds:
+                attempts.popleft()
+            if len(attempts) >= self.limit:
+                seconds = max(1, int(self.seconds - (now - attempts[0])) + 1)
+                raise domain_http_error(DomainError(429, "Too many attempts. Try again shortly.", retry_after=seconds))
+            attempts.append(now)
+
+
+def make_service_router(
+    store: ServiceStore, verify_admin: Callable, get_passphrase: Callable[[], str | None],
+    get_run_id: Callable[[], str], *, clip_provider: ClipProvider | None = None,
+    resolve_suggestion: SuggestionResolver | None = None,
+) -> APIRouter:
+    router = APIRouter(dependencies=[Depends(_uncache), Depends(check_write_origin)])
+    admin_auth = [Depends(verify_admin)]
+    verifier_attempts = _AttemptLimit(12, 60)
+    reader_attempts = _AttemptLimit(16, 60)
+
+    @router.get("/api/admin/services", dependencies=admin_auth)
+    def list_services() -> Record:
+        run_id = get_run_id()
+        return {"services": _call(store.services, run_id, include_service_day=True), "run": _call(store.status, run_id)}
+
+    @router.post("/api/admin/services", status_code=201, dependencies=admin_auth)
+    def prepare_service(body: PrepareIn) -> object:
+        return _call(store.prepare_service, body.name, run_id=get_run_id(), expected_sequence=body.expected_sequence)
+
+    @router.get("/api/admin/verifiers", dependencies=admin_auth)
+    def roster() -> Record:
+        return {"verifiers": _call(store.verifiers)}
+
+    @router.post("/api/admin/verifiers", status_code=201, dependencies=admin_auth)
+    def add_verifier(body: VerifierIn) -> object:
+        return _call(store.add_verifier, body.name)
+
+    @router.get("/api/admin/services/{service_id}/invitations", dependencies=admin_auth)
+    def invites(service_id: str) -> object:
+        return _call(store.invitations, service_id)
+
+    @router.post("/api/admin/services/{service_id}/invitations", status_code=201, dependencies=admin_auth)
+    def invite(service_id: str, body: InviteIn) -> object:
+        return _call(store.invite, service_id, body.verifier_id)
+
+    @router.delete("/api/admin/services/{service_id}/invitations/{invitation_id}", status_code=204, dependencies=admin_auth)
+    def withdraw(service_id: str, invitation_id: str) -> None:
+        _call(store.withdraw_invitation, service_id, invitation_id)
+
+    @router.delete("/api/admin/services/{service_id}/assignments/{assignment_id}", status_code=204, dependencies=admin_auth)
+    def revoke(service_id: str, assignment_id: str) -> None:
+        _call(store.revoke_assignment, service_id, assignment_id)
+
+    @router.delete(
+        "/api/admin/services/{service_id}/assignments/{assignment_id}/sessions/{session_id}",
+        status_code=204, dependencies=admin_auth,
+    )
+    def revoke_device(service_id: str, assignment_id: str, session_id: str) -> None:
+        _call(store.revoke_device, service_id, assignment_id, session_id)
+
+    @router.post("/api/viewer/resolve")
+    def resolve(body: ResolveIn, request: Request, response: Response) -> object:
+        identity = viewer_identity(request)
+        if body.passphrase is not None:
+            try:
+                identity = _call(store.issue_reader, identity, passphrase=body.passphrase, get_passphrase=get_passphrase)
+            except HTTPException as error:
+                if error.status_code == 401:
+                    reader_attempts.check(request)
+                raise
+            _set_cookie(request, response, READER_COOKIE, identity, store.reader_lifetime_seconds)
+        try:
+            return _call(store.resolve_reader, identity, body.service_id, join=body.join)
+        except HTTPException as error:
+            if error.status_code == 401 and not body.join and body.passphrase is None:
+                return {"phase": "auth", "service": None, "services": [], "current_service": None}
+            raise
+
+    def reader_snapshot(request: Request, service_id: str) -> Record:
+        with store.transaction(write=False) as db:
+            store.authorize_reader(viewer_identity(request), service_id, db)
+            return store.snapshot(service_id, db)
+
+    @router.get("/api/viewer/services/{service_id}/snapshot")
+    def get_reader_snapshot(request: Request, service_id: str) -> object:
+        return _call(reader_snapshot, request, service_id)
+
+    def reader_events(request: Request, service_id: str, after: int) -> Record:
+        with store.transaction(write=False) as db:
+            store.authorize_reader(viewer_identity(request), service_id, db)
+            return {"events": store.events(service_id, after, db)}
+
+    @router.get("/api/viewer/services/{service_id}/events")
+    def get_reader_events(request: Request, service_id: str, after: int = Query(ge=0)) -> object:
+        return _call(reader_events, request, service_id, after)
+
+    @router.post("/api/viewer/services/{service_id}/passages/{passage_id}/flags")
+    def viewer_flag(request: Request, service_id: str, passage_id: str, body: FlagIn) -> object:
+        return _call(
+            store.report_flag, viewer_identity(request), service_id, passage_id, body.observed_revision,
+            body.action_id, body.language, edition_id=body.edition_id,
+        )
+
+    @router.post("/api/verifier/invitations/preview")
+    def preview(request: Request, body: CodeIn) -> object:
+        try:
+            return _call(store.preview_invitation, body.code)
+        except HTTPException as error:
+            if error.status_code == 404:
+                verifier_attempts.check(request)
+            raise
+
+    @router.post("/api/verifier/invitations/accept")
+    def accept(request: Request, response: Response, body: CodeIn) -> object:
+        try:
+            token, assignment = _call(store.accept_invitation, body.code)
+        except HTTPException as error:
+            if error.status_code == 404:
+                verifier_attempts.check(request)
+            raise
+        _set_cookie(request, response, VERIFIER_COOKIE, token, VERIFIER_SESSION_SECONDS)
+        return assignment
+
+    @router.get("/api/verifier/session")
+    def verifier_session(request: Request) -> object:
+        return _call(store.verifier_assignment, verifier_identity(request))
+
+    @router.post("/api/verifier/logout", status_code=204)
+    def logout(request: Request, response: Response) -> None:
+        _call(store.sign_out_verifier, verifier_identity(request))
+        response.delete_cookie(VERIFIER_COOKIE, httponly=True, samesite="strict", secure=_secure_cookie(request))
+
+    def verifier_snapshot(request: Request, service_id: str) -> Record:
+        with store.transaction(write=False) as db:
+            store.verifier_assignment(verifier_identity(request), service_id, db)
+            return store.snapshot(service_id, db)
+
+    @router.get("/api/verifier/services/{service_id}/snapshot")
+    def get_verifier_snapshot(request: Request, service_id: str) -> object:
+        return _call(verifier_snapshot, request, service_id)
+
+    def verifier_events(request: Request, service_id: str, after: int) -> Record:
+        with store.transaction(write=False) as db:
+            store.verifier_assignment(verifier_identity(request), service_id, db)
+            return {"events": store.events(service_id, after, db)}
+
+    @router.get("/api/verifier/services/{service_id}/events")
+    def get_verifier_events(request: Request, service_id: str, after: int = Query(ge=0)) -> object:
+        return _call(verifier_events, request, service_id, after)
+
+    @router.post("/api/verifier/services/{service_id}/passages/{passage_id}/corrections")
+    def correction(request: Request, service_id: str, passage_id: str, body: CorrectionIn) -> object:
+        return _call(
+            store.correct, verifier_identity(request), service_id, passage_id, body.base_revision, body.changes,
+            body.action_id, case_id=body.case_id, case_version=body.case_version,
+            suggestion_id=body.suggestion_id, resolve_suggestion=resolve_suggestion,
+        )
+
+    @router.get("/api/verifier/services/{service_id}/actions/{action_id}")
+    def receipt(request: Request, service_id: str, action_id: str) -> object:
+        return _call(store.correction_receipt, verifier_identity(request), service_id, action_id)
+
+    @router.get("/api/verifier/services/{service_id}/flags")
+    def review_queue(request: Request, service_id: str) -> Record:
+        return {"cases": _call(store.flag_cases, verifier_identity(request), service_id)}
+
+    @router.post("/api/verifier/services/{service_id}/passages/{passage_id}/flags")
+    def verifier_flag(request: Request, service_id: str, passage_id: str, body: FlagIn) -> object:
+        return _call(
+            store.report_flag, verifier_identity(request), service_id, passage_id, body.observed_revision,
+            body.action_id, body.language, source="verifier", edition_id=body.edition_id,
+        )
+
+    @router.post("/api/verifier/services/{service_id}/flags/{case_id}/disposition")
+    def disposition(request: Request, service_id: str, case_id: str, body: DispositionIn) -> object:
+        return _call(
+            store.dispose_flag, verifier_identity(request), service_id, case_id, body.version, body.state, body.action_id,
+        )
+
+    @router.get("/api/verifier/services/{service_id}/passages/{passage_id}/clip")
+    async def clip(request: Request, service_id: str, passage_id: str, context: int = Query(default=1, ge=0, le=10)) -> Response:
+        token = verifier_identity(request)
+        await run_in_threadpool(_call, store.verifier_assignment, token, service_id)
+        await run_in_threadpool(_call, store.passage_detail, service_id, passage_id)
+        result = await run_in_threadpool(clip_provider, service_id, passage_id, context) if clip_provider else None
+        if inspect.isawaitable(result):
+            result = await result
+        await run_in_threadpool(_call, store.verifier_assignment, token, service_id)
+        data, state = result if result is not None else (b"", "unavailable")
+        headers = {"X-Clip-State": state, "Cache-Control": "no-store", "Cross-Origin-Resource-Policy": "same-origin"}
+        if state == "pending":
+            raise HTTPException(status_code=409, detail={"message": "The recording clip is still being prepared."}, headers=headers)
+        if state == "unavailable" or not data:
+            raise HTTPException(status_code=404, detail={"message": "No audio is available for this passage."}, headers=headers)
+        return Response(data, media_type="audio/wav", headers=headers)
+
+    return router

@@ -16,7 +16,7 @@ from models import ActiveSession, ConnectionManager
 @pytest.fixture
 def session():
     """Fresh ActiveSession with default values."""
-    return ActiveSession()
+    return ActiveSession(admin_token="test-audience-passphrase")
 
 
 @pytest.fixture

@@ -9,6 +9,7 @@ interface VisualizerProps {
     adminSessionToken: string;
     numChannels: number;
     playAudio?: boolean;
+    refreshAccess?: () => Promise<string | null>;
 }
 
 const SAMPLE_RATE = 16000;
@@ -22,10 +23,14 @@ const METER_STATUS = {
     unavailable: 'Audio meter unavailable.',
 };
 
-export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChannels, playAudio = false }: VisualizerProps) {
+export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChannels, playAudio = false, refreshAccess }: VisualizerProps) {
     const [meterStatus, setMeterStatus] = useState<keyof typeof METER_STATUS>('connecting');
+    const [levels, setLevels] = useState<number[]>([]);
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const gainRef = useRef<GainNode | null>(null);
+    const tokenRef = useRef(adminSessionToken);
+    tokenRef.current = adminSessionToken;
+    const signedIn = Boolean(adminSessionToken);
     const playAudioRef = useRef(playAudio);
     const monitoredChannels = Math.min(2, numChannels);
 
@@ -41,7 +46,7 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
             setMeterStatus('unavailable');
             return;
         }
-        if (!adminSessionToken) {
+        if (!signedIn) {
             setMeterStatus('signIn');
             return;
         }
@@ -72,9 +77,10 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
         let ws: WebSocket;
         let reconnectTimer: ReturnType<typeof setTimeout>;
         let stopped = false;
-        let accessToken = adminSessionToken;
+        let accessToken: string | undefined;
         let authenticationRetried = false;
         let lastFrame = -Infinity;
+        let lastLevel = -Infinity;
         let nextStartTime = 0;
 
         const resumeOnInteraction = () => {
@@ -87,7 +93,7 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
             ws.binaryType = 'arraybuffer';
             ws.onopen = () => {
                 setMeterStatus('waiting');
-                ws.send(JSON.stringify({ token: accessToken, is_admin: true }));
+                ws.send(JSON.stringify({ token: accessToken ?? tokenRef.current, is_admin: true }));
             };
 
             ws.onmessage = (event) => {
@@ -97,7 +103,19 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
                 if (!samplesPerChannel) return;
 
                 if (lastFrame === -Infinity) setMeterStatus('receiving');
-                lastFrame = performance.now();
+                const now = performance.now();
+                lastFrame = now;
+                if (now - lastLevel > 180) {
+                    lastLevel = now;
+                    const peaks = Array.from({ length: monitoredChannels }, () => 0);
+                    for (let i = 0; i < samplesPerChannel; i++) {
+                        for (let channel = 0; channel < monitoredChannels; channel++) {
+                            const level = Math.abs(pcm[i * numChannels + channel]) / 32768;
+                            peaks[channel] = Math.max(peaks[channel], level);
+                        }
+                    }
+                    setLevels(peaks);
+                }
                 authenticationRetried = false;
                 if (audioContext.state !== 'running') return;
 
@@ -112,14 +130,15 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
                 const source = audioContext.createBufferSource();
                 source.buffer = buffer;
                 source.connect(splitter);
-                const now = audioContext.currentTime;
-                if (nextStartTime < now || nextStartTime > now + 0.3) nextStartTime = now;
+                const playbackTime = audioContext.currentTime;
+                if (nextStartTime < playbackTime || nextStartTime > playbackTime + 0.3) nextStartTime = playbackTime;
                 source.start(nextStartTime);
                 nextStartTime += buffer.duration;
             };
 
             ws.onclose = async (event) => {
                 lastFrame = -Infinity;
+                setLevels([]);
                 if (event.code !== 1008) {
                     setMeterStatus('reconnecting');
                     reconnectTimer = setTimeout(connect, 2000);
@@ -134,6 +153,14 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
                 authenticationRetried = true;
                 setMeterStatus('reconnecting');
                 try {
+                    if (refreshAccess) {
+                        const refreshed = await refreshAccess();
+                        if (stopped) return;
+                        if (refreshed === null) { setMeterStatus('signIn'); return; }
+                        accessToken = refreshed;
+                        reconnectTimer = setTimeout(connect, 1000);
+                        return;
+                    }
                     const response = await fetch('/api/admin/refresh', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
@@ -160,6 +187,26 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
             ws.onerror = () => ws.close();
         };
 
+        const root = document.documentElement;
+        const readPalette = () => {
+            const styles = getComputedStyle(root);
+            return {
+                background: styles.getPropertyValue('--harmoni-field').trim() || '#101b27',
+                divider: styles.getPropertyValue('--harmoni-divider').trim() || '#344556',
+                level: styles.getPropertyValue('--harmoni-live').trim() || '#83d9bd',
+                accent: styles.getPropertyValue('--harmoni-gold-text').trim() || '#e4bb71',
+                label: styles.getPropertyValue('--harmoni-secondary').trim() || '#a8b5c3',
+            };
+        };
+        let palette = readPalette();
+        const updatePalette = () => { palette = readPalette(); };
+        const themeObserver = new MutationObserver(updatePalette);
+        themeObserver.observe(root, { attributes: true, attributeFilter: ['data-harmoni-theme'] });
+        const usingSystemAppearance = () => !['day', 'night'].includes(root.dataset.harmoniTheme ?? '');
+        const systemTheme = typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+        const updateSystemPalette = () => { if (usingSystemAppearance()) updatePalette(); };
+        systemTheme?.addEventListener('change', updateSystemPalette);
+
         let animationId: number;
         const draw = () => {
             animationId = requestAnimationFrame(draw);
@@ -168,16 +215,20 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
                 canvas.height = canvas.clientHeight;
             }
 
-            context.fillStyle = '#101b27';
+            context.fillStyle = palette.background;
             context.fillRect(0, 0, canvas.width, canvas.height);
             const axisY = canvas.height - 22;
             const channelWidth = canvas.width / monitoredChannels;
             const hasRecentAudio = performance.now() - lastFrame < 1000;
+            if (!hasRecentAudio && lastLevel !== -Infinity) {
+                setLevels([]);
+                lastLevel = -Infinity;
+            }
 
             spectrum.forEach(({ analyser, data }, channel) => {
                 const offset = channelWidth * channel;
                 context.beginPath();
-                context.strokeStyle = '#344556';
+                context.strokeStyle = palette.divider;
                 context.lineWidth = 1;
                 context.moveTo(offset, axisY);
                 context.lineTo(offset + channelWidth, axisY);
@@ -190,7 +241,7 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
                 if (hasRecentAudio && audioContext.state === 'running') {
                     analyser.getByteFrequencyData(data);
                     context.beginPath();
-                    context.strokeStyle = channel === 0 ? '#83d9bd' : '#e4bb71';
+                    context.strokeStyle = channel === 0 ? palette.level : palette.accent;
                     context.lineWidth = 2;
                     data.forEach((level, i) => {
                         const x = offset + i * channelWidth / data.length;
@@ -202,7 +253,7 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
                 }
 
                 const frequencies = monitoredChannels === 1 ? [0, 1000, 2000, 4000, NYQUIST] : [0, NYQUIST];
-                context.fillStyle = '#a8b5c3';
+                context.fillStyle = palette.label;
                 context.font = '10px system-ui';
                 context.textAlign = 'center';
                 frequencies.forEach(frequency => {
@@ -219,6 +270,8 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
             document.removeEventListener('click', resumeOnInteraction);
             clearTimeout(reconnectTimer);
             cancelAnimationFrame(animationId);
+            themeObserver.disconnect();
+            systemTheme?.removeEventListener('change', updateSystemPalette);
             ws.onopen = null;
             ws.onclose = null;
             ws.onmessage = null;
@@ -227,7 +280,7 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
             void audioContext.close();
             gainRef.current = null;
         };
-    }, [wsEndpoint, adminSessionToken, monitoredChannels, numChannels]);
+    }, [wsEndpoint, signedIn, monitoredChannels, numChannels, refreshAccess]);
 
     return (
         <div className="overflow-hidden rounded-lg border border-harmoni-border bg-harmoni-inset">
@@ -235,9 +288,13 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
                 <span>Input spectrum</span>
                 <span>{monitoredChannels === 2 ? 'Channels 1 and 2' : 'Mono'}</span>
             </div>
-            <p role="status" className={`px-3 text-xs ${meterStatus === 'signIn' ? 'text-rose-300' : 'text-harmoni-muted'}`}>
+            <p role="status" className={`px-3 text-xs ${meterStatus === 'signIn' ? 'text-harmoni-fault' : 'text-harmoni-muted'}`}>
                 {METER_STATUS[meterStatus]}
             </p>
+            <div className="grid gap-1 px-3 py-2">
+                {Array.from({ length: monitoredChannels }, (_, channel) => <meter key={channel} aria-label={monitoredChannels === 1 ? 'Mono input level' : `Channel ${channel + 1} input level`}
+                    className="block h-2 w-full" min={0} max={1} value={levels[channel] ?? 0} />)}
+            </div>
             <div className="h-20 w-full sm:h-24">
                 <canvas ref={canvasRef} aria-hidden="true" className="block h-full w-full" />
             </div>

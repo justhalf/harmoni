@@ -12,6 +12,7 @@ from soniox.realtime.async_stt import AsyncRealtimeSTTSession
 from soniox.types import RealtimeSTTConfig, TranslationConfig
 
 from audio_samples import AudioSample, play_audio_sample_once
+from audio_timeline import AudioTimeline
 from models import ActiveSession, ConnectionManager
 
 logger = logging.getLogger("harmoni")
@@ -136,22 +137,28 @@ async def _stream_captions(
     offset_ms: int,
     finish_requested: asyncio.Event,
     finish_timeout: float | None = None,
+    timeline: AudioTimeline | None = None,
 ) -> bool:
     async def send_audio() -> None:
         async for chunk in chunks:
             await stream.send_byte_chunk(chunk)
+            if timeline is not None:
+                timeline.sent(chunk)
 
     async def receive_text() -> bool:
         async for event in stream.receive_events():
             if event.error_code:
-                logger.warning("Soniox API error (%s): %s", event.error_code, event.error_message)
+                logger.warning("Soniox API returned error code %s.", event.error_code)
                 return False
 
             payload = event.model_dump(exclude_none=True)
             for token in payload.get("tokens", []):
-                for timestamp in ("start_ms", "end_ms"):
-                    if timestamp in token:
-                        token[timestamp] += offset_ms
+                if timeline is not None:
+                    timeline.map_token(token, offset_ms)
+                else:
+                    for timestamp in ("start_ms", "end_ms"):
+                        if timestamp in token:
+                            token[timestamp] += offset_ms
             await publish(payload)
             if event.finished:
                 return True
@@ -193,9 +200,24 @@ async def translate_rehearsal_sample(
     publish: Callable[[dict], Awaitable[None]],
     report_connected: Callable[[], Awaitable[None]],
     finish_requested: asyncio.Event,
+    chunks: AsyncIterable[bytes] | None = None,
 ) -> None:
     """Translate one sample on its own connection without publishing to the live service."""
-    config = _translation_config(sample.stream.getframerate(), sample.stream.getnchannels())
+    await translate_rehearsal_audio(
+        chunks if chunks is not None else play_audio_sample_once(sample),
+        sample.stream.getframerate(), sample.stream.getnchannels(), publish, report_connected, finish_requested,
+    )
+
+
+async def translate_rehearsal_audio(
+    chunks: AsyncIterable[bytes],
+    sample_rate: int,
+    channels: int,
+    publish: Callable[[dict], Awaitable[None]],
+    report_connected: Callable[[], Awaitable[None]],
+    finish_requested: asyncio.Event,
+) -> None:
+    config = _translation_config(sample_rate, channels)
     async with _make_soniox_client() as client:
         if finish_requested.is_set():
             return
@@ -204,7 +226,7 @@ async def translate_rehearsal_sample(
                 return
             await report_connected()
             finalized = await _stream_captions(
-                stream, play_audio_sample_once(sample), publish, 0, finish_requested, finish_timeout=5.0
+                stream, chunks, publish, 0, finish_requested, finish_timeout=5.0
             )
             if not finalized:
                 raise ConnectionError("Soniox ended the rehearsal before sending final captions.")
@@ -241,9 +263,12 @@ async def soniox_translation_task(
                     session.soniox_connected = True
                     session.soniox_reconnecting = False
                     await manager.broadcast(session.caption_status_message())
-                    await _stream_captions(stream, queued_audio(), manager.broadcast, offset_ms, finish_requested)
+                    await _stream_captions(
+                        stream, queued_audio(), manager.broadcast, offset_ms, finish_requested,
+                        timeline=AudioTimeline(session.audio_device_framerate, session.audio_device_channels),
+                    )
             except Exception as error:
-                logger.warning("Soniox connection dropped: %s", error)
+                logger.warning("Soniox connection dropped (%s).", type(error).__name__)
 
             if finish_requested.is_set():
                 return

@@ -12,17 +12,18 @@ from pydantic import BaseModel, Field, PrivateAttr
 from typing import Literal, Optional, List, Set, Dict, Union
 from fastapi import WebSocket
 from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
 import asyncio
-import hashlib
+import secrets
 import os
 import logging
 from caption_history import CaptionHistory
+from audio_timeline import CapturedChunk
 from recording import AudioRecording
 
 def get_jwt_secret() -> str:
-    """Generate a stable JWT secret from the admin password."""
-    pwd = os.environ.get("ADMIN_PASSWORD", "dev-secret")
-    return hashlib.sha256(pwd.encode()).hexdigest()
+    """Use a separate service secret, or ephemeral sessions on an unconfigured host."""
+    return os.environ.get("HARMONI_JWT_SECRET") or secrets.token_urlsafe(48)
 
 logger = logging.getLogger("harmoni")
 
@@ -56,17 +57,24 @@ class ActiveSession(BaseModel):
     This model is NOT persisted. A server restart resets all fields to defaults.
     The admin_token is the public passphrase that clients use to connect via WebSocket.
     """
-    admin_token: str = "blue-ocean-42"  # Default startup passphrase; changed via admin UI
+    admin_token: str = ""
     
     # Liveness monitoring: audio_last_received_ts is compared against time.time()
     # in the /health endpoint. If the gap exceeds 5 seconds, audio is considered dead.
     audio_last_received_ts: float = 0.0
+    audio_signal: str = "unavailable"
+    rehearsal_queue: asyncio.Queue[bytes] | None = Field(default=None, exclude=True)
     soniox_connected: bool = False
     soniox_activated: bool = False  # True only when admin explicitly enables translation
+    production_input_paused: bool = False
     soniox_reconnecting: bool = False
     current_session_name: Optional[str] = None # Captures the active "KU1" / "Custom" name for the recordings
+    current_service_id: str | None = None
+    recording_error: str | None = None
     session_start_ts: float = 0.0 # Absolute time.time() when the session started
     audio_device_index: Optional[Union[int, str]] = None
+    audio_device_name: str | None = None
+    audio_host_api: str | None = None
     audio_device_channels: int = 1
     # Sample rate is stored so Soniox knows what framerate the raw PCM input uses.
     audio_device_framerate: int = 16000
@@ -74,22 +82,32 @@ class ActiveSession(BaseModel):
     # the ingest loop to break cleanly on the next iteration, avoiding segfaults
     # from cancelling a blocking PyAudio C-level read. See Lesson #1.
     stop_audio_ingest: bool = False
-    # JWT signing secret. Derived from ADMIN_PASSWORD to ensure tokens
-    # survive server restarts. This reliably maintains the 12-hour refresh logic.
-    jwt_secret: str = get_jwt_secret()
+    jwt_secret: str = Field(default_factory=get_jwt_secret)
+    model_config = {"arbitrary_types_allowed": True}
     _recording: AudioRecording | None = PrivateAttr(default=None)
+    _exports: set[asyncio.Task[None]] = PrivateAttr(default_factory=set)
 
-    def record_audio(self, data: bytes) -> None:
+    def record_audio(self, data: bytes, captured_at: float | None = None) -> bytes:
         if self.current_session_name is None or not data:
-            return
+            return data
         try:
             if self._recording is None:
                 self._recording = AudioRecording.open(
-                    self.current_session_name, self.audio_device_framerate, self.audio_device_channels
+                    self.current_session_name, self.audio_device_framerate, self.audio_device_channels,
+                    self.current_service_id,
                 )
-            self._recording.write(data)
+            recording = self._recording
+            start_frame = recording.frames
+            recording.write(data)
+            if self.current_service_id and captured_at is not None:
+                duration = (recording.frames - start_frame) / recording.sample_rate
+                start_ms = round((captured_at - duration - self.session_start_ts) * 1000)
+                return CapturedChunk(data, recording.segment_id, start_frame, recording.sample_rate,
+                                     recording.channels, max(0, start_ms))
         except OSError as error:
-            logger.error("Could not record %s: %s", self.current_session_name, error)
+            self.recording_error = "Could not write the service recording."
+            logger.warning("The service recording writer failed (%s).", type(error).__name__)
+        return data
 
     def finish_recording(self) -> None:
         if self._recording is None:
@@ -97,9 +115,21 @@ class ActiveSession(BaseModel):
         recording = self._recording
         self._recording = None
         try:
-            recording.finish()
+            task = recording.finish()
+            self._exports.add(task)
+            task.add_done_callback(self._export_done)
         except OSError as error:
-            logger.error("Could not close %s: %s", recording.path, error)
+            self.recording_error = "Could not safely close the service recording."
+            logger.warning("The service recording could not be flushed (%s).", type(error).__name__)
+
+    def _export_done(self, task: asyncio.Task[None]) -> None:
+        self._exports.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            self.recording_error = "Could not verify the service recording."
+
+    async def drain_exports(self) -> None:
+        if self._exports:
+            await asyncio.gather(*tuple(self._exports), return_exceptions=True)
 
     def caption_status(self) -> CaptionStatus:
         state: CaptionState
@@ -133,6 +163,7 @@ class ConnectionManager:
         self.admin_viz_connections = set()
         self._caption_stream_lock = asyncio.Lock()
         self._caption_history = CaptionHistory()
+        self.caption_observer: Callable[[dict], Awaitable[None]] | None = None
 
     async def connect_caption_stream(
         self,
@@ -143,6 +174,9 @@ class ConnectionManager:
         # Publish the starting snapshot and then enroll the socket under the same
         # lock as live broadcast, so no packets can slip between those steps.
         async with self._caption_stream_lock:
+            if session.current_service_id:
+                await websocket.close(code=1008, reason="Refresh Harmoni to follow this service.")
+                return False
             if not subscription.token or subscription.token != session.admin_token:
                 await websocket.close(code=1008, reason="Invalid session token.")
                 return False
@@ -159,6 +193,13 @@ class ConnectionManager:
                 await websocket.send_json(history)
             await self.connect(websocket, subscription.is_admin)
             return True
+
+    async def connect_admin_captions(self, websocket: WebSocket, session: ActiveSession) -> None:
+        async with self._caption_stream_lock:
+            status = session.caption_status_message()
+            await websocket.send_json(status)
+            await websocket.send_json(self._caption_history.snapshot(status["session_started_at"], None, None))
+            await self.connect(websocket, is_admin=True)
 
     async def _broadcast_health_to_admins(self):
         message = {
@@ -223,6 +264,13 @@ class ConnectionManager:
 
     async def broadcast(self, message: dict):
         """Send a JSON event to a stable snapshot of live caption sockets."""
+        if self.caption_observer is not None:
+            await self.caption_observer(message)
+        if "tokens" in message:
+            message = {**message, "tokens": [
+                {key: value for key, value in token.items() if key != "_audio_ranges"}
+                for token in message["tokens"]
+            ]}
         async with self._caption_stream_lock:
             message = self._caption_history.observe(message)
             for connections in (self.active_connections, self.admin_connections):

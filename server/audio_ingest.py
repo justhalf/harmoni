@@ -33,14 +33,29 @@ FORMAT = pyaudio.paInt16
 RATE = 16000
 
 
-def _resample_for_viz(data: bytes, channels: int, sample_rate: int) -> bytes:
-    """Downmix and resample a recording for the mono 16 kHz visualizer."""
+def _resample_for_viz(data: bytes, channels: int, sample_rate: int, *, downmix: bool = True) -> bytes:
+    """Match the meter's 16 kHz clock, retaining real microphone channels."""
     audio = np.frombuffer(data, dtype="<i2").astype(np.float32)
     if channels > 1:
-        audio = audio.reshape(-1, channels).mean(axis=1)
+        audio = audio.reshape(-1, channels)
+        if downmix:
+            audio = audio.mean(axis=1)
     if sample_rate != RATE:
         audio = soxr.resample(audio, sample_rate, RATE)
     return np.clip(audio, -32768, 32767).astype("<i2").tobytes()
+
+
+def _matching_input(portaudio: pyaudio.PyAudio, session: ActiveSession) -> int:
+    candidates = []
+    for index in range(portaudio.get_device_count()):
+        info = portaudio.get_device_info_by_index(index)
+        host = portaudio.get_host_api_info_by_index(info["hostApi"])["name"]
+        if (info["name"] == session.audio_device_name and host == session.audio_host_api
+                and info["maxInputChannels"] >= session.audio_device_channels):
+            candidates.append(index)
+    if len(candidates) != 1:
+        raise OSError("The selected audio endpoint is missing or ambiguous.")
+    return candidates[0]
 
 
 async def audio_ingest_task(
@@ -49,11 +64,25 @@ async def audio_ingest_task(
     session: ActiveSession,
     sample: AudioSample | None = None,
 ) -> None:
-    """Stream a microphone or test recording to captions and the visualizer."""
+    """Recover the same physical input when PortAudio reports a disconnect."""
+    while not session.stop_audio_ingest:
+        had_error = await _ingest(queue_a, queue_b, session, sample)
+        if not had_error or isinstance(session.audio_device_index, str):
+            break
+        await asyncio.sleep(1)
+
+
+async def _ingest(
+    queue_a: asyncio.Queue[bytes],
+    queue_b: asyncio.Queue[bytes],
+    session: ActiveSession,
+    sample: AudioSample | None,
+) -> bool:
     device_index = session.audio_device_index
     disabled = device_index == -1
     pyaudio_instance = None
     microphone = None
+    had_error = False
 
     try:
         if isinstance(device_index, str) and device_index.startswith("file:"):
@@ -69,18 +98,22 @@ async def audio_ingest_task(
             logger.info("Audio sample started: %s (%s channels at %s Hz)", device_index, channels, rate)
         elif not disabled:
             pyaudio_instance = pyaudio.PyAudio()
+            if session.audio_device_name and session.audio_host_api:
+                device_index = _matching_input(pyaudio_instance, session)
+                session.audio_device_index = device_index
             input_kwargs = {
                 "format": FORMAT,
                 "channels": session.audio_device_channels,
-                "rate": RATE,
+                "rate": session.audio_device_framerate,
                 "input": True,
                 "frames_per_buffer": CHUNK,
             }
             if device_index is not None:
                 input_kwargs["input_device_index"] = device_index
             microphone = pyaudio_instance.open(**input_kwargs)
-            session.audio_device_framerate = RATE
-            logger.info("Audio input started: %s (%s channels at %s Hz)", device_index, session.audio_device_channels, RATE)
+            rate = session.audio_device_framerate
+            channels = session.audio_device_channels
+            logger.info("Audio input started (%s channels at %s Hz).", channels, rate)
 
         while not session.stop_audio_ingest:
             if disabled:
@@ -108,24 +141,36 @@ async def audio_ingest_task(
             else:
                 # Leave C-level stream.read to finish when stop_audio_ingest changes.
                 data = await asyncio.to_thread(microphone.read, CHUNK, exception_on_overflow=False)
-                visualization = data
+                visualization = (
+                    await asyncio.to_thread(_resample_for_viz, data, channels, rate, downmix=False)
+                    if rate != RATE else data
+                )
 
             if session.stop_audio_ingest:
                 break
 
             session.audio_last_received_ts = time.time()
-            if queue_a.full():
-                queue_a.get_nowait()
-            queue_a.put_nowait(data)
+            samples = np.frombuffer(data, dtype="<i2")
+            session.audio_signal = "moving" if samples.size and np.max(np.abs(samples.astype(np.int32))) > 250 else "quiet"
+            rehearsal_queue = session.rehearsal_queue
+            if rehearsal_queue is not None:
+                if rehearsal_queue.full():
+                    rehearsal_queue.get_nowait()
+                rehearsal_queue.put_nowait(data)
+            captured = session.record_audio(data, session.audio_last_received_ts)
+            if not session.production_input_paused:
+                if queue_a.full():
+                    queue_a.get_nowait()
+                queue_a.put_nowait(captured)
             if queue_b.full():
                 queue_b.get_nowait()
             queue_b.put_nowait(visualization)
-            session.record_audio(data)
-
             await asyncio.sleep(0.001)
     except Exception as error:
-        logger.error("Audio ingest stopped: %s", error)
+        had_error = True
+        logger.warning("Audio input unavailable (%s).", type(error).__name__)
     finally:
+        session.audio_signal = "unavailable"
         session.finish_recording()
         if microphone is not None:
             try:
@@ -139,3 +184,4 @@ async def audio_ingest_task(
             pyaudio_instance.terminate()
         if sample is not None:
             sample.close()
+    return had_error
