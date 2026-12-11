@@ -88,19 +88,6 @@ try {
     Check-Exit 'Unable to download the pinned Windows runtime dependencies.'
     python -m pip install --no-index --find-links $wheelhouse --only-binary=:all: --target (Join-Path $nativeRuntime 'site-packages') -r $requirements
     Check-Exit 'Unable to install the verified wheelhouse into the private runtime.'
-    $testEnv = Join-Path $staging 'test-env'
-    python -m venv $testEnv
-    Check-Exit 'Unable to create the isolated backend test environment.'
-    $testPython = Join-Path $testEnv 'Scripts/python.exe'
-    Push-Location (Join-Path $repository 'server')
-    try {
-        & $testPython -m pip install --find-links $wheelhouse -r $requirements -r requirements.txt
-        Check-Exit 'Unable to install the backend test dependencies.'
-        & $testPython -m pip check
-        Check-Exit 'Backend dependencies are inconsistent.'
-        & $testPython -m pytest -q tests
-        Check-Exit 'The booth or archive backend test suite failed.'
-    } finally { Pop-Location }
     $pth = @('python313.zip', '.', 'site-packages', '../server', 'import site') -join "`r`n"
     [IO.File]::WriteAllText((Join-Path $nativeRuntime 'python313._pth'), $pth, $utf8)
     $wheels = @(Get-ChildItem -LiteralPath $wheelhouse -File | ForEach-Object {
@@ -139,6 +126,25 @@ try {
         Copy-Item -LiteralPath (Join-Path $ffmpeg "bin/$binary") -Destination $tools
     }
     Copy-Item -LiteralPath (Join-Path $ffmpeg 'LICENSE') -Destination (Join-Path $licenses 'FFmpeg-LICENSE.txt')
+
+    $testEnv = Join-Path $staging 'test-env'
+    python -m venv $testEnv
+    Check-Exit 'Unable to create the isolated backend test environment.'
+    $testPython = Join-Path $testEnv 'Scripts/python.exe'
+    $originalPath = $env:PATH
+    Push-Location (Join-Path $repository 'server')
+    try {
+        $env:PATH = $tools + [IO.Path]::PathSeparator + $originalPath
+        & $testPython -m pip install --find-links $wheelhouse -r $requirements -r requirements.txt
+        Check-Exit 'Unable to install the backend test dependencies.'
+        & $testPython -m pip check
+        Check-Exit 'Backend dependencies are inconsistent.'
+        & $testPython -m pytest -q tests
+        Check-Exit 'The booth or archive backend test suite failed.'
+    } finally {
+        $env:PATH = $originalPath
+        Pop-Location
+    }
 
     python (Join-Path $PSScriptRoot 'build_help.py') $repository (Join-Path $package 'help')
     Check-Exit 'The offline booth Help could not be generated.'
