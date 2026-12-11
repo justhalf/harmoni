@@ -8,13 +8,14 @@ Key design decisions:
   admin dashboards, and admin audio visualizers. Each pool has independent
   lifecycle management with dead-connection cleanup on every broadcast.
 """
-from pydantic import BaseModel
+from pydantic import BaseModel, PrivateAttr
 from typing import Literal, Optional, List, Set, Dict, Union
 from fastapi import WebSocket
 from dataclasses import dataclass
 import hashlib
 import os
 import logging
+from recording import AudioRecording
 
 def get_jwt_secret() -> str:
     """Generate a stable JWT secret from the admin password."""
@@ -65,6 +66,29 @@ class ActiveSession(BaseModel):
     # JWT signing secret. Derived from ADMIN_PASSWORD to ensure tokens
     # survive server restarts. This reliably maintains the 12-hour refresh logic.
     jwt_secret: str = get_jwt_secret()
+    _recording: AudioRecording | None = PrivateAttr(default=None)
+
+    def record_audio(self, data: bytes) -> None:
+        if self.current_session_name is None or not data:
+            return
+        try:
+            if self._recording is None:
+                self._recording = AudioRecording.open(
+                    self.current_session_name, self.audio_device_framerate, self.audio_device_channels
+                )
+            self._recording.write(data)
+        except OSError as error:
+            logger.error("Could not record %s: %s", self.current_session_name, error)
+
+    def finish_recording(self) -> None:
+        if self._recording is None:
+            return
+        recording = self._recording
+        self._recording = None
+        try:
+            recording.finish()
+        except OSError as error:
+            logger.error("Could not close %s: %s", recording.path, error)
 
     def caption_status(self) -> CaptionStatus:
         state: CaptionState

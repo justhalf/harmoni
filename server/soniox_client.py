@@ -132,6 +132,7 @@ async def _stream_captions(
     audio_queue: asyncio.Queue[bytes],
     manager: ConnectionManager,
     offset_ms: int,
+    finish_requested: asyncio.Event,
 ) -> None:
     async def send_audio() -> None:
         while True:
@@ -154,11 +155,19 @@ async def _stream_captions(
 
     # A closed upstream can end the reader while the sender is still awaiting
     # audio. These tasks only do async queue and WebSocket I/O.
-    tasks = (asyncio.create_task(send_audio()), asyncio.create_task(receive_text()))
+    sender = asyncio.create_task(send_audio())
+    receiver = asyncio.create_task(receive_text())
+    finish = asyncio.create_task(finish_requested.wait())
+    tasks = (sender, receiver, finish)
     try:
         completed, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in completed:
             task.result()
+        if finish in completed and receiver not in completed:
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
+            await stream.finish()
+            await receiver
     finally:
         for task in tasks:
             task.cancel()
@@ -169,8 +178,10 @@ async def soniox_translation_task(
     audio_queue: asyncio.Queue[bytes],
     manager: ConnectionManager,
     session: ActiveSession,
+    finish_requested: asyncio.Event | None = None,
 ) -> None:
     """Maintain the upstream connection for a single active service."""
+    finish_requested = finish_requested if finish_requested is not None else asyncio.Event()
     async with AsyncSonioxClient(
         api_key=SONIOX_API_KEY,
         api_base_url="https://api.jp.soniox.com/v1",
@@ -192,10 +203,12 @@ async def soniox_translation_task(
                     session.soniox_connected = True
                     session.soniox_reconnecting = False
                     await manager.broadcast(session.caption_status_message())
-                    await _stream_captions(stream, audio_queue, manager, offset_ms)
+                    await _stream_captions(stream, audio_queue, manager, offset_ms, finish_requested)
             except Exception as error:
                 logger.warning("Soniox connection dropped: %s", error)
 
+            if finish_requested.is_set():
+                return
             session.soniox_connected = False
             session.soniox_reconnecting = True
             await manager.broadcast(session.caption_status_message())

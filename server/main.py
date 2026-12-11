@@ -18,7 +18,8 @@ from fastapi.middleware.cors import CORSMiddleware
 import asyncio
 import time
 from models import ConnectionManager, ActiveSession
-from audio_ingest import audio_ingest_task
+from audio_ingest import RATE, audio_ingest_task
+from audio_samples import AUDIO_SAMPLES_DIR, list_audio_samples, open_audio_sample
 from soniox_client import soniox_translation_task
 from pydantic import BaseModel
 import os
@@ -135,9 +136,8 @@ app.add_middleware(
 
 # Serve audio sample files at native quality for admin playback
 from starlette.staticfiles import StaticFiles
-audio_samples_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "audio_samples")
-if os.path.isdir(audio_samples_dir):
-    app.mount("/audio_samples", StaticFiles(directory=audio_samples_dir), name="audio_samples")
+if AUDIO_SAMPLES_DIR.is_dir():
+    app.mount("/audio_samples", StaticFiles(directory=AUDIO_SAMPLES_DIR), name="audio_samples")
 
 @app.websocket("/ws/listen")
 async def websocket_endpoint(websocket: WebSocket):
@@ -292,12 +292,28 @@ async def serialize_service_controls(_=Depends(verify_admin)) -> AsyncIterator[N
         yield
 
 
-async def stop_soniox_task() -> None:
+def start_soniox_task() -> None:
+    finish_requested = asyncio.Event()
+    app.state.soniox_finish_requested = finish_requested
+    app.state.soniox_task = asyncio.create_task(
+        soniox_translation_task(app.state.audio_queue_a, manager, session_state, finish_requested)
+    )
+
+
+async def stop_soniox_task(*, graceful: bool = False) -> None:
     task = getattr(app.state, "soniox_task", None)
     if task is not None:
-        task.cancel()
+        finish_requested = getattr(app.state, "soniox_finish_requested", None)
+        if graceful and session_state.soniox_connected and finish_requested is not None:
+            finish_requested.set()
+            # Let final captions arrive before sending the ended status. Bound the
+            # wait so a stalled network cannot block the operator indefinitely.
+            await asyncio.wait((task,), timeout=3)
+        if not task.done():
+            task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         app.state.soniox_task = None
+        app.state.soniox_finish_requested = None
 
 
 @app.post("/api/admin/session/toggle", dependencies=[Depends(serialize_service_controls)])
@@ -323,109 +339,22 @@ async def toggle_session(req: SessionToggleReq):
         session_state.session_start_ts = time.time()
         
         await manager.broadcast(session_state.caption_status_message())
-        app.state.soniox_task = asyncio.create_task(
-            soniox_translation_task(app.state.audio_queue_a, manager, session_state)
-        )
+        start_soniox_task()
         return {"status": "started", "session_name": session_state.current_session_name}
         
     # Stop task
     elif not req.active and getattr(app.state, "soniox_task", None):
+        session_state.current_session_name = None
+        session_state.finish_recording()
+
+        await stop_soniox_task(graceful=True)
         session_state.soniox_activated = False
         session_state.soniox_connected = False
         session_state.soniox_reconnecting = False
-        
-        # Dispatch background MP3 conversion task if we had a session name
-        if session_state.current_session_name:
-            # We delay the import or logic of conversion to avoid blocking here.
-            # We'll create a background task or just let the main loop hand it off.
-            asyncio.create_task(convert_session_audio(session_state.current_session_name))
-            session_state.current_session_name = None
-            
-        await stop_soniox_task()
         await manager.broadcast(session_state.caption_status_message())
         return {"status": "stopped"}
         
     return {"status": "no_change"}
-
-async def convert_session_audio(session_name: str):
-    """Background task to convert raw PCM audio to MP3 (or WAV as fallback).
-    
-    If FFmpeg is available, converts to .mp3 for smaller file sizes.
-    If FFmpeg is not found, falls back to .wav using Python's built-in wave module.
-    """
-    try:
-        from datetime import datetime
-        import shutil
-        import subprocess
-        import wave
-        
-        # Reconstruct exactly what audio_ingest uses for the directory
-        date_str = datetime.now().strftime("%Y-%m-%d")
-        save_dir = os.environ.get("AUDIO_SAVE_DIR", "audio_recordings")
-        day_dir = os.path.join(save_dir, date_str)
-        
-        import glob
-        pattern = os.path.join(day_dir, f"recording-{session_name}-*.pcm")
-        files = glob.glob(pattern)
-        
-        if not files:
-            logger.warning(f"No PCM files found matching '{pattern}' to convert.")
-            return
-        
-        num_channels = max(session_state.audio_device_channels, 1)
-        ffmpeg_path = shutil.which("ffmpeg")
-            
-        for pcm_file in files:
-            if ffmpeg_path:
-                # --- FFmpeg path: convert to .mp3 ---
-                mp3_file = pcm_file.replace(".pcm", ".mp3")
-                if os.path.exists(mp3_file):
-                    logger.info(f"Skipping {pcm_file}, {mp3_file} already exists.")
-                    continue
-                cmd = [
-                    ffmpeg_path,
-                    "-y",
-                    "-f", "s16le",
-                    "-ar", "16000",
-                    "-ac", str(num_channels),
-                    "-i", pcm_file,
-                    "-codec:a", "libmp3lame",
-                    "-qscale:a", "2",
-                    mp3_file
-                ]
-                
-                logger.info(f"Converting {pcm_file} to MP3 (channels={num_channels})...")
-                result = await asyncio.to_thread(
-                    subprocess.run, cmd,
-                    capture_output=True, text=True
-                )
-                
-                if result.returncode == 0:
-                    logger.info(f"Successfully converted to {mp3_file}")
-                else:
-                    logger.error(f"FFmpeg conversion failed: {result.stderr}")
-            else:
-                # --- Fallback: convert to .wav using Python's wave module ---
-                wav_file = pcm_file.replace(".pcm", ".wav")
-                if os.path.exists(wav_file):
-                    logger.info(f"Skipping {pcm_file}, {wav_file} already exists.")
-                    continue
-                logger.info(f"FFmpeg not found. Converting {pcm_file} to WAV (channels={num_channels})...")
-                
-                def _write_wav():
-                    with open(pcm_file, "rb") as f_in:
-                        pcm_data = f_in.read()
-                    with wave.open(wav_file, "wb") as wf:
-                        wf.setnchannels(num_channels)
-                        wf.setsampwidth(2)  # 16-bit = 2 bytes
-                        wf.setframerate(16000)
-                        wf.writeframes(pcm_data)
-                
-                await asyncio.to_thread(_write_wav)
-                logger.info(f"Successfully converted to {wav_file}")
-                
-    except Exception as e:
-        logger.error(f"Error converting session audio: {e}")
 
 @app.get("/api/admin/token")
 async def get_token(_=Depends(verify_admin)):
@@ -525,17 +454,9 @@ async def get_audio_devices(_=Depends(verify_admin)):
     unique_list.sort(key=lambda x: x["index"])
     devices.extend(unique_list)
     
-    # Scan audio_samples directory for audio files
-    audio_files = []
-    samples_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "audio_samples")
-    if os.path.exists(samples_dir):
-        for f in os.listdir(samples_dir):
-            if f.endswith(('.wav', '.mp3')):
-                audio_files.append(f)
-    
     return {
         "devices": devices, 
-        "audio_files": audio_files,
+        "audio_files": list_audio_samples(),
         "active_device_index": session_state.audio_device_index,
         "active_channels": session_state.audio_device_channels
     }
@@ -545,16 +466,35 @@ class AudioDeviceUpdateReq(BaseModel):
 
 @app.post("/api/admin/audio-device", dependencies=[Depends(serialize_service_controls)])
 async def update_audio_device(req: AudioDeviceUpdateReq):
-    """Change the active audio input device.
-    
-    COOPERATIVE RESTART SEQUENCE (Lesson #1):
-    1. Update session state with new device index and channel count.
-    2. Set stop_audio_ingest = True (cooperative shutdown signal).
-    3. Await the existing audio_ingest_task to finish naturally. This is critical
-       because the task may be in the middle of a blocking PyAudio stream.read()
-       call. Cancelling it would cause a segfault in the PortAudio C library.
-    4. Reset the flag, flush both queues, and start a new ingest task.
-    """
+    """Validate the new source, then let the old ingest stop cooperatively."""
+    device_index = req.device_index
+    sample = None
+    rate = RATE
+    channels = 1
+    if isinstance(device_index, str):
+        if not device_index.startswith("file:"):
+            raise HTTPException(status_code=400, detail="Select a valid audio input.")
+        try:
+            sample = await asyncio.to_thread(open_audio_sample, device_index.removeprefix("file:"))
+        except (OSError, ValueError) as error:
+            logger.warning("Could not open the selected audio sample: %s", error)
+            raise HTTPException(status_code=400, detail="Could not open the selected audio sample.") from error
+        channels = sample.stream.getnchannels()
+        rate = sample.stream.getframerate()
+    elif device_index == -1:
+        channels = 0
+    elif device_index is not None:
+        audio_interface = pyaudio.PyAudio()
+        try:
+            info = audio_interface.get_device_info_by_index(device_index)
+            channels = info.get("maxInputChannels", 0)
+            if channels <= 0:
+                raise ValueError("The device has no input channels.")
+        except (OSError, ValueError) as error:
+            raise HTTPException(status_code=400, detail="Select an available audio input.") from error
+        finally:
+            audio_interface.terminate()
+
     # Finish the old upstream before switching the PCM format or starting a new connection.
     resume_translation = getattr(app.state, "soniox_task", None) is not None
     if resume_translation:
@@ -563,55 +503,28 @@ async def update_audio_device(req: AudioDeviceUpdateReq):
         await stop_soniox_task()
         await manager.broadcast(session_state.caption_status_message())
 
-    session_state.audio_device_index = req.device_index
-    
-    # Look up channel count for stereo downmix decision (Lesson #4)
-    if req.device_index is not None:
-        if isinstance(req.device_index, str) and req.device_index.startswith("file:"):
-            session_state.audio_device_channels = 1
-        elif isinstance(req.device_index, int) and req.device_index >= 0:
-            p = pyaudio.PyAudio()
-            try:
-                info = p.get_device_info_by_index(req.device_index)
-                session_state.audio_device_channels = info.get('maxInputChannels', 1)
-            except:
-                pass
-            p.terminate()
-        else: # e.g. -1 for Disabled
-            session_state.audio_device_channels = 0
-    else:
-        session_state.audio_device_channels = 1
-    
-    # Step 1: Signal cooperative shutdown
     session_state.stop_audio_ingest = True
-    if getattr(app.state, "audio_ingest_task", None):
-        try:
-            # Step 2: Wait for the C-level blocking read to complete naturally
-            await app.state.audio_ingest_task
-        except Exception:
-            pass
-            
-    # Step 3: Reset flag and flush queues for clean restart
-    session_state.stop_audio_ingest = False
+    old_ingest = getattr(app.state, "audio_ingest_task", None)
+    if old_ingest is not None:
+        # PortAudio may be performing a blocking C-level read.
+        await asyncio.shield(asyncio.gather(old_ingest, return_exceptions=True))
+
+    session_state.audio_device_index = device_index
+    session_state.audio_device_channels = channels
+    session_state.audio_device_framerate = rate
     session_state.audio_last_received_ts = 0.0
-    
-    while not app.state.audio_queue_a.empty():
-        try: app.state.audio_queue_a.get_nowait()
-        except: pass
-    while not app.state.audio_queue_b.empty():
-        try: app.state.audio_queue_b.get_nowait()
-        except: pass
-    
-    # Step 4: Start new ingest task with updated device
+    session_state.stop_audio_ingest = False
+    for queue in (app.state.audio_queue_a, app.state.audio_queue_b):
+        while not queue.empty():
+            queue.get_nowait()
+
     app.state.audio_ingest_task = asyncio.create_task(
-        audio_ingest_task(app.state.audio_queue_a, app.state.audio_queue_b, session_state)
+        audio_ingest_task(app.state.audio_queue_a, app.state.audio_queue_b, session_state, sample)
     )
-    
+
     # Step 5: Restart Soniox task if running to apply new channel count
     if resume_translation:
-        app.state.soniox_task = asyncio.create_task(
-            soniox_translation_task(app.state.audio_queue_a, manager, session_state)
-        )
+        start_soniox_task()
     
     # Step 6: Broadcast the device change to all connected admins
     await manager.broadcast({

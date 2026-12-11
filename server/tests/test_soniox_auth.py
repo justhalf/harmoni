@@ -21,6 +21,7 @@ async def run_translation_with_fixture(
     session: ActiveSession,
     manager: ConnectionManager,
     handle_connection: Callable[[ServerConnection], Awaitable[None]],
+    finish_requested: asyncio.Event | None = None,
 ) -> AsyncIterator[None]:
     session.soniox_activated = True
     audio_queue: asyncio.Queue[bytes] = asyncio.Queue()
@@ -36,7 +37,7 @@ async def run_translation_with_fixture(
         monkeypatch.setattr(soniox_client, "AsyncSonioxClient", connect_to_fixture)
         monkeypatch.setattr(soniox_client, "SONIOX_API_KEY", TEST_API_KEY)
         task = asyncio.create_task(
-            soniox_client.soniox_translation_task(audio_queue, manager, session)
+            soniox_client.soniox_translation_task(audio_queue, manager, session, finish_requested)
         )
         try:
             yield
@@ -101,3 +102,34 @@ async def test_clean_upstream_close_reports_reconnecting_while_audio_is_idle(
         assert reconnecting["caption_state"] == "reconnecting"
         assert reconnecting["soniox_activated"] is True
         assert reconnecting["soniox_connected"] is False
+
+
+@pytest.mark.asyncio
+async def test_finish_publishes_last_captions_without_reconnecting(
+    monkeypatch: pytest.MonkeyPatch,
+    session: ActiveSession,
+    manager: ConnectionManager,
+) -> None:
+    broadcasts: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+    monkeypatch.setattr(manager, "broadcast", broadcasts.put)
+    finish_requested = asyncio.Event()
+
+    async def finish_connection(websocket: ServerConnection) -> None:
+        await websocket.recv()
+        assert await websocket.recv() == ""
+        await websocket.send(json.dumps({
+            "finished": True,
+            "tokens": [
+                {"text": "Amin.", "is_final": True, "language": "id", "translation_status": "original"},
+                {"text": "Amen.", "is_final": True, "language": "en", "translation_status": "translation"},
+            ],
+        }))
+
+    async with run_translation_with_fixture(monkeypatch, session, manager, finish_connection, finish_requested):
+        connected = await asyncio.wait_for(broadcasts.get(), timeout=2)
+        assert connected["caption_state"] == "live"
+        finish_requested.set()
+        final = await asyncio.wait_for(broadcasts.get(), timeout=2)
+        assert final["finished"] is True
+        assert final["tokens"][1]["text"] == "Amen."
+        assert broadcasts.empty()

@@ -328,15 +328,18 @@ class TestUpdateAudioDevice:
     @pytest.mark.asyncio
     async def test_update_audio_device_stops_and_starts_ingest_task(self, client, admin_token):
         """Updating device should signal cooperative shutdown and restart ingest task."""
-        mock_ingest_task = AsyncMock()
-        app.state.audio_ingest_task = mock_ingest_task
+        async def existing_ingest() -> None:
+            assert session_state.stop_audio_ingest is True
+
+        app.state.audio_ingest_task = asyncio.create_task(existing_ingest())
         app.state.soniox_task = None
         app.state.audio_queue_a = asyncio.Queue(maxsize=1)
         app.state.audio_queue_b = asyncio.Queue(maxsize=1)
         session_state.audio_device_index = None
 
         with patch("main.audio_ingest_task", new_callable=AsyncMock) as mock_task_func:
-            with patch("main.pyaudio.PyAudio"):
+            with patch("main.pyaudio.PyAudio") as audio_interface:
+                audio_interface.return_value.get_device_info_by_index.return_value = {"maxInputChannels": 1}
                 res = await client.post(
                     "/api/admin/audio-device",
                     headers={"Authorization": f"Bearer {admin_token}"},
@@ -381,3 +384,25 @@ class TestUpdateAudioDevice:
         assert session_state.caption_status().caption_state == "reconnecting"
         new_ingest.assert_awaited_once()
         new_translation.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_unavailable_sample_leaves_current_service_connected(self, client, admin_token):
+        task = asyncio.create_task(asyncio.Event().wait())
+        app.state.soniox_task = task
+        session_state.soniox_activated = True
+        session_state.soniox_connected = True
+        session_state.audio_device_index = 3
+        try:
+            response = await client.post(
+                "/api/admin/audio-device",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"device_index": "file:unavailable-audio-sample.wav"},
+            )
+            assert response.status_code == 400
+            assert app.state.soniox_task is task and not task.done()
+            assert session_state.soniox_connected is True
+            assert session_state.audio_device_index == 3
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            app.state.soniox_task = None
