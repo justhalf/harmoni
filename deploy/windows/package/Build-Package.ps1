@@ -154,6 +154,16 @@ try {
     & (Join-Path $nginx 'nginx.exe') -p "$nginx/" -t -q -c (Join-Path $config 'nginx.conf') -e (Join-Path $config 'state/error.log')
     Check-Exit 'The rendered Windows nginx configuration did not validate.'
 
+    $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+    $icon = Join-Path $package 'shared/brand/assets/harmoni.ico'
+    $guiCompilerArguments = @(
+        '/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/warnaserror+'
+        '/reference:System.Windows.Forms.dll', "/win32icon:$icon"
+    )
+    $panelLauncher = Join-Path $package 'deploy/windows/launcher/Open-Harmoni.exe'
+    & $compiler @guiCompilerArguments "/out:$panelLauncher" (Join-Path $PSScriptRoot 'ControlPanelLauncher.cs')
+    Check-Exit 'The Windows Control Panel launcher could not be compiled.'
+
     Save-Json (Join-Path $package 'release.json') @{
         version = $Version
         revision = $revision
@@ -172,16 +182,13 @@ try {
     [IO.Compression.ZipFile]::CreateFromDirectory($package, $zip)
     $setupName = "GPBB-Harmoni-Setup-$Version-win-x64.exe"
     $launcher = Join-Path $staging $setupName
-    $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
-    $icon = Join-Path $package 'shared/brand/assets/harmoni.ico'
-    $compilerArguments = @(
-        '/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/warnaserror+'
-        '/reference:System.Drawing.dll', '/reference:System.Windows.Forms.dll'
+    $setupCompilerArguments = @(
+        '/reference:System.Drawing.dll'
         '/reference:System.IO.Compression.dll', '/reference:System.IO.Compression.FileSystem.dll'
-        "/out:$launcher", "/win32icon:$icon", "/resource:$zip,HarmoniPackage"
+        "/out:$launcher", "/resource:$zip,HarmoniPackage"
         (Join-Path $PSScriptRoot 'SetupLauncher.cs')
     )
-    & $compiler @compilerArguments
+    & $compiler @guiCompilerArguments @setupCompilerArguments
     Check-Exit 'The Windows setup executable could not be compiled.'
     $setupLog = Join-Path $staging 'setup-verification.log'
     $check = Start-Process -FilePath $launcher -ArgumentList '-VerifyPackage' -WindowStyle Hidden -RedirectStandardError $setupLog -Wait -PassThru

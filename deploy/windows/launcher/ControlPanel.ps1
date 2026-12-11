@@ -21,8 +21,12 @@ $uiMutex = [Threading.Mutex]::new($false, "$MutexName-Panel")
 try { $ownsPanel = $uiMutex.WaitOne(0) }
 catch [Threading.AbandonedMutexException] { $ownsPanel = $true }
 if (-not $ownsPanel) {
-    try { [void](Send-ControlRequest 'focus' @{ start = [bool]$StartHosting } 1500) } catch { }
-    $uiMutex.Dispose()
+    try { [void](Send-ControlRequest 'focus' @{ start = [bool]$StartHosting } 1500) }
+    catch {
+        if ($StartHosting) {
+            [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'GPBB Harmoni', 'OK', 'Error')
+        }
+    } finally { $uiMutex.Dispose() }
     return
 }
 
@@ -126,7 +130,8 @@ function Get-Palette {
     }
     $mode = $appearance
     if ($mode -eq 'System') {
-        $flag = Get-ItemPropertyValue 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name 'AppsUseLightTheme' -ErrorAction SilentlyContinue
+        $personalization = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -ErrorAction SilentlyContinue
+        $flag = $personalization.AppsUseLightTheme
         $mode = if ($flag -eq 0 -and $null -ne $flag) { 'Night' } else { 'Day' }
     }
     $colors = @{}

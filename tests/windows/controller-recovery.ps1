@@ -1,7 +1,7 @@
 # Exercise controller decisions without opening WinForms, starting a service or acquiring a device.
 $ErrorActionPreference = 'Stop'
 $launcher = Join-Path $PSScriptRoot '../../deploy/windows/launcher'
-$tested = @('Start-PublicConnector', 'Check-ExitedRuntime', 'New-SupportReport', 'Confirm-Stop', 'Check-Routes', 'Write-HealthLog')
+$tested = @('Start-PublicConnector', 'Check-ExitedRuntime', 'New-SupportReport', 'Confirm-Stop', 'Check-Routes', 'Write-HealthLog', 'Get-Palette')
 foreach ($file in @('Controller', 'ControlPanel')) {
     $scriptPath = (Resolve-Path (Join-Path $launcher "$file.ps1")).Path
     $ast = [Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$null, [ref]$null)
@@ -92,4 +92,20 @@ try {
 } finally {
     if ([IO.File]::Exists($HealthLogPath)) { [IO.File]::Delete($HealthLogPath) }
 }
-Write-Output 'Windows controller recovery checks passed.'
+# Windows can leave the system theme value unset on a new profile.
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+if (-not [Windows.Forms.SystemInformation]::HighContrast) {
+    $appearance = 'System'
+    $theme = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../../shared/theme.json')) | ConvertFrom-Json
+    function Get-ItemPropertyValue { throw 'The optional registry value is absent.' }
+    function Get-ItemProperty { return @{} }
+    if ((Get-Palette).canvas -ne [Drawing.ColorTranslator]::FromHtml($theme.Day.canvas)) {
+        throw 'A profile without a saved Windows theme did not use the day palette.'
+    }
+    function Get-ItemProperty { return @{ AppsUseLightTheme = 0 } }
+    if ((Get-Palette).canvas -ne [Drawing.ColorTranslator]::FromHtml($theme.Night.canvas)) {
+        throw 'A Windows dark-mode profile did not use the night palette.'
+    }
+}
+Write-Output 'Windows controller recovery and Control Panel theme checks passed.'

@@ -188,12 +188,12 @@ try {
             Message 'Harmoni programs were removed. Recordings and preferences were retained.'
             return
         }
-        $launcher = Join-Path $program 'deploy/windows/launcher/ControlPanel.ps1'
+        $launcher = Join-Path $program 'deploy/windows/launcher/Open-Harmoni.exe'
         $shell = New-Object -ComObject WScript.Shell
         foreach ($entry in $shortcuts) {
             $link = $shell.CreateShortcut($entry.path)
-            $link.TargetPath = $PowerShellPath
-            $link.Arguments = '-NoProfile -STA -ExecutionPolicy RemoteSigned -WindowStyle Hidden -File "{0}" {1}' -f $launcher, $entry.arguments
+            $link.TargetPath = $launcher
+            $link.Arguments = $entry.arguments
             $link.WorkingDirectory = $program
             $link.IconLocation = (Join-Path $program 'shared/brand/assets/harmoni.ico') + ',0'
             $link.Save()
@@ -203,7 +203,7 @@ try {
         }
         $summary = "Installed for the current AV profile. Start Harmoni is on $desktop. The local Viewer, Admin and Verifier routes are listed in the setup guide. Use Maintenance to save access, test the recording directory and select the input. Hosting is stopped."
         if ([Windows.Forms.MessageBox]::Show($summary, 'Finish and open Control Panel', 'OKCancel') -eq 'OK') {
-            Start-Process -FilePath $PowerShellPath -WindowStyle Hidden -ArgumentList ('-NoProfile -STA -ExecutionPolicy RemoteSigned -File "{0}"' -f $launcher)
+            Start-Process -FilePath $launcher -WindowStyle Hidden
         }
         return
     }
