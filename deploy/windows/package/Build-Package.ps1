@@ -35,6 +35,8 @@ function Receive-Component([string]$Name, [string]$Filename) {
     return $destination
 }
 try {
+    & powershell.exe -NoProfile -NonInteractive -File (Join-Path $repository 'tests/windows/controller-recovery.ps1')
+    Check-Exit 'Windows controller recovery checks failed.'
     foreach ($path in @('shared', 'deploy', 'audio_samples')) {
         Copy-Item -LiteralPath (Join-Path $repository $path) -Destination $package -Recurse
     }

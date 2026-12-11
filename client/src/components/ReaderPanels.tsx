@@ -370,7 +370,10 @@ function SubscriptionForm({ service, released }: { service: Service; released: b
             </div>
         );
     }
-    if (released) return <p className="text-sm">Email enrollment has closed for this edition. You can download the bilingual PDF.</p>;
+    if (released) return <div className="space-y-2 text-sm">
+        {result === 'canceled' && <p role="status">Future email delivery canceled for {service.name} on {serviceDate(service)}.</p>}
+        <p>Email enrollment has closed for this edition. You can download the bilingual PDF.</p>
+    </div>;
     return (
         <form onSubmit={send} className="space-y-3 text-sm">
             {result === 'canceled' && <p role="status">Email delivery canceled for {service.name} on {serviceDate(service)}.</p>}

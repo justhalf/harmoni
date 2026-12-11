@@ -161,7 +161,8 @@ def test_live_correction_replays_to_same_service_and_local_controls_keep_scope(m
         assert accepted.status_code == 200 and accepted.json()["requires_drain"], accepted.text
         assert admin.post("/api/local/commands", headers=local, json=command).json() == accepted.json()
 
-        first_export.unlink()
+        first_export.write_bytes(expected_audio[:44])
+        assert next(row for row in recording.recording_status() if row["service_id"] == sid)["state"] == "failed"
         original = first_export.with_suffix(".pcm")
         offline = original.rename(original.with_suffix(".offline"))
         drain = {"run_id": current["run_id"], "service_id": second, "command": "drain",

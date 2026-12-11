@@ -33,6 +33,17 @@ try {
     $backendBase = "http://127.0.0.1:$($profile.backend_port)"
     Write-JsonFile $IdentityPath @{ instance = $instance; process = (Current-ProcessIdentity) }
 
+    function Write-HealthLog([string]$Event) {
+        # Callers supply only controller states and probe outcomes.
+        try {
+            if ([IO.File]::Exists($HealthLogPath) -and (Get-Item -LiteralPath $HealthLogPath).Length -ge 131072) {
+                Move-Item -LiteralPath $HealthLogPath -Destination "$HealthLogPath.previous" -Force
+            }
+            $time = [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromHours(8)).ToString('yyyy-MM-dd HH:mm:ss')
+            [IO.File]::AppendAllText($HealthLogPath, "$time SGT  $Event" + [Environment]::NewLine)
+        } catch [IO.IOException] { } catch [UnauthorizedAccessException] { }
+    }
+
     function Set-ResourceJournal([string]$State) {
         $backendIdentity = if ($backendProcess -and -not $backendProcess.HasExited) {
             Current-ProcessIdentity $backendProcess.Id
@@ -46,6 +57,7 @@ try {
             owned_services = @($profile.nginx_service, $profile.connector_service)
             pending_command = $pendingCommand
         }
+        Write-HealthLog "Host $State"
     }
 
     function Read-Local([string]$Suffix = 'status', $Body = $null) {
@@ -166,11 +178,15 @@ try {
             $localOrigin = "http://127.0.0.1:$($site.local_port)"
             $publicOrigin = "https://$($site.hostname)"
             $local = Test-Route $localOrigin $role
-            $public = if ($LocalOnly) { 'not probed' } else { Test-Route $publicOrigin $role }
+            $public = if (-not $LocalOnly) { Test-Route $publicOrigin $role }
+                elseif ($routeResults) { $routeResults[$role].public }
+                else { 'not probed' }
             if ($role -eq 'admin') {
                 if ($local -eq 'ready') { $local = Test-AdminAuthentication $localOrigin }
-                if ($public -eq 'ready') { $public = Test-AdminAuthentication $publicOrigin }
+                if (-not $LocalOnly -and $public -eq 'ready') { $public = Test-AdminAuthentication $publicOrigin }
             }
+            if ($LocalOnly) { Write-HealthLog "$role local $local" }
+            else { Write-HealthLog "$role local $local, public $public" }
             $result[$role] = @{ local = $local; public = $public }
         }
         $script:routeResults = $result
@@ -265,6 +281,7 @@ try {
         $script:pendingCommand = $null
         $script:completedCommand = $null
         $script:phase = 'starting'
+        $script:routeResults = $null
         $script:startError = $null
         $values.HARMONI_RUN_ID = $runId
         $values.HARMONI_LOCAL_TOKEN = $serviceToken
@@ -460,6 +477,7 @@ try {
                         Get-ControllerStatus
                     }
                     'start' { Start-Host; Get-ControllerStatus }
+                    'local_routes' { [void](Check-Routes -LocalOnly); Get-ControllerStatus }
                     'routes' { [void](Check-Routes); Get-ControllerStatus }
                     'retry_connector' {
                         if ($phase -ne 'running' -or -not (Read-Status)) { throw 'Check the current booth run before retrying the public connector.' }

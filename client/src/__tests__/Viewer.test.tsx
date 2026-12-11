@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Viewer from '../Viewer';
+import { ReaderServices } from '../components/ReaderPanels';
 import type { Passage, Resolution, Service } from '../readerProtocol';
 
 class ReaderSocket {
@@ -170,6 +171,22 @@ describe('service-aware Viewer', () => {
         expect(JSON.parse(String(posts[0][1]?.body))).toEqual({
             action_id: expect.any(String), observed_revision: 1, language,
         });
+    });
+
+    it('keeps a released PDF downloadable and confirms canceling an existing subscription', async () => {
+        const key = `harmoni-pdf-subscription:${service.service_id}`;
+        localStorage.setItem(key, 'fixture-token');
+        const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValue(json({ status: 'canceled' }));
+        render(<ReaderServices service={service} services={[service]} current={null} editionId="released-1"
+            busy={false} error="" onOpen={vi.fn()} onJoin={vi.fn()} />);
+        const pdf = screen.getByRole('link', { name: 'Download the bilingual PDF' });
+        expect(pdf).toHaveAttribute('href', expect.stringContaining('editions/released-1/pdf'));
+        fireEvent.click(screen.getByRole('button', { name: 'Cancel email delivery' }));
+        expect(await screen.findByText(/Future email delivery canceled for KU1/)).toBeVisible();
+        expect(screen.queryByLabelText('Email address')).toBeNull();
+        expect(pdf).toBeVisible();
+        expect(localStorage.getItem(key)).toBeNull();
+        expect(fetcher.mock.calls[0][1]?.body).toBe(JSON.stringify({ cancel_token: 'fixture-token' }));
     });
 
     it('revalidates the service and retries the same action after a lost report reply', async () => {

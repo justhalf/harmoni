@@ -242,6 +242,27 @@ function Show-ComponentStatus {
     }
     [void][Windows.Forms.MessageBox]::Show(($text -join [Environment]::NewLine), 'Component status')
 }
+
+function Show-RecentLogs {
+    $window = New-BoothDialog 'Recent Harmoni logs' 465
+    $view = Add-SetupControl $window 'TextBox' 'Recent host and route checks (Singapore time)' 16
+    $view.Multiline = $true
+    $view.ReadOnly = $true
+    $view.ScrollBars = 'Vertical'
+    $view.SetBounds(22, 48, 555, 300)
+    try {
+        $lines = foreach ($path in @("$HealthLogPath.previous", $HealthLogPath)) {
+            if (Test-Path -LiteralPath $path) { Get-Content -LiteralPath $path -Tail 60 }
+        }
+        $view.Text = if ($lines) { ($lines | Select-Object -Last 60) -join [Environment]::NewLine }
+            else { 'No host or route checks have been recorded yet.' }
+    } catch { $view.Text = 'The recent log could not be read. Check the operator folder permissions.' }
+    $close = Add-SetupButton $window 'Close' 445 360 132
+    $close.Add_Click({ $window.Close() })
+    $window.CancelButton = $close
+    try { [void]$window.ShowDialog($form) } finally { $window.Dispose() }
+}
+
 function New-SupportReport([string]$Action, [string]$Failure) {
     $status = $ui.status
     $service = $status.snapshot.service_name
@@ -361,6 +382,7 @@ Add-MenuAction $maintenance 'Repair installation' {
     $installedSetup = Join-Path $InstallRoot 'deploy/windows/installer/Install-Harmoni.ps1'
     Start-Process -FilePath $PowerShellPath -ArgumentList ('-NoProfile -STA -ExecutionPolicy RemoteSigned -File "{0}" -InstallAction Repair' -f $installedSetup)
 }
+Add-MenuAction $maintenance 'Test locally' { Invoke-Controller 'local_routes' }
 Add-MenuAction $maintenance 'Validate site routes' { Invoke-Controller 'routes' }
 Add-MenuAction $maintenance 'Retry public connector' { Invoke-Controller 'retry_connector' }
 Add-MenuAction $maintenance 'Open recording folder in File Explorer' {
@@ -371,6 +393,7 @@ Add-MenuAction $maintenance 'Use local Admin' { Open-Admin -Local }
 $diagnostics = $menu.Items.Add('Diagnostics')
 Add-MenuAction $diagnostics 'Run health checks' { Invoke-Controller 'routes' }
 Add-MenuAction $diagnostics 'Show component status' { Show-ComponentStatus }
+Add-MenuAction $diagnostics 'View recent logs' { Show-RecentLogs }
 Add-MenuAction $diagnostics 'Open saved reports' {
     $reports = Join-Path $OperatorRoot 'reports'
     if (Test-Path -LiteralPath $reports) { Start-Process -FilePath $reports }
@@ -623,6 +646,7 @@ $poll.Add_Tick({
                 $ui.report.retry = "Latest $($ui.action) check: Admin local $($result.routes.admin.local), public $($result.routes.admin.public)."
             }
             if ($ui.action -ne 'status') { $ui.error = '' }
+            if ($ui.action -eq 'local_routes') { Show-ComponentStatus }
             if ($ui.status.focus_request -gt $ui.focus) {
                 $ui.focus = $ui.status.focus_request
                 if ($form.WindowState -eq 'Minimized') { $form.WindowState = 'Normal' }

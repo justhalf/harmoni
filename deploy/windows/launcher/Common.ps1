@@ -5,6 +5,7 @@ $script:ProfilePath = Join-Path $MachineRoot 'site-profile.json'
 $script:PrivateSettings = Join-Path $OperatorRoot 'preferences.json'
 $script:IdentityPath = Join-Path $OperatorRoot 'controller.json'
 $script:JournalPath = Join-Path $OperatorRoot 'resources.json'
+$script:HealthLogPath = Join-Path $OperatorRoot 'health.log'
 $script:PowerShellPath = Join-Path $PSHOME 'powershell.exe'
 $script:Sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
 $script:PipeName = "GpbbHarmoni-$($Sid.Value)"

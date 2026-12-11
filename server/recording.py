@@ -40,7 +40,10 @@ def _manifests() -> list[tuple[Path, dict]]:
     for path in recording_root().glob("*/*.pcm.json"):
         try:
             with path.open(encoding="utf-8") as source:
-                records.append((path, json.load(source)))
+                entry = json.load(source)
+            if not isinstance(entry, dict):
+                raise ValueError("Invalid recording manifest.")
+            records.append((path, entry))
         except (OSError, ValueError):
             logger.warning("Could not read a recording manifest.")
     return records
@@ -52,7 +55,8 @@ def _has_export(manifest: Path, entry: dict) -> bool:
         return False
     target = manifest.parent / name
     try:
-        return target.is_file() and target.stat().st_size > 0
+        size = target.stat().st_size
+        return target.is_file() and size > 0 and ("artifact_bytes" not in entry or entry["artifact_bytes"] == size)
     except OSError:
         return False
 
@@ -62,7 +66,7 @@ def recording_status() -> list[dict]:
     for manifest, entry in _manifests():
         record = {key: entry.get(key) for key in ("segment_id", "service_id", "state", "artifact", "error", "frames", "started_at")}
         if record["state"] == "ready" and not _has_export(manifest, entry):
-            record.update(state="failed", error="Playable export is missing or empty. Retry recording export.")
+            record.update(state="failed", error="Playable export is missing or incomplete. Retry recording export.")
         records.append(record)
     return records
 
@@ -99,13 +103,14 @@ class AudioRecording:
                 raise
         return recording
 
-    def _manifest(self, state: str, *, artifact: str | None = None, error: str | None = None) -> None:
+    def _manifest(self, state: str, *, artifact: Path | None = None, error: str | None = None) -> None:
         if self.service_id:
             _write_manifest(self.path.with_suffix(".pcm.json"), {
                 "segment_id": self.segment_id, "service_id": self.service_id,
                 "sample_rate": self.sample_rate, "channels": self.channels,
                 "frames": self.frames, "started_at": self.started_at,
-                "state": state, "artifact": artifact, "error": error,
+                "state": state, "artifact": artifact.name if artifact else None, "error": error,
+                **({"artifact_bytes": artifact.stat().st_size} if artifact else {}),
             })
 
     def write(self, data: bytes) -> None:
@@ -141,7 +146,7 @@ class AudioRecording:
                 output = self.path.with_suffix(".mp3")
             else:
                 output = self._export_wav()
-            self._manifest("ready", artifact=output.name)
+            self._manifest("ready", artifact=output)
         except (OSError, ValueError, subprocess.SubprocessError, wave.Error):
             logger.warning("A recording export could not be verified.")
             try:
@@ -220,7 +225,7 @@ def recover_recordings(service_id: str | set[str] | None = None, *, recheck_read
                                        entry["segment_id"], entry["service_id"], entry["started_at"], frames)
             recording._manifest("finalizing")
             recording._export()
-        except (OSError, KeyError, ValueError, ZeroDivisionError):
+        except (OSError, KeyError, TypeError, ValueError, ZeroDivisionError):
             _write_manifest(manifest, {**entry, "state": "failed", "error": "Original PCM source could not be verified."})
 
 
