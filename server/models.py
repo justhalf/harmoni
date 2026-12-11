@@ -9,7 +9,7 @@ Key design decisions:
   lifecycle management with dead-connection cleanup on every broadcast.
 """
 from pydantic import BaseModel
-from typing import Optional, List, Set, Dict, Union
+from typing import Literal, Optional, List, Set, Dict, Union
 from fastapi import WebSocket
 from dataclasses import dataclass
 import hashlib
@@ -29,6 +29,15 @@ class TranslationToken(BaseModel):
     is_final: bool
     language: str
 
+CaptionState = Literal["standby", "starting", "live", "reconnecting", "ended"]
+
+
+class CaptionStatus(BaseModel):
+    soniox_activated: bool
+    soniox_connected: bool
+    caption_state: CaptionState
+    session_started_at: Optional[float]
+
 class ActiveSession(BaseModel):
     """Mutable singleton holding all server-side session state.
     
@@ -42,6 +51,7 @@ class ActiveSession(BaseModel):
     audio_last_received_ts: float = 0.0
     soniox_connected: bool = False
     soniox_activated: bool = False  # True only when admin explicitly enables translation
+    soniox_reconnecting: bool = False
     current_session_name: Optional[str] = None # Captures the active "KU1" / "Custom" name for the recordings
     session_start_ts: float = 0.0 # Absolute time.time() when the session started
     audio_device_index: Optional[Union[int, str]] = None
@@ -55,6 +65,25 @@ class ActiveSession(BaseModel):
     # JWT signing secret. Derived from ADMIN_PASSWORD to ensure tokens
     # survive server restarts. This reliably maintains the 12-hour refresh logic.
     jwt_secret: str = get_jwt_secret()
+
+    def caption_status(self) -> CaptionStatus:
+        state: CaptionState
+        if not self.soniox_activated:
+            state = "ended" if self.session_start_ts else "standby"
+        elif self.soniox_connected:
+            state = "live"
+        else:
+            state = "reconnecting" if self.soniox_reconnecting else "starting"
+
+        return CaptionStatus(
+            soniox_activated=self.soniox_activated,
+            soniox_connected=self.soniox_connected,
+            caption_state=state,
+            session_started_at=self.session_start_ts or None,
+        )
+
+    def caption_status_message(self) -> dict:
+        return {"type": "status", **self.caption_status().model_dump()}
     
 @dataclass
 class ConnectionManager:
@@ -75,13 +104,12 @@ class ConnectionManager:
             "active_admins": len(self.admin_connections)
         }
         dead_admins = set()
-        for connection in self.admin_connections:
+        for connection in tuple(self.admin_connections):
             try:
                 await connection.send_json(message)
             except Exception:
                 dead_admins.add(connection)
-        for dead in dead_admins:
-            self.admin_connections.remove(dead)
+        self.admin_connections.difference_update(dead_admins)
 
     async def connect(self, websocket: WebSocket, is_admin: bool = False):
         if is_admin:
@@ -121,16 +149,15 @@ class ConnectionManager:
         the session token and returning to the passphrase prompt. See Lesson #8.
         """
         dead_connections = set()
-        for connection in self.active_connections:
+        for connection in tuple(self.active_connections):
             try:
                 await connection.close(code=1008, reason="Token revoked")
             except Exception:
                 pass
             dead_connections.add(connection)
             
-        for dead in dead_connections:
-            self.active_connections.remove(dead)
-        logger.info(f"Kicked {len(dead_connections)} clients. Active clients: 0")
+        self.active_connections.difference_update(dead_connections)
+        logger.info(f"Kicked {len(dead_connections)} clients. Active clients: {len(self.active_connections)}")
 
     async def broadcast(self, message: dict):
         """Fan-out a JSON message to all connected clients and admins.
@@ -142,28 +169,25 @@ class ConnectionManager:
         dead_connections = set()
         dead_admins = set()
         
-        for connection in self.active_connections:
+        for connection in tuple(self.active_connections):
             try:
                 await connection.send_json(message)
             except Exception:
                 dead_connections.add(connection)
                 
-        for connection in self.admin_connections:
+        for connection in tuple(self.admin_connections):
             try:
                 await connection.send_json(message)
             except Exception:
                 dead_admins.add(connection)
                 
-        for dead in dead_connections:
-            self.active_connections.remove(dead)
-            
-        for dead in dead_admins:
-            self.admin_connections.remove(dead)
+        self.active_connections.difference_update(dead_connections)
+        self.admin_connections.difference_update(dead_admins)
 
     async def broadcast_audio(self, chunk: bytes):
         """Fan-out binary audio PCM chunk to all admin dashboard visualizers."""
         dead_viz = set()
-        for connection in self.admin_viz_connections:
+        for connection in tuple(self.admin_viz_connections):
             try:
                 await connection.send_bytes(chunk)
             except Exception:

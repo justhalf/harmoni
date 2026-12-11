@@ -12,7 +12,7 @@ See lessons.md for detailed bug history and design rationale.
 """
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Depends, HTTPException, Header
 import pyaudio
-from typing import Optional, Union
+from typing import AsyncIterator, Optional, Union
 from contextlib import asynccontextmanager
 from fastapi.middleware.cors import CORSMiddleware
 import asyncio
@@ -101,11 +101,11 @@ async def lifespan(app: FastAPI):
     # Viz and Soniox tasks don't wrap blocking C calls, so cancel() is safe.
     if getattr(app.state, "audio_viz_task", None):
         app.state.audio_viz_task.cancel()
-    if getattr(app.state, "soniox_task", None):
-        app.state.soniox_task.cancel()
+    await stop_soniox_task()
 
 manager = ConnectionManager()
 session_state = ActiveSession()
+service_controls_lock = asyncio.Lock()
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD")
 if not ADMIN_PASSWORD:
     raise ValueError("ADMIN_PASSWORD not set. Aborting.")
@@ -172,7 +172,7 @@ async def websocket_endpoint(websocket: WebSocket):
     # This prevents the client from showing "Stand By" briefly before the first
     # broadcast arrives.
     try:
-        await websocket.send_json({"type": "status", "soniox_activated": session_state.soniox_activated, "soniox_connected": session_state.soniox_connected})
+        await websocket.send_json(session_state.caption_status_message())
     except Exception:
         pass
 
@@ -203,8 +203,7 @@ async def get_health():
     return {
         "status": "online",
         "audio_live": audio_is_live,
-        "soniox_connected": session_state.soniox_connected,
-        "soniox_activated": session_state.soniox_activated,
+        **session_state.caption_status().model_dump(),
         "active_clients": len(manager.active_connections),
         "active_admins": len(manager.admin_connections),
         "audio_device_index": session_state.audio_device_index,
@@ -288,12 +287,27 @@ class SessionToggleReq(BaseModel):
     active: bool
     session_name: Optional[str] = None
 
-@app.post("/api/admin/session/toggle")
-async def toggle_session(req: SessionToggleReq, _=Depends(verify_admin)):
+async def serialize_service_controls(_=Depends(verify_admin)) -> AsyncIterator[None]:
+    async with service_controls_lock:
+        yield
+
+
+async def stop_soniox_task() -> None:
+    task = getattr(app.state, "soniox_task", None)
+    if task is not None:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        app.state.soniox_task = None
+
+
+@app.post("/api/admin/session/toggle", dependencies=[Depends(serialize_service_controls)])
+async def toggle_session(req: SessionToggleReq):
     # Start task
     if req.active and not getattr(app.state, "soniox_task", None):
         if not req.session_name:
             raise HTTPException(status_code=400, detail="session_name is required to start a session")
+        if session_state.audio_device_index == -1:
+            raise HTTPException(status_code=400, detail="Select an audio input before starting captions.")
             
         # Empty queue first
         while not app.state.audio_queue_a.empty():
@@ -303,19 +317,22 @@ async def toggle_session(req: SessionToggleReq, _=Depends(verify_admin)):
                 break
                 
         session_state.soniox_activated = True
+        session_state.soniox_connected = False
+        session_state.soniox_reconnecting = False
         session_state.current_session_name = req.session_name
-        import time
         session_state.session_start_ts = time.time()
         
+        await manager.broadcast(session_state.caption_status_message())
         app.state.soniox_task = asyncio.create_task(
             soniox_translation_task(app.state.audio_queue_a, manager, session_state)
         )
-        await manager.broadcast({"type": "status", "soniox_activated": True, "soniox_connected": session_state.soniox_connected})
         return {"status": "started", "session_name": session_state.current_session_name}
         
     # Stop task
     elif not req.active and getattr(app.state, "soniox_task", None):
         session_state.soniox_activated = False
+        session_state.soniox_connected = False
+        session_state.soniox_reconnecting = False
         
         # Dispatch background MP3 conversion task if we had a session name
         if session_state.current_session_name:
@@ -324,10 +341,8 @@ async def toggle_session(req: SessionToggleReq, _=Depends(verify_admin)):
             asyncio.create_task(convert_session_audio(session_state.current_session_name))
             session_state.current_session_name = None
             
-        app.state.soniox_task.cancel()
-        app.state.soniox_task = None
-        session_state.soniox_connected = False
-        await manager.broadcast({"type": "status", "soniox_activated": False, "soniox_connected": False})
+        await stop_soniox_task()
+        await manager.broadcast(session_state.caption_status_message())
         return {"status": "stopped"}
         
     return {"status": "no_change"}
@@ -528,8 +543,8 @@ async def get_audio_devices(_=Depends(verify_admin)):
 class AudioDeviceUpdateReq(BaseModel):
     device_index: Optional[Union[int, str]] = None
 
-@app.post("/api/admin/audio-device")
-async def update_audio_device(req: AudioDeviceUpdateReq, _=Depends(verify_admin)):
+@app.post("/api/admin/audio-device", dependencies=[Depends(serialize_service_controls)])
+async def update_audio_device(req: AudioDeviceUpdateReq):
     """Change the active audio input device.
     
     COOPERATIVE RESTART SEQUENCE (Lesson #1):
@@ -540,6 +555,14 @@ async def update_audio_device(req: AudioDeviceUpdateReq, _=Depends(verify_admin)
        call. Cancelling it would cause a segfault in the PortAudio C library.
     4. Reset the flag, flush both queues, and start a new ingest task.
     """
+    # Finish the old upstream before switching the PCM format or starting a new connection.
+    resume_translation = getattr(app.state, "soniox_task", None) is not None
+    if resume_translation:
+        session_state.soniox_connected = False
+        session_state.soniox_reconnecting = True
+        await stop_soniox_task()
+        await manager.broadcast(session_state.caption_status_message())
+
     session_state.audio_device_index = req.device_index
     
     # Look up channel count for stereo downmix decision (Lesson #4)
@@ -570,6 +593,7 @@ async def update_audio_device(req: AudioDeviceUpdateReq, _=Depends(verify_admin)
             
     # Step 3: Reset flag and flush queues for clean restart
     session_state.stop_audio_ingest = False
+    session_state.audio_last_received_ts = 0.0
     
     while not app.state.audio_queue_a.empty():
         try: app.state.audio_queue_a.get_nowait()
@@ -584,17 +608,14 @@ async def update_audio_device(req: AudioDeviceUpdateReq, _=Depends(verify_admin)
     )
     
     # Step 5: Restart Soniox task if running to apply new channel count
-    if getattr(app.state, "soniox_task", None):
-        app.state.soniox_task.cancel()
+    if resume_translation:
         app.state.soniox_task = asyncio.create_task(
             soniox_translation_task(app.state.audio_queue_a, manager, session_state)
         )
     
     # Step 6: Broadcast the device change to all connected admins
     await manager.broadcast({
-        "type": "status",
-        "soniox_activated": session_state.soniox_activated,
-        "soniox_connected": session_state.soniox_connected,
+        **session_state.caption_status_message(),
         "audio_device_index": session_state.audio_device_index,
         "audio_device_channels": session_state.audio_device_channels
     })
