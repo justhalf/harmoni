@@ -31,7 +31,8 @@ ${palette('night', '        ')}
 `;
 
 if (process.argv.includes('--check')) {
-    if (readFileSync(cssFile, 'utf8') !== css) throw new Error('Regenerate shared/theme.css with node shared/build-theme.mjs.');
+    const checkedInCss = readFileSync(cssFile, 'utf8').replaceAll('\r\n', '\n');
+    if (checkedInCss !== css) throw new Error('Regenerate shared/theme.css with node shared/build-theme.mjs.');
 } else {
     writeFileSync(cssFile, css);
 }
