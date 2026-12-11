@@ -17,7 +17,7 @@
  * - <end> token handling (Lesson #7): Soniox's <end> tokens are converted to
  *   isLineBreak spacer divs instead of \n text, preventing invisible clickable spans.
  */
-import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef, useCallback, useId } from 'react';
 import TokenPrompt from './components/TokenPrompt';
 
 interface CaptionToken {
@@ -137,6 +137,9 @@ export default function App() {
     const [isValidating, setIsValidating] = useState(false);
     const [hasConnectedOnce, setHasConnectedOnce] = useState(false);
     const [captionState, setCaptionState] = useState<CaptionState>('standby');
+    const [isStatusExplanationOpen, setIsStatusExplanationOpen] = useState(false);
+    const statusExplanationId = useId();
+    const statusDisclosureRef = useRef<HTMLDivElement>(null);
     const sessionStartedAtRef = useRef<number | null>(null);
 
     let displayStatus: DisplayStatus = captionState;
@@ -584,6 +587,7 @@ export default function App() {
             setConnectionState('error');
             clearPendingCaptions();
             if (event.code === 1008) {
+                setIsStatusExplanationOpen(false);
                 setErrorMsg('Invalid session token. You have been disconnected.');
                 setSessionToken(null);
             } else {
@@ -646,6 +650,9 @@ export default function App() {
     return (
         <div
             className="h-full overflow-hidden bg-[#f2f2f2] dark:bg-gray-900 p-2 sm:p-8 flex flex-col transition-colors duration-200"
+            onClickCapture={(event) => {
+                if (!statusDisclosureRef.current?.contains(event.target as Node)) setIsStatusExplanationOpen(false);
+            }}
             onClick={() => {
                 setIsDisplayMenuOpen(false);
                 // Secondary attempt: Browsers often require a direct user interaction to grant Wake Lock. 
@@ -768,21 +775,29 @@ export default function App() {
                         )}
                     </div>
 
-                    <div className="flex items-center space-x-2 shrink-0">
-                        <span className="text-gray-500 dark:text-gray-400 font-medium text-sm">Status:</span>
-                        <span
-                            className={`relative group cursor-default font-medium flex items-center gap-1.5 select-none z-10 ${status.color}`}
-                            style={{ WebkitTapHighlightColor: 'transparent', touchAction: 'manipulation' }}
-                            onTouchStart={() => { }}
+                    <div ref={statusDisclosureRef} className="relative z-10 flex shrink-0 items-center gap-2">
+                        <span aria-hidden="true" className="text-sm font-medium text-gray-500 dark:text-gray-400">Status:</span>
+                        <span role="status" className="sr-only">{status.label}</span>
+                        <button
+                            type="button"
+                            aria-label={`Caption status: ${status.label}`}
+                            aria-controls={statusExplanationId}
+                            aria-describedby={statusExplanationId}
+                            aria-expanded={isStatusExplanationOpen}
+                            onClick={() => setIsStatusExplanationOpen(open => !open)}
+                            onKeyDown={(event) => {
+                                if (event.key === 'Escape') setIsStatusExplanationOpen(false);
+                            }}
+                            className={`-my-2 -mx-1 flex min-h-11 min-w-11 touch-manipulation select-none items-center gap-1.5 rounded px-1 font-medium focus-visible:outline focus-visible:outline-2 focus-visible:outline-current ${status.color}`}
                         >
                             <span aria-hidden="true" className="relative flex h-2.5 w-2.5 shrink-0">
                                 {displayStatus === 'live' && <span className="animate-ping motion-reduce:animate-none absolute inline-flex h-full w-full rounded-full bg-current opacity-75" />}
                                 <span className="relative inline-flex rounded-full h-full w-full bg-current" />
                             </span>
-                            <span role="status">{status.label}</span>
-                            <span aria-hidden="true" className="absolute top-full right-0 mt-2 w-max max-w-[min(14rem,70vw)] px-3 py-1.5 bg-gray-800 dark:bg-gray-100 text-white dark:text-gray-900 text-xs rounded-lg opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none shadow-lg after:content-[''] after:absolute after:bottom-full after:right-4 after:-mb-px after:border-8 after:border-transparent after:border-b-gray-800 dark:after:border-b-gray-100">
-                                {status.description}
-                            </span>
+                            <span className="underline decoration-dotted underline-offset-4">{status.label}</span>
+                        </button>
+                        <span id={statusExplanationId} hidden={!isStatusExplanationOpen} className="absolute top-full right-0 mt-2 w-max max-w-[min(14rem,70vw)] rounded-lg bg-gray-800 px-3 py-1.5 text-xs text-white shadow-lg after:absolute after:bottom-full after:right-4 after:-mb-px after:border-8 after:border-transparent after:border-b-gray-800 after:content-[''] dark:bg-gray-100 dark:text-gray-900 dark:after:border-b-gray-100">
+                            {status.description}
                         </span>
                     </div>
                 </div>

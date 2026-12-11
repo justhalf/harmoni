@@ -2,7 +2,7 @@
  * Monitors the server's 16 kHz Int16 PCM feed over the authenticated admin WebSocket.
  * Shows the first two channels when the input is multichannel.
  */
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 interface VisualizerProps {
     wsEndpoint: string;
@@ -13,8 +13,17 @@ interface VisualizerProps {
 
 const SAMPLE_RATE = 16000;
 const NYQUIST = SAMPLE_RATE / 2;
+const METER_STATUS = {
+    connecting: 'Connecting audio meter…',
+    reconnecting: 'Reconnecting audio meter…',
+    waiting: 'Waiting for meter audio…',
+    receiving: '',
+    signIn: 'Sign in again to restore the audio meter.',
+    unavailable: 'Audio meter unavailable.',
+};
 
 export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChannels, playAudio = false }: VisualizerProps) {
+    const [meterStatus, setMeterStatus] = useState<keyof typeof METER_STATUS>('connecting');
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const gainRef = useRef<GainNode | null>(null);
     const playAudioRef = useRef(playAudio);
@@ -27,17 +36,25 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
 
     useEffect(() => {
         const context = canvasRef.current?.getContext('2d');
-        if (!context || !adminSessionToken || monitoredChannels < 1) return;
-        const canvas = context.canvas;
         const AudioContextClass = window.AudioContext || (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-        if (!AudioContextClass) return;
+        if (!context || !AudioContextClass || monitoredChannels < 1) {
+            setMeterStatus('unavailable');
+            return;
+        }
+        if (!adminSessionToken) {
+            setMeterStatus('signIn');
+            return;
+        }
+        const canvas = context.canvas;
 
         let audioContext: AudioContext;
         try {
             audioContext = new AudioContextClass({ sampleRate: SAMPLE_RATE });
         } catch {
+            setMeterStatus('unavailable');
             return;
         }
+        setMeterStatus('connecting');
         const output = audioContext.createGain();
         output.gain.value = playAudioRef.current ? 1 : 0;
         output.connect(audioContext.destination);
@@ -68,7 +85,10 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
         const connect = () => {
             ws = new WebSocket(wsEndpoint);
             ws.binaryType = 'arraybuffer';
-            ws.onopen = () => ws.send(JSON.stringify({ token: accessToken, is_admin: true }));
+            ws.onopen = () => {
+                setMeterStatus('waiting');
+                ws.send(JSON.stringify({ token: accessToken, is_admin: true }));
+            };
 
             ws.onmessage = (event) => {
                 if (!(event.data instanceof ArrayBuffer) || event.data.byteLength % 2 !== 0) return;
@@ -76,6 +96,7 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
                 const samplesPerChannel = Math.floor(pcm.length / numChannels);
                 if (!samplesPerChannel) return;
 
+                if (lastFrame === -Infinity) setMeterStatus('receiving');
                 lastFrame = performance.now();
                 authenticationRetried = false;
                 if (audioContext.state !== 'running') return;
@@ -100,26 +121,39 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
             ws.onclose = async (event) => {
                 lastFrame = -Infinity;
                 if (event.code !== 1008) {
+                    setMeterStatus('reconnecting');
                     reconnectTimer = setTimeout(connect, 2000);
                     return;
                 }
 
                 const refreshToken = localStorage.getItem('admin_refresh_token');
-                if (authenticationRetried || !refreshToken) return;
+                if (authenticationRetried || !refreshToken) {
+                    setMeterStatus('signIn');
+                    return;
+                }
                 authenticationRetried = true;
+                setMeterStatus('reconnecting');
                 try {
                     const response = await fetch('/api/admin/refresh', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ refresh_token: refreshToken }),
                     });
-                    if (!response.ok || stopped) return;
+                    if (stopped) return;
+                    if (!response.ok) {
+                        setMeterStatus(response.status === 401 || response.status === 403 ? 'signIn' : 'unavailable');
+                        return;
+                    }
                     const data = await response.json();
-                    if (stopped || typeof data.access_token !== 'string' || !data.access_token) return;
+                    if (stopped) return;
+                    if (typeof data.access_token !== 'string' || !data.access_token) {
+                        setMeterStatus('unavailable');
+                        return;
+                    }
                     accessToken = data.access_token;
                     reconnectTimer = setTimeout(connect, 1000);
                 } catch {
-                    // The admin can sign in again when the server is reachable.
+                    if (!stopped) setMeterStatus('unavailable');
                 }
             };
 
@@ -201,6 +235,9 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
                 <span>Input spectrum</span>
                 <span>{monitoredChannels === 2 ? 'Channels 1 and 2' : 'Mono'}</span>
             </div>
+            <p role="status" className={`px-3 text-xs ${meterStatus === 'signIn' ? 'text-rose-300' : 'text-harmoni-muted'}`}>
+                {METER_STATUS[meterStatus]}
+            </p>
             <div className="h-20 w-full sm:h-24">
                 <canvas ref={canvasRef} aria-hidden="true" className="block h-full w-full" />
             </div>

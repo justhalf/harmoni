@@ -208,6 +208,48 @@ describe('Token Prompt', () => {
         expect(screen.getByText('Next service caption')).toBeInTheDocument();
     });
 
+    it('exposes the current status explanation as a dismissible disclosure', async () => {
+        vi.spyOn(globalThis, 'fetch')
+            .mockResolvedValueOnce({ ok: true, json: async () => ({ status: 'online' }) } as Response)
+            .mockResolvedValueOnce({ ok: true, json: async () => ({ valid: true }) } as Response);
+
+        render(<App />);
+
+        const input = screen.getByPlaceholderText(/enter passphrase/i);
+        await waitFor(() => expect(input).toBeEnabled());
+        fireEvent.change(input, { target: { value: 'sample-passphrase' } });
+        fireEvent.click(screen.getByText('Connect to Stream'));
+        await waitFor(() => expect(MockWebSocket.latest?.send).toHaveBeenCalled());
+
+        const socket = MockWebSocket.latest!;
+        socket.emit({ type: 'status', caption_state: 'live', session_started_at: 1 });
+        const statusButton = screen.getByRole('button', { name: 'Caption status: Live' });
+        const explanation = screen.getByText('Translation streaming is live.');
+        expect(statusButton).toHaveAttribute('aria-controls', explanation.id);
+        expect(statusButton).toHaveAccessibleDescription(explanation.textContent);
+        expect(statusButton).toHaveAttribute('aria-expanded', 'false');
+        expect(explanation).not.toBeVisible();
+
+        statusButton.focus();
+        fireEvent.click(statusButton);
+        expect(statusButton).toHaveAttribute('aria-expanded', 'true');
+        expect(explanation).toBeVisible();
+
+        socket.emit({ type: 'status', caption_state: 'reconnecting', session_started_at: 1 });
+        expect(screen.getByRole('status')).toHaveTextContent('Reconnecting');
+        expect(statusButton).toHaveAccessibleDescription('Harmoni is restoring the caption stream.');
+        expect(explanation).toBeVisible();
+
+        fireEvent.keyDown(statusButton, { key: 'Escape' });
+        expect(statusButton).toHaveAttribute('aria-expanded', 'false');
+        expect(statusButton).toHaveFocus();
+        expect(explanation).not.toBeVisible();
+
+        fireEvent.click(statusButton);
+        fireEvent.click(screen.getByRole('region', { name: 'English caption transcript' }));
+        expect(explanation).not.toBeVisible();
+    });
+
     it('keeps both panels at the reviewed caption until More Below is selected', async () => {
         vi.spyOn(globalThis, 'fetch')
             .mockResolvedValueOnce({ ok: true, json: async () => ({ status: 'online' }) } as Response)
