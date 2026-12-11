@@ -84,8 +84,13 @@ try {
             $ports += [int]$profile.hosts.$role.port
             $ports += [int]$profile.hosts.$role.local_port
         }
-        Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
-            Where-Object { $_.LocalPort -in $ports }
+        $owners = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+            Where-Object { $_.LocalPort -in $ports })
+        $listeners = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
+        foreach ($port in @($listeners.Port | Where-Object { $_ -in $ports } | Sort-Object -Unique)) {
+            $owner = $owners | Where-Object LocalPort -EQ $port | Select-Object -First 1
+            [pscustomobject]@{ LocalPort = $port; OwningProcess = $owner.OwningProcess }
+        }
     }
 
     function Test-Route([string]$Origin, [string]$Role) {
@@ -206,7 +211,10 @@ try {
         }
         $listener = @(Get-PortOwners)
         if ($listener.Count) {
-            $ports = ($listener | ForEach-Object { "$($_.LocalPort) (PID $($_.OwningProcess))" }) -join ', '
+            $ports = ($listener | ForEach-Object {
+                if ($_.OwningProcess) { "$($_.LocalPort) (PID $($_.OwningProcess))" }
+                else { "$($_.LocalPort)" }
+            }) -join ', '
             throw "An existing listener owns $ports. Ask the maintainer to identify it. Harmoni left it running."
         }
         foreach ($name in @($profile.nginx_service, $profile.connector_service)) {

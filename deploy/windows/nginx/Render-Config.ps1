@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory)][string]$SiteProfile
 )
 $ErrorActionPreference = 'Stop'
-$profile = Get-Content -Raw -LiteralPath $SiteProfile | ConvertFrom-Json
+$profile = Get-Content -Raw -Encoding UTF8 -LiteralPath $SiteProfile | ConvertFrom-Json
 function NginxPath([string]$Path) {
     $absolute = [IO.Path]::GetFullPath($Path).Replace('\', '/')
     if ($absolute -match '["\r\n$]') { throw 'An installation path contains an unsupported nginx character.' }
@@ -110,6 +110,8 @@ http {
     server_tokens off;
     proxy_buffering off;
     client_max_body_size 4m;
+    map_hash_bucket_size 128;
+    server_names_hash_bucket_size 128;
     client_body_temp_path "$directory/state/client_body";
     proxy_temp_path "$directory/state/proxy";
     fastcgi_temp_path "$directory/state/fastcgi";

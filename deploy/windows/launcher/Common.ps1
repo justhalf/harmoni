@@ -12,7 +12,7 @@ $script:MutexName = "Global\$PipeName"
 $script:PythonPath = Join-Path $InstallRoot 'runtime/python.exe'
 
 function Read-JsonFile([string]$Path) {
-    if (Test-Path -LiteralPath $Path) { Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json }
+    if (Test-Path -LiteralPath $Path) { Get-Content -Raw -Encoding UTF8 -LiteralPath $Path | ConvertFrom-Json }
 }
 
 function Write-JsonFile([string]$Path, $Value) {
