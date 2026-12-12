@@ -44,6 +44,31 @@ function geometry(pane: HTMLElement) {
 afterEach(() => vi.restoreAllMocks());
 
 describe('caption preview scroll', () => {
+    it.each([60, 2, 1, 0.5])('preserves a 60 px scroll in %s px steps through new captions and corrections', step => {
+        const snapshot = (passages: Passage[]) => <LiveTranscription snapshot={{ serviceId: 'KU1', passages }} />;
+        const { rerender } = render(snapshot(captions(12)));
+        const pane = screen.getByRole('region', { name: 'Bilingual transcript' });
+        geometry(pane);
+        rerender(snapshot(captions(13)));
+        const edge = pane.scrollTop;
+        for (let distance = 0; distance < 60; distance += step) {
+            pane.scrollTop -= step;
+            fireEvent.scroll(pane);
+        }
+        rerender(snapshot(captions(14)));
+        expect(pane.scrollTop).toBe(edge - 60);
+
+        // Another 1 px gesture while paused must update the anchor too.
+        pane.scrollTop -= 1;
+        fireEvent.scroll(pane);
+        const corrected = captions(15);
+        corrected[0] = { ...corrected[0], en: 'Long correction before the reading location.', revision: 2 };
+        rerender(snapshot(corrected));
+        expect(pane.scrollTop).toBe(edge - 61 + 60);
+        fireEvent.click(screen.getByRole('button', { name: 'Jump to live' }));
+        expect(pane.scrollTop).toBe(pane.scrollHeight - pane.clientHeight);
+    });
+
     it('holds the first visible row through streaming, polling and height changes until Jump to live', () => {
         const snapshot = (passages: Passage[], serviceId = 'KU1') => <LiveTranscription snapshot={{ serviceId, passages }} />;
         const { rerender } = render(snapshot(captions(12)));

@@ -111,25 +111,57 @@ def exercise(admin: Page, reader: Page, verifier: Page) -> None:
     expect(reader.get_by_text("Kasih dan damai 45.", exact=True).last).to_be_visible()
     button(reader, "Flag this passage").click()
     sheet = reader.get_by_role("dialog", name="Flag passage")
+    expect(reader.locator("footer[inert]")).to_have_count(1)
+    expect(reader.locator('[inert] [aria-label="English caption transcript"]')).to_have_count(1)
+    sheet.get_by_role("button", name="Cancel").click()
+    expect(button(reader, "Flag this passage")).to_be_focused()
+    button(reader, "Flag this passage").click()
     sheet.get_by_role("button", name="English (EN)").click()
     sheet.get_by_role("button", name="Flag for review").click()
     expect(reader.get_by_text("Flag received", exact=True)).to_be_visible()
 
     verifier.get_by_role("button", name=re.compile("Accept as Browser Reviewer")).click()
-    button(verifier, "Review queue (1)").click()
+    queue = button(verifier, "Review queue (1)")
+    expect(queue).to_be_visible()
+    pane = verifier.locator('[aria-label="Settled passages"]')
+    for step in (60, 2):
+        pane.evaluate("""async (node, step) => {
+            for (let index = 0; index < 60; index += step) {
+                node.scrollTop -= step;
+                await new Promise(requestAnimationFrame);
+            }
+        }""", step)
+        button(verifier, "Back to live").click()
+        expect(button(verifier, "Back to live")).to_have_count(0)
+    queue.click()
+    expect(queue).to_have_attribute("aria-pressed", "true")
+    expect(verifier.get_by_role("article").get_by_text("English", exact=True)).to_be_visible()
     button(verifier, "Open flag").click()
     button(verifier, "Edit passage").click()
     editor = verifier.get_by_role("article").filter(has=verifier.get_by_role("textbox"))
-    expect(editor.get_by_role("textbox", name="Indonesian (ID)")).to_be_focused()
+    expect(editor.get_by_role("textbox", name="Indonesian (ID)")).to_be_editable()
+    expect(editor.get_by_role("textbox", name="English (EN)")).to_be_focused()
+    expect(editor.get_by_role("checkbox", name="Resolve when published")).to_be_checked()
     editor.get_by_role("textbox", name="English (EN)").fill("Peace and love for all.")
     button(verifier, "Publish and resolve flag").click()
     expect(button(verifier, "Review queue (0)")).to_be_visible()
     reader.keyboard.press("Escape")
     expect(reader.get_by_role("button", name=re.compile(r"Peace and love for all\."))).to_be_visible()
     admin.reload()
-    button(admin, "More").click()
-    button(admin, "Client Dashboard").click()
+    expect(current).to_be_visible()
     expect(current).to_have_text("next-service-browser-fixture")
+    for name in ("Verifiers Dashboard", "Private rehearsal", "Live service"):
+        button(admin, "More").click()
+        admin.get_by_role("navigation", name="Admin workspace").get_by_role(
+            "button", name=re.compile(f"^{name}"),
+        ).click()
+        view = admin.get_by_role("region" if name == "Live service" else "heading", name=name, exact=True)
+        expect(view).to_be_visible()
+        admin.reload()
+        expect(view).to_be_visible()
+        if name == "Private rehearsal":
+            expect(button(admin, "Start rehearsal")).to_be_visible()
+            expect(button(admin, "End rehearsal")).to_have_count(0)
 
 
 if __name__ == "__main__":

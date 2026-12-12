@@ -37,6 +37,7 @@ export default function RehearsalDesk({
     const [finished, setFinished] = useState(false);
     const [error, setError] = useState('');
     const [meter, setMeter] = useState<Pick<BroadcastEvent, 'level' | 'signal'> | null>(null);
+    const [connected, setConnected] = useState(false);
     const [ended, setEnded] = useState(false);
     const running = run !== null && !finished;
     const fallbackSample = audioFiles.includes(currentSample) ? currentSample : audioFiles[0] ?? '';
@@ -56,6 +57,7 @@ export default function RehearsalDesk({
         setError('');
         setMeter(null);
         setEnded(false);
+        setConnected(false);
         try {
             const token = await getAccessToken();
             const source: RehearsalSource = mode === 'mixer' ? { type: 'mixer' } : { type: 'file', sample_id: filename };
@@ -86,7 +88,10 @@ export default function RehearsalDesk({
             <LiveTranscription key={run?.id ?? 0} appearance={appearance} onAppearanceChange={onAppearanceChange}
                 onEvent={event => {
                     if (event.type === 'meter') setMeter({ level: event.level, signal: event.signal });
-                    if (event.type === 'status' && event.caption_state === 'live') notifyActive.current?.(true);
+                    if (event.type === 'status' && event.caption_state === 'live') {
+                        setConnected(true);
+                        notifyActive.current?.(true);
+                    }
                     if (event.type === 'error' || event.caption_state === 'ended') {
                         setEnded(true);
                         notifyActive.current?.(false);
@@ -112,7 +117,10 @@ export default function RehearsalDesk({
                     <p className="mt-2 text-sm text-harmoni-muted">The recording starts from the beginning.</p>
                 </> : <p className="mt-2 text-sm text-harmoni-muted">{mixerDisabled ? 'Select a booth input in the live desk before rehearsing with the mixer.' : mixerName}</p>}
                 <div className="mt-3 space-y-1 border-t border-harmoni-divider pt-2">
-                    <label className="block text-sm font-semibold" htmlFor="private-level">Private audio input level</label>
+                    <p className="text-sm font-semibold">
+                        {stopping && running ? 'Stopping rehearsal…' : running && !ended ? connected ? 'Rehearsal running' : 'Connecting rehearsal…' : activeService ? 'Preview unavailable' : 'Input preview'}
+                    </p>
+                    <label className="sr-only" htmlFor="private-level">Private audio input level</label>
                     <meter className="block w-full" id="private-level" max={1} min={0} value={reading?.level ?? 0} />
                     <p className="text-xs text-harmoni-muted" aria-live="polite">{meterStatus}</p>
                 </div>

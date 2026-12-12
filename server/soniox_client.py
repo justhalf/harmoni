@@ -142,6 +142,7 @@ async def _stream_captions(
     finish_timeout: float | None = None,
     timeline: AudioTimeline | None = None,
     close_input: Callable[[], Awaitable[None]] | None = None,
+    live: ActiveSession | None = None,
 ) -> bool:
     async def send_audio() -> None:
         iterator = aiter(chunks)
@@ -160,6 +161,8 @@ async def _stream_captions(
                     return
                 async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
                     await stream.send_byte_chunk(chunk)
+                if live is not None:
+                    live.last_audio_sent_at = time.time()
                 if timeline is not None:
                     timeline.sent(chunk)
                 reading = asyncio.ensure_future(anext(iterator))
@@ -174,6 +177,8 @@ async def _stream_captions(
                 return False
 
             payload = event.model_dump(exclude_none=True)
+            if live is not None and any(t.get("text", "").strip() for t in payload.get("tokens", [])):
+                live.last_caption_at = time.time()
             for token in payload.get("tokens", []):
                 if timeline is not None:
                     timeline.map_token(token, offset_ms)
@@ -289,6 +294,8 @@ async def soniox_translation_task(
                     logger.warning("Live captions skipped %d delayed audio chunks.", missed)
                 last_sequence = chunk.sequence
                 yield chunk.pcm
+                # The sender asks for the next chunk only after the prior send succeeds.
+                session.last_captured_sent_at = chunk.captured_at
             else:
                 yield chunk
 
@@ -324,7 +331,7 @@ async def soniox_translation_task(
                     await _stream_captions(
                         stream, queued_audio(timeline), manager.broadcast, offset_ms, finish_requested,
                         timeline=timeline,
-                        close_input=close_input,
+                        close_input=close_input, live=session,
                     )
             except Exception as error:
                 logger.warning("Soniox connection dropped (%s).", type(error).__name__)

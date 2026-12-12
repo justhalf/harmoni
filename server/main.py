@@ -36,6 +36,7 @@ from uvicorn.logging import DefaultFormatter
 
 from models import ActiveSession, CaptionSubscription, ConnectionManager
 from audio_buffer import LiveAudioBuffer
+from clip_result import PassageClip
 from audio_ingest import RATE, audio_ingest_task
 from audio_samples import audio_sample_path, list_audio_samples, open_audio_sample
 from hosted_api import load_producer_grants, make_hosted_router
@@ -45,10 +46,11 @@ from invitation_authority import (
     DEFAULT_VERIFIER_ORIGIN, BoothServiceStore, HostedInvitationAuthority, configured_origin, invitation_key_settings,
 )
 from live_passages import LivePassages
-from recording import passage_clip, recording_root, recording_status, recover_recordings
+from recording import passage_clip, recording_outcome, recording_root, recording_status, recover_recordings
 from rehearsal import (
     PrivateRehearsalRequest,
     RehearsalRequest,
+    rehearsal_active,
     run_private_rehearsal,
     run_rehearsal_meter,
     stop_rehearsal_for_live_start,
@@ -104,6 +106,11 @@ async def lifespan(app: FastAPI):
     """
     session_state.stop_audio_ingest = False
     app.state.hosting_draining = False
+    if os.getenv("HARMONI_LOCAL_PROBE") == "1":
+        # The temporary Windows route probe checks sign-in and builds only.
+        app.state.hosting_draining = True
+        yield
+        return
     await asyncio.to_thread(apply_saved_audio_device)
     await asyncio.to_thread(store.reconcile_interrupted, RUN_ID)
     sealed_ids = set(await asyncio.to_thread(store.sealed_service_ids))
@@ -335,6 +342,8 @@ async def admin_logout(claims: dict = Depends(verify_admin)) -> dict:
 
 class SessionToggleReq(BaseModel):
     active: bool
+    expected_input: int | str | None = None
+    allow_end_rehearsal: bool | None = None
     session_name: str | None = Field(default=None, max_length=100)
     service_id: str | None = Field(default=None, max_length=128)
     run_id: str | None = Field(default=None, max_length=128)
@@ -399,7 +408,9 @@ def apply_saved_audio_device() -> None:
         for index in range(audio.get_device_count()):
             info = audio.get_device_info_by_index(index)
             api = audio.get_host_api_info_by_index(info["hostApi"])["name"]
-            if info["name"] == saved["name"] and api == saved["host_api"] and info["maxInputChannels"] > 0:
+            if (info["name"] == saved["name"] and api == saved["host_api"]
+                    and info["maxInputChannels"] == int(saved["channels"]) > 0
+                    and round(info["defaultSampleRate"]) == int(saved["sample_rate"])):
                 matches.append((index, info))
         if len(matches) != 1:
             raise ValueError("Configured audio input is missing or ambiguous.")
@@ -420,6 +431,9 @@ def apply_saved_audio_device() -> None:
 
 async def _start_capture(name: str, service_id: str | None, started_at: float | None) -> None:
     global live_passages
+    session_state.last_audio_sent_at = None
+    session_state.last_caption_at = None
+    session_state.last_captured_sent_at = None
     session_state.soniox_activated = True
     session_state.soniox_connected = False
     session_state.soniox_reconnecting = False
@@ -428,7 +442,7 @@ async def _start_capture(name: str, service_id: str | None, started_at: float | 
     session_state.production_input_paused = False
     session_state.current_session_name = name
     session_state.current_service_id = service_id
-    session_state.recording_error = None
+    session_state.begin_recording(store.note_capture)
     session_state.session_start_ts = started_at or time.time()
     live_passages = LivePassages()
     if service_id:
@@ -454,6 +468,8 @@ async def _end_durable(service_id: str, action_id: str, expected: int, *, interr
     pending_end = (service_id, action_id, expected, interrupted)
     if service_id == session_state.current_service_id and session_state.soniox_activated:
         await _end_capture()
+    if service_id == session_state.current_service_id:
+        await session_state.seal_capture_inventory()
     await persist_passages(service_id, live_passages.flush())
     if service_id in passage_backlog and passage_backlog[service_id]:
         raise HTTPException(503, "Final captions are pending storage. Retry the same End command.")
@@ -472,6 +488,11 @@ async def _end_durable(service_id: str, action_id: str, expected: int, *, interr
 
 @app.post("/api/admin/session/toggle", dependencies=[Depends(check_write_origin), Depends(serialize_service_controls)])
 async def toggle_session(req: SessionToggleReq) -> dict:
+    if req.active:
+        if "expected_input" in req.model_fields_set and req.expected_input != session_state.audio_device_index:
+            raise HTTPException(409, "The public input changed. Check the source and confirm Start again.")
+        if req.allow_end_rehearsal is False and rehearsal_active():
+            raise HTTPException(409, "A private rehearsal started. Confirm before ending it.")
     if req.active and getattr(app.state, "hosting_draining", False):
         raise HTTPException(409, "The booth is finishing. Start a new Harmoni run first.")
     if req.service_id is None:
@@ -668,7 +689,7 @@ async def update_audio_device(req: AudioDeviceUpdateReq):
             if info.get("hostApi") is not None:
                 host_api = audio_interface.get_host_api_info_by_index(info["hostApi"])["name"]
             if actual_rate := info.get("defaultSampleRate"):
-                rate = int(actual_rate)
+                rate = round(actual_rate)
         except (OSError, ValueError) as error:
             raise HTTPException(status_code=400, detail="Select an available audio input.") from error
         finally:
@@ -753,6 +774,11 @@ async def admin_rehearsal(websocket: WebSocket) -> None:
             return
         if meter_only:
             await run_rehearsal_meter(websocket, filename, session_state)
+            return
+        # run_private_rehearsal registers the running task before its first await.
+        if service_controls_lock.locked():
+            await websocket.send_json({"type": "error", "detail": "The booth is changing state. Try again shortly."})
+            await close_socket(websocket, 1008)
             return
         await run_private_rehearsal(
             websocket, filename, session=session_state, versioned=versioned,
@@ -943,7 +969,7 @@ async def close_at_cutoff() -> None:
         await asyncio.sleep(2 if pending_end is not None else 15)
 
 
-def lookup_clip(service_id: str, passage_id: str, context: int = 0) -> tuple[bytes, str] | None:
+def lookup_clip(service_id: str, passage_id: str, context: int = 0) -> PassageClip | tuple[bytes, str] | None:
     detail = store.passage_detail(service_id, passage_id)
     ranges = detail["audio_ranges"]
     result = passage_clip(service_id, ranges, context)
@@ -965,6 +991,25 @@ def recover_local_artifacts(service_ids: set[str], *, recheck_ready: bool = Fals
         export_service_subtitles(service_id)
 
 
+def _provider_status(now: float) -> dict | None:
+    if not session_state.soniox_activated:
+        return None
+    # Compare the last delivered frame with actual capture. Silence alone, or an
+    # old caption timestamp, is never sufficient evidence of a delayed stream.
+    delivered = session_state.last_captured_sent_at
+    latest = session_state.audio_last_received_ts
+    if delivered is None:
+        backlog = max(0.0, latest - session_state.session_start_ts) if session_state.session_start_ts else 0.0
+    else:
+        backlog = max(0.0, time.monotonic() - delivered - max(0.0, now - latest))
+    return {
+        "last_audio_sent_at": session_state.last_audio_sent_at,
+        "last_caption_at": session_state.last_caption_at,
+        "audio_backlog_seconds": round(backlog, 2),
+        "delayed": now - latest < 5 and backlog >= 1.5,
+    }
+
+
 def _booth_snapshot(include_passages: bool) -> dict:
     snapshot = store.status(RUN_ID)
     current = snapshot["service"]
@@ -974,21 +1019,22 @@ def _booth_snapshot(include_passages: bool) -> dict:
     if state == "live":
         state = runtime["caption_state"]
     services = sorted(store.services(RUN_ID, include_service_day=True), key=lambda item: item["created_at"])
-    production = {item["service_id"]: item["name"] for item in services if item["state"] != "prepared"}
-    records = [{**item, "service_name": production[item["service_id"]]}
-               for item in recording_status() if item["service_id"] in production]
-    service_records = [record for record in records if record["service_id"] == service_id]
-    priority = {"failed": 5, "recoverable": 4, "recording": 3, "finalizing": 2, "ready": 1}
-    recording = max(service_records, key=lambda row: (priority.get(row["state"], 5), row["started_at"] or 0), default=None)
-    if session_state.recording_error:
-        recording = {**(recording or {}), "service_id": service_id, "state": "failed",
-                     "error": session_state.recording_error}
-    elif not recording and current and state in {"ended", "interrupted"}:
-        recording = {"service_id": service_id, "state": "failed", "error": "No service audio was verified."}
-    elif current and state in {"starting", "live", "reconnecting"} and not recording:
-        recording = {"service_id": service_id, "state": "pending"}
-    if recording is not None and service_id and state in {"ended", "interrupted"}:
-        recording["subtitles"] = subtitle_status(service_id) or {"state": "pending"}
+    production = {item["service_id"]: item for item in services if item["state"] != "prepared"}
+    inventory = store.capture_inventory(set(production))
+    exporting = session_state.exporting_services()
+    startup = getattr(app.state, "recovery_task", None)
+    records = [{**item, "service_name": production[item["service_id"]]["name"]}
+               for item in recording_status(set(production))]
+    outcomes = {}
+    for sid, service in production.items():
+        outcome = recording_outcome(
+            service, [record for record in records if record["service_id"] == sid], inventory[sid],
+            exporting=sid in exporting or (startup is not None and not startup.done()),
+            capture_error=session_state.recording_error if sid == session_state.current_service_id else None,
+        )
+        if service["state"] in {"ended", "interrupted"}:
+            outcome["subtitles"] = subtitle_status(sid) or {"state": "pending"}
+        outcomes[sid] = outcome
 
     receipts = {"text": "unavailable", "eligibility": "unavailable", "audio": "unavailable"}
     if service_id and current["state"] == "ended":
@@ -999,9 +1045,8 @@ def _booth_snapshot(include_passages: bool) -> dict:
 
     now = time.time()
     service_day = snapshot.get("service_day") or {}
-    recorded = {record["service_id"] for record in records if record["state"] == "ready"}
-    safe = (not session_state.soniox_activated and not session_state.recording_error and production.keys() <= recorded
-            and not any(record["state"] != "ready" for record in records)
+    safe = (not session_state.soniox_activated and not session_state.recording_error
+            and all(result["state"] == "ready" for result in outcomes.values())
             and (not production or service_day.get("closed_at") is not None or state == "interrupted"))
 
     return {
@@ -1014,7 +1059,8 @@ def _booth_snapshot(include_passages: bool) -> dict:
         "state": state,
         "admission": "open" if current and current["state"] == "live" else "closed",
         "local_safe": safe,
-        "recording": recording,
+        "recording": outcomes.get(service_id),
+        "recording_outcomes": list(outcomes.values()),
         "recordings": records,
         "handoff": receipts,
         "captions": runtime,
@@ -1022,6 +1068,8 @@ def _booth_snapshot(include_passages: bool) -> dict:
         "passages": store.snapshot(service_id)["passages"] if include_passages and service_id else [],
         "storage_pending": bool(passage_backlog.get(service_id)),
         "observed_at": now,
+        "rehearsal_active": rehearsal_active(),
+        "provider": _provider_status(now),
         "input": {
             "index": session_state.audio_device_index, "channels": session_state.audio_device_channels,
             "sample_rate": session_state.audio_device_framerate, "last_frame_at": session_state.audio_last_received_ts,
@@ -1098,7 +1146,7 @@ async def verify_local(request: Request, authorization: str | None = Header(None
 
 
 class LocalCommand(BaseModel):
-    command: Literal["close_day", "skip_ku2", "emergency_end", "drain"]
+    command: Literal["close_day", "skip_ku2", "emergency_end", "drain", "retry_export"]
     run_id: str = Field(max_length=128)
     expected_sequence: int = Field(ge=0)
     service_id: str | None = Field(default=None, max_length=128)
@@ -1146,7 +1194,7 @@ async def command_receipt(command_id: str) -> dict:
 
 app.include_router(make_service_router(
     store, verify_admin, None, lambda: RUN_ID,
-    clip_provider=lookup_clip, resolve_suggestion=hosted_store.resolve_live_suggestion,
+    clip_provider=lookup_clip, email_delivery=hosted_store.email_delivery, resolve_suggestion=hosted_store.resolve_live_suggestion,
     invitation_authority=invitation_authority.request, verifier_base_url=verifier_origin,
 ))
 app.include_router(make_hosted_router(hosted_store, producer_grants=load_producer_grants()))
@@ -1160,11 +1208,6 @@ async def recover_service_day_recordings(service_id: str | None) -> None:
     if service_id and service_id not in recoverable:
         raise HTTPException(409, "The recording does not belong to this service day.")
     await asyncio.to_thread(recover_local_artifacts, recoverable, recheck_ready=True)
-    records = await asyncio.to_thread(recording_status)
-    if any(record["service_id"] == service_id for record in records) and all(
-        record["state"] == "ready" for record in records if record["service_id"] in recoverable
-    ):
-        session_state.recording_error = None
 
 
 @app.post("/api/local/commands", dependencies=[Depends(verify_local)])
@@ -1178,6 +1221,22 @@ async def local_command(req: LocalCommand) -> dict:
             return previous
         snapshot = await asyncio.to_thread(store.status, RUN_ID)
         current = snapshot["service"]
+        if req.command == "retry_export":
+            # This is a local, service-specific operation. It never closes the
+            # day, waits for KU2, or redirects the active capture or connector.
+            status = await service_status(include_passages=False)
+            target = next((item for item in status["recording_outcomes"] if item["service_id"] == req.service_id), None)
+            if (req.expected_sequence != status["sequence"] or not target or not target["retryable"]
+                    or req.resume_command_id or not req.service_id or getattr(app.state, "hosting_draining", False)):
+                raise HTTPException(409, "Refresh recording details. A verified, sealed source is required.")
+            session_state.track_export(asyncio.create_task(asyncio.to_thread(
+                recover_recordings, req.service_id, recheck_ready=True,
+            )), req.service_id)
+            # Acknowledgement confirms scheduling only. The same status checks
+            # as normal export determine when this service is ready.
+            result = {"status": "acknowledged", "command_id": req.command_id, "service_id": req.service_id}
+            await asyncio.to_thread(local_journal, req.command_id, payload, result)
+            return result
         if req.command == "emergency_end":
             if (not req.public_admin_failed or not req.local_admin_failed or not req.service_id
                     or not current or current["service_id"] != req.service_id):
@@ -1212,6 +1271,8 @@ async def local_command(req: LocalCommand) -> dict:
             await asyncio.to_thread(local_journal, req.command_id, payload, response)
             return response
         if req.command in {"close_day", "skip_ku2"}:
+            if req.service_id != (current["service_id"] if current else None):
+                raise HTTPException(409, "The named service has changed. Review the current service before finishing.")
             if session_state.soniox_activated:
                 raise HTTPException(409, "End the live service in Admin first.")
             closure = await asyncio.to_thread(

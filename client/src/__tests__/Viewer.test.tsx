@@ -120,12 +120,57 @@ describe('service-aware Viewer', () => {
         render(<Viewer />);
         expect(await screen.findByRole('button', { name: passage.en })).toBeVisible();
         fireEvent.click(screen.getByRole('button', { name: 'User' }));
-        const join = screen.getByRole('button', { name: 'Join current service · KU2' });
+        const join = within(screen.getByRole('dialog')).getByRole('button', { name: 'Join KU2' });
         expect(fetcher.mock.calls.some(([, init]) => String(init?.body).includes('"join":true'))).toBe(false);
         fireEvent.click(join);
         await waitFor(() => expect(history.state.harmoniService).toBe(nextService.service_id));
         expect(screen.queryByRole('button', { name: passage.en })).not.toBeInTheDocument();
         expect(fetcher.mock.calls.some(([, init]) => String(init?.body).includes('"join":true'))).toBe(true);
+    });
+
+    it('opens a previously joined current service without sending a second join', async () => {
+        const fetcher = fixture({
+            getResolution: body => body.service_id === nextService.service_id
+                ? resolution(nextService, 'live', [nextService, service])
+                : resolution(service, 'ended', [service, nextService], nextService),
+        });
+        render(<Viewer />);
+        await screen.findByRole('button', { name: passage.en });
+        expect(screen.getByText('KU2 is live')).toBeVisible();
+        expect(screen.getByRole('button', { name: 'Open KU2' })).toBeVisible();
+        fireEvent.click(screen.getByRole('button', { name: 'User' }));
+        const menu = within(screen.getByRole('dialog', { name: 'Your services' }));
+        expect(menu.queryByRole('button', { name: /Join/ })).toBeNull();
+        fireEvent.click(menu.getByRole('button', { name: /^Open KU2/ }));
+        await waitFor(() => expect(history.state.harmoniService).toBe(nextService.service_id));
+        expect(fetcher.mock.calls.some(([, init]) => String(init?.body).includes('"join":true'))).toBe(false);
+    });
+
+    it.each([1, 30])('holds a 60 px upward scroll in %i steps while a new caption arrives', async steps => {
+        fixture();
+        render(<Viewer />);
+        await screen.findByRole('button', { name: passage.en });
+        await waitFor(() => expect(ReaderSocket.connections[0]?.send).toHaveBeenCalled());
+        const pane = screen.getByRole('region', { name: 'English caption transcript' });
+        let position = 0;
+        let height = 1_300;
+        Object.defineProperties(pane, {
+            scrollHeight: { get: () => height },
+            clientHeight: { get: () => 300 },
+            scrollTop: { get: () => position, set: (value: number) => { position = Math.min(value, height - 300); } },
+        });
+        stream({ type: 'interim', status: 'live', en: 'Current sentence' });
+        expect(position).toBe(1_000);
+        for (let index = 0; index < steps; index++) {
+            pane.scrollTop -= 60 / steps;
+            fireEvent.scroll(pane);
+        }
+        height += 100;
+        stream({ type: 'passage.added', cursor: 4, passage: { ...passage, passage_id: 'later', order: 2, en: 'Current sentence' } });
+        expect(position).toBe(940);
+        expect(screen.getByText('1 new passage')).toBeVisible();
+        fireEvent.click(screen.getByRole('button', { name: 'Jump to live' }));
+        expect(position).toBe(1_100);
     });
 
     it('opens the original for the newest English line above the persistent dock', async () => {
@@ -152,6 +197,8 @@ describe('service-aware Viewer', () => {
         const fetcher = fixture();
         render(<Viewer />);
         let { dialog } = await openFlag();
+        expect(document.querySelector('footer')).toHaveAttribute('inert');
+        expect(document.querySelector('[aria-label="English caption transcript"]')?.parentElement).toHaveAttribute('inert');
         const id = within(dialog).getByRole('button', { name: 'Indonesian (ID)' });
         const en = within(dialog).getByRole('button', { name: 'English (EN)' });
         fireEvent.click(id);
@@ -161,6 +208,7 @@ describe('service-aware Viewer', () => {
         expect(en).toHaveAttribute('aria-pressed', 'true');
         fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
         await waitFor(() => expect(screen.getByRole('button', { name: 'Flag this passage' })).toHaveFocus());
+        expect(screen.getByRole('group', { name: 'Reading controls' }).closest('footer')).not.toHaveAttribute('inert');
         fireEvent.click(screen.getByRole('button', { name: 'Flag this passage' }));
         dialog = screen.getByRole('dialog', { name: 'Flag passage' });
         expect(within(dialog).getByRole('button', { name: 'English (EN)' })).toHaveAttribute('aria-pressed', 'false');
@@ -191,6 +239,50 @@ describe('service-aware Viewer', () => {
         expect(JSON.parse(String(posts[0][1]?.body))).toEqual({
             action_id: expect.any(String), observed_revision: 1, language,
         });
+    });
+
+    it('keeps the receipt on its passage when the composer closes before the response', async () => {
+        let complete!: (response: Response) => void;
+        const response = new Promise<Response>(resolve => { complete = resolve; });
+        const fetcher = fixture({ sendFlag: () => response });
+        render(<Viewer />);
+        const { dialog } = await openFlag();
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Flag for review' }));
+        expect(within(dialog).queryByRole('button', { name: 'Cancel' })).toBeNull();
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Close selected passage' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+        await act(async () => { complete(json({ receipt_id: 'late', language: null })); });
+        expect(screen.getByRole('dialog', { name: 'Settings' })).toBeVisible();
+        fireEvent.click(screen.getByRole('button', { name: 'Close settings' }));
+        expect(await screen.findByText('Reported privately')).toBeVisible();
+        fireEvent.click(screen.getByRole('button', { name: passage.en }));
+        expect(screen.getByText('Flag received')).toBeVisible();
+        expect(fetcher.mock.calls.filter(([input]) => String(input).endsWith('/flags'))).toHaveLength(1);
+    });
+
+    it('hides the email field until provisioned and follows delayed delivery through synchronization', async () => {
+        const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValue(json({
+            status: 'subscribed', cancel_token: 'token', email_delivery: 'pending',
+        }));
+        const form = (delivery?: Service['email_delivery']) =>
+            <ReaderServices service={{ ...service, email_delivery: delivery }} services={[service]} current={null}
+                editionId={null} busy={false} error="" onOpen={vi.fn()} onJoin={vi.fn()} />;
+        const view = render(form());
+        expect(screen.queryByLabelText('Email address')).toBeNull();
+        view.rerender(form('disabled'));
+        expect(screen.queryByLabelText('Email address')).toBeNull();
+        view.rerender(form('pending'));
+        fireEvent.change(screen.getByLabelText('Email address'), { target: { value: 'test@example.org' } });
+        fireEvent.click(screen.getByRole('checkbox'));
+        fireEvent.click(screen.getByRole('button', { name: 'Save email delivery' }));
+        expect(await screen.findByText(/Waiting for the archive/)).toBeVisible();
+        view.rerender(form('ready'));
+        expect(screen.getByText(/one bilingual PDF when KU1/)).toBeVisible();
+        view.rerender(form('disabled'));
+        expect(screen.queryByLabelText('Email address')).toBeNull();
+        expect(screen.getByRole('button', { name: 'Cancel email delivery' })).toBeVisible();
+        expect(fetcher).toHaveBeenCalledTimes(1);
     });
 
     it('keeps a released PDF downloadable and confirms canceling an existing subscription', async () => {

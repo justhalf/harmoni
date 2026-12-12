@@ -24,15 +24,21 @@ def render(source: Path, destination: Path, output: str) -> None:
 <style>
 body {{ max-width:64rem; margin:auto; padding:1rem; font:1rem/1.6 system-ui,sans-serif;
   color:var(--harmoni-text); background:var(--harmoni-surface); }}
-header {{ background:var(--harmoni-masthead); padding:.75rem 1rem; }}
+header {{ display:flex; align-items:center; flex-wrap:wrap; gap:1rem;
+  background:var(--harmoni-masthead); padding:.75rem 1rem; }}
 header a {{ color:var(--harmoni-on-masthead); }}
 header img {{ vertical-align:middle; height:24px; }}
+main {{ overflow-wrap:anywhere; }}
+main img {{ max-width:100%; height:auto; }}
+pre {{ overflow:auto; }}
 a {{ color:var(--harmoni-link); }}
 :focus-visible {{ outline:2px solid var(--harmoni-focus); outline-offset:3px; }}
+header a:focus-visible {{ outline-color:var(--harmoni-gold); }}
 table {{ width:100%; border-collapse:collapse; }}
 td,th {{ border-bottom:1px solid var(--harmoni-divider); text-align:left; padding:.5rem; }}
 </style>
-<header><a href="index.html"><img src="../shared/brand/assets/harmoni-lockup-night.svg" alt="Harmoni Help"></a></header>
+<header><a href="index.html"><img src="../shared/brand/assets/harmoni-lockup-night.svg" alt="Harmoni Help"></a>
+<a href="windows-setup.html">Windows setup</a></header>
 <main>{content}</main></html>
 """
     (destination / output).write_text(page, encoding="utf-8")

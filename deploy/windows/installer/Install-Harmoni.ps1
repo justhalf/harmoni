@@ -12,6 +12,8 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '../launcher/Common.ps1')
 Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+if (-not $VerifyPackage) { [Windows.Forms.Application]::EnableVisualStyles() }
 $package = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
 $program = Join-Path $env:ProgramFiles 'GPBB Harmoni'
 $installer = $MyInvocation.MyCommand.Path
@@ -20,6 +22,125 @@ $dedicated = @('GpbbHarmoniConnector', 'GpbbHarmoniNginx')
 $repairStage = $null
 $setupMutex = $null
 $ownsSetup = $false
+
+# Keep setup feedback responsive even while PowerShell waits on WinSW or a
+# large integrity check. The UI runspace receives only a non-sensitive label.
+$progressState = [hashtable]::Synchronized(@{ step = ''; finished = $false })
+$progressShell = $null
+function Set-SetupStep([string]$Step) {
+    $progressState.step = $Step
+    if ($script:progressShell) { return }
+    $progressState.finished = $false
+    $script:progressShell = [PowerShell]::Create()
+    $script:progressRunspace = [RunspaceFactory]::CreateRunspace()
+    $progressRunspace.ApartmentState = 'STA'
+    $progressRunspace.Open()
+    $progressShell.Runspace = $progressRunspace
+    [void]$progressShell.AddScript({
+        param($state)
+        Add-Type -AssemblyName System.Windows.Forms
+        Add-Type -AssemblyName System.Drawing
+        $window = [Windows.Forms.Form]::new()
+        $window.Text = 'GPBB Harmoni setup'
+        $window.ClientSize = [Drawing.Size]::new(490, 110)
+        $window.StartPosition = 'CenterScreen'
+        $window.ControlBox = $false
+        $window.FormBorderStyle = 'FixedDialog'
+        $label = [Windows.Forms.Label]::new()
+        $label.SetBounds(18, 16, 452, 50)
+        $label.Font = [Drawing.Font]::new('Segoe UI', 11)
+        $label.Text = $state.step
+        $window.Controls.Add($label)
+        $bar = [Windows.Forms.ProgressBar]::new()
+        $bar.Style = 'Marquee'
+        $bar.SetBounds(18, 68, 452, 21)
+        $window.Controls.Add($bar)
+        $timer = [Windows.Forms.Timer]::new()
+        $timer.Interval = 100
+        $timer.Add_Tick({
+            if ($state.finished) { $window.Close() }
+            elseif ($label.Text -ne $state.step) { $label.Text = $state.step }
+        })
+        $timer.Start()
+        try { if (-not $state.finished) { [void]$window.ShowDialog() } }
+        finally { $timer.Dispose(); $window.Dispose() }
+    }).AddArgument($progressState)
+    $script:progressHandle = $progressShell.BeginInvoke()
+}
+function Close-SetupProgress {
+    if (-not $script:progressShell) { return }
+    $progressState.finished = $true
+    try { if ($progressHandle) { [void]$progressShell.EndInvoke($progressHandle) } }
+    finally {
+        $progressShell.Dispose()
+        if ($progressRunspace) { $progressRunspace.Dispose() }
+        $script:progressShell = $null
+        $script:progressHandle = $null
+    }
+}
+
+function Confirm-SetupStep([string]$Title, [string]$Text, [string]$Action, [string]$Cancel, [switch]$ShowGuide) {
+    $dialog = [Windows.Forms.Form]::new()
+    try {
+        $dialog.Text = $Title
+        $dialog.StartPosition = 'CenterScreen'
+        $dialog.AutoScaleMode = 'Dpi'
+        $dialog.AutoScroll = $true
+        $dialog.Font = [Drawing.Font]::new('Segoe UI', 11)
+        $dialog.ClientSize = [Drawing.Size]::new(590, 298)
+        $message = [Windows.Forms.TextBox]::new()
+        $message.Multiline = $true
+        $message.ReadOnly = $true
+        $message.ScrollBars = 'Vertical'
+        $message.BorderStyle = 'None'
+        $message.Text = $Text
+        $message.SetBounds(22, 23, 546, 145)
+        $message.AccessibleName = $Title
+        $message.TabStop = $true
+        $dialog.Controls.Add($message)
+        if ($ShowGuide) {
+            $guide = [Windows.Forms.LinkLabel]::new()
+            $guide.Text = 'Open Windows setup guide'
+            $guide.SetBounds(22, 180, 348, 30)
+            $guide.Add_LinkClicked({ Start-Process -FilePath (Join-Path $program 'help/windows-setup.html') })
+            $dialog.Controls.Add($guide)
+        }
+        $accept = [Windows.Forms.Button]::new()
+        $accept.Text = $Action
+        $accept.SetBounds(22, 231, 307, 43)
+        $accept.DialogResult = 'OK'
+        $dialog.Controls.Add($accept)
+        $back = [Windows.Forms.Button]::new()
+        $back.Text = $Cancel
+        $back.SetBounds(343, 231, 215, 43)
+        $back.DialogResult = 'Cancel'
+        $dialog.Controls.Add($back)
+        $dialog.CancelButton = $back
+        $dialog.ActiveControl = if ($InstallAction -eq 'Uninstall') { $back } else { $accept }
+        return $dialog.ShowDialog() -eq 'OK'
+    } finally { $dialog.Dispose() }
+}
+
+function Set-VerifiedShortcut($Shell, $Entry, [string]$Launcher) {
+    $link = $Shell.CreateShortcut($Entry.path)
+    $link.TargetPath = $Launcher
+    $link.Arguments = $Entry.arguments
+    $link.WorkingDirectory = $program
+    $link.IconLocation = (Join-Path $program 'shared/brand/assets/harmoni.ico') + ',0'
+    $link.Save()
+    $readback = $Shell.CreateShortcut($Entry.path)
+    if (-not (Test-Path -LiteralPath $Entry.path -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $Launcher -PathType Leaf) -or
+        $readback.TargetPath -ine $Launcher -or [string]$readback.Arguments -cne $Entry.arguments) {
+        throw "Setup could not verify the program and launch options for $($Entry.path)."
+    }
+}
+
+function Write-EnrollmentStatus {
+    # Only the service and administrators can inspect the token directory.
+    $saved = Test-Path -LiteralPath (Join-Path $MachineRoot 'connector/token.txt') -PathType Leaf
+    Write-JsonFile (Join-Path $MachineRoot 'tunnel-status.json') @{ saved = $saved }
+}
 
 function Message([string]$Text) {
     [void][Windows.Forms.MessageBox]::Show($Text, 'GPBB Harmoni setup')
@@ -173,12 +294,19 @@ try {
         $programs = [Environment]::GetFolderPath('Programs')
         if (-not $desktop -or -not $programs) { throw 'Sign in to the AV user''s desktop before running setup.' }
         $question = "$InstallAction GPBB Harmoni for the current AV profile? Windows may ask a maintainer to authorize the change. Hosting will stay stopped."
-        if ([Windows.Forms.MessageBox]::Show($question, 'GPBB Harmoni setup', 'OKCancel') -ne 'OK') { return }
+        if (-not (Confirm-SetupStep 'GPBB Harmoni setup' $question "$InstallAction GPBB Harmoni" 'Cancel')) { return }
         $arguments = '-NoProfile -STA -ExecutionPolicy Bypass -File "{0}" -Elevated -InstallAction {1} -OperatorSid {2} -OperatorPid {3} -Started {4}' -f
             $installer, $InstallAction, $Sid.Value, $PID, $identity.started
         if ($Bundled) { $arguments += ' -Bundled' }
-        $helper = Start-Process -FilePath $PowerShellPath -ArgumentList $arguments -Verb RunAs -WindowStyle Hidden -Wait -PassThru
-        if ($helper.ExitCode -ne 0) { throw 'The authorized setup did not finish. Review its error before trying again.' }
+        do {
+            try {
+                $helper = Start-Process -FilePath $PowerShellPath -ArgumentList $arguments -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+                if ($helper.ExitCode -ne 0) { throw 'The authorized step did not finish. Check the reported problem, then retry.' }
+                break
+            } catch {
+                if (-not (Confirm-SetupStep 'Authorization or setup failed' $_.Exception.Message "Retry $InstallAction" 'Close setup')) { exit 1 }
+            }
+        } while ($true)
         $shortcuts = @(
             @{ path = (Join-Path $desktop 'Start Harmoni.lnk'); arguments = '-StartHosting' },
             @{ path = (Join-Path $programs 'Harmoni Control Panel.lnk'); arguments = '' }
@@ -188,21 +316,31 @@ try {
             Message 'Harmoni programs were removed. Recordings and preferences were retained.'
             return
         }
+        # A previous build's local checks cannot certify the replacement.
+        Remove-Item -LiteralPath (Join-Path $OperatorRoot 'local-check.json') -ErrorAction SilentlyContinue
         $launcher = Join-Path $program 'deploy/windows/launcher/Open-Harmoni.exe'
         $shell = New-Object -ComObject WScript.Shell
         foreach ($entry in $shortcuts) {
-            $link = $shell.CreateShortcut($entry.path)
-            $link.TargetPath = $launcher
-            $link.Arguments = $entry.arguments
-            $link.WorkingDirectory = $program
-            $link.IconLocation = (Join-Path $program 'shared/brand/assets/harmoni.ico') + ',0'
-            $link.Save()
-            if (-not (Test-Path -LiteralPath $entry.path) -or -not (Test-Path -LiteralPath $launcher)) {
-                throw 'Setup could not verify the program or its shortcut.'
-            }
+            do {
+                try {
+                    Set-SetupStep "Creating and checking $([IO.Path]::GetFileName($entry.path))..."
+                    Set-VerifiedShortcut $shell $entry $launcher
+                    break
+                } catch {
+                    Close-SetupProgress
+                    if (-not (Confirm-SetupStep 'Check the shortcut location' $_.Exception.Message 'Retry shortcut' 'Close setup')) { exit 1 }
+                }
+            } while ($true)
         }
-        $summary = "Installed for the current AV profile. Start Harmoni is on $desktop. The local Viewer, Admin and Verifier routes are listed in the setup guide. Use Maintenance to save access, test the recording directory and select the input. Hosting is stopped."
-        if ([Windows.Forms.MessageBox]::Show($summary, 'Finish and open Control Panel', 'OKCancel') -eq 'OK') {
+        Close-SetupProgress
+        $summary = @"
+Installed for this AV account. Hosting is stopped.
+Open the Control Panel to finish the booth checks now or resume later from the Start menu.
+
+Desktop shortcut: $($shortcuts[0].path)
+Start menu: $($shortcuts[1].path)
+"@
+        if (Confirm-SetupStep 'Shortcuts verified' $summary 'Finish and open Control Panel' 'Finish later' -ShowGuide) {
             Start-Process -FilePath $launcher -WindowStyle Hidden
         }
         return
@@ -231,9 +369,10 @@ try {
             $pending = Join-Path $connector 'token.pending'
             $target = Join-Path $connector 'token.txt'
             [IO.File]::WriteAllText($pending, $token, [Text.UTF8Encoding]::new($false))
-            if (Test-Path -LiteralPath $target) { [IO.File]::Replace($pending, $target, $null) }
+            if (Test-Path -LiteralPath $target) { [IO.File]::Replace($pending, $target, [NullString]::Value) }
             else { [IO.File]::Move($pending, $target) }
         } finally { $client.Dispose() }
+        Write-EnrollmentStatus
         exit 0
     }
 
@@ -248,6 +387,7 @@ try {
         exit 0
     }
 
+    Set-SetupStep 'Checking setup files and installation permissions...'
     $repairReference = Join-Path $MachineRoot 'repair-source.json'
     $installedSetup = $package -ieq $program
     if ($installedSetup) {
@@ -283,6 +423,7 @@ try {
 
     [void][IO.Directory]::CreateDirectory($program)
     foreach ($component in @('runtime', 'tools', 'nginx', 'server', 'client', 'admin', 'verifier', 'shared', 'deploy', 'help', 'audio_samples', 'licenses')) {
+        Set-SetupStep "Copying Harmoni files - $component..."
         $source = Join-Path $package $component
         $destination = Join-Path $program $component
         [void][IO.Directory]::CreateDirectory($destination)
@@ -297,6 +438,7 @@ try {
     if ($profile.nginx_service -cne 'GpbbHarmoniNginx' -or $profile.connector_service -cne 'GpbbHarmoniConnector') {
         throw 'The site profile does not name the dedicated services.'
     }
+    Set-SetupStep 'Checking the Viewer, Admin and Verifier configuration...'
     & (Join-Path $program 'deploy/windows/nginx/Render-Config.ps1') -InstallRoot $program -RuntimeRoot $runtime -SiteProfile $ProfilePath
     $prefix = Join-Path $program 'nginx'
     $config = Join-Path $runtime 'nginx.conf'
@@ -306,17 +448,22 @@ try {
     $baseArgs = '-p "{0}/" -c "{1}" -e "{2}"' -f $prefix, $config, $errorLog
     $stop = '<stopexecutable>{0}</stopexecutable><stoparguments>{1}</stoparguments>' -f
         [Security.SecurityElement]::Escape($nginx), [Security.SecurityElement]::Escape("$baseArgs -s quit")
+    Set-SetupStep 'Configuring the Windows services and cleanup task...'
     Install-Service 'GpbbHarmoniNginx' $nginx $baseArgs $stop
     $tokenPath = Join-Path $MachineRoot 'connector/token.txt'
     Install-Service 'GpbbHarmoniConnector' (Join-Path $program 'tools/cloudflared.exe') ('tunnel --no-autoupdate run --token-file "{0}"' -f $tokenPath)
     Install-Watchdog
+    Write-EnrollmentStatus
+    Set-SetupStep 'Saving the verified repair package...'
     if (-not $installedSetup) { Save-RepairSource $repairReference }
     exit 0
 } catch {
+    Close-SetupProgress
     if ($VerifyPackage) { [Console]::Error.WriteLine($_.Exception.Message) }
     else { Message $_.Exception.Message }
     exit 1
 } finally {
+    Close-SetupProgress
     if ($repairStage) { Remove-Item -LiteralPath $repairStage -Recurse -Force -ErrorAction SilentlyContinue }
     if ($ownsSetup) { $setupMutex.ReleaseMutex() }
     if ($setupMutex) { $setupMutex.Dispose() }

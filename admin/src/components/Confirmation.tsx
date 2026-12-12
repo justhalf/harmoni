@@ -30,11 +30,11 @@ export default function Confirmation({ title, children, cancelLabel = 'Cancel', 
     return <dialog ref={dialog} aria-labelledby={heading} aria-describedby={description}
         className="m-auto w-11/12 max-w-lg rounded-xl border border-harmoni-border bg-harmoni-surface p-5 text-harmoni-ivory shadow-xl backdrop:bg-harmoni-masthead/60"
         onCancel={event => { event.preventDefault(); onCancel(); }}>
-        <h2 id={heading} className="text-xl font-bold">{title}</h2>
+        <h2 id={heading} className="break-words text-xl font-bold">{title}</h2>
         <div id={description} className="mt-2 text-sm text-harmoni-muted">{children}</div>
         <div className="mt-5 flex flex-wrap justify-end gap-2">
             <button ref={cancel} type="button" className={ACTION} onClick={onCancel}>{cancelLabel}</button>
-            <button type="button" className={PRIMARY} onClick={onConfirm}>{confirmLabel}</button>
+            <button type="button" className={`${PRIMARY} max-w-full [overflow-wrap:anywhere]`} onClick={onConfirm}>{confirmLabel}</button>
         </div>
     </dialog>;
 }

@@ -89,6 +89,11 @@ export interface ReviewCase {
     reported?: Bilingual;
 }
 
+export function reportedLanguages(report?: ReviewCase): Language[] {
+    const counts = report?.counts;
+    return counts ? languages.filter((language) => counts[language] > 0 || counts.both > 0) : [];
+}
+
 export interface Suggestion {
     suggestion_id: string;
     passage_id: string;

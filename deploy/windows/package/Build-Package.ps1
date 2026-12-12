@@ -37,6 +37,10 @@ function Receive-Component([string]$Name, [string]$Filename) {
 try {
     & powershell.exe -NoProfile -NonInteractive -File (Join-Path $repository 'tests/windows/controller-recovery.ps1')
     Check-Exit 'Windows controller recovery checks failed.'
+    & powershell.exe -NoProfile -NonInteractive -File (Join-Path $repository 'tests/windows/panel-priority.ps1')
+    Check-Exit 'Windows panel command priority checks failed.'
+    & powershell.exe -NoProfile -NonInteractive -File (Join-Path $repository 'tests/windows/setup-readiness.ps1')
+    Check-Exit 'Windows booth setup readiness checks failed.'
     foreach ($path in @('shared', 'deploy', 'audio_samples')) {
         Copy-Item -LiteralPath (Join-Path $repository $path) -Destination $package -Recurse
     }

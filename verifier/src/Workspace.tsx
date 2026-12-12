@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type UIEvent } from 'react';
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react';
 import { changedFields, formatPosition, languageLabels, languages, mutation, type Assignment, type Passage, type ReviewCase, type Suggestion } from './api';
 import type { Appearance } from './appearance';
 import { AppearanceSelect, Brand } from './Identity';
@@ -6,6 +6,7 @@ import EditorialRelease from './EditorialRelease';
 import PassageEditor, { BilingualText } from './PassageEditor';
 import ReviewQueue from './ReviewQueue';
 import { card, primary, quiet, secondary } from './ui';
+import { usePassageScroll } from './usePassageScroll';
 import { useServiceFeed } from './useServiceFeed';
 import { useVerifierWork, verifierDraftKey } from './useVerifierWork';
 
@@ -49,16 +50,13 @@ export default function Workspace({ assignment, appearance, onAppearance, onLeav
     const [selectedId, setSelectedId] = useState<string>();
     const [reportId, setReportId] = useState<string>();
     const [suggestionId, setSuggestionId] = useState<string>();
-    const [pausedAt, setPausedAt] = useState<number>();
     const [statusExpanded, setStatusExpanded] = useState(false);
     const [workspaceExpanded, setWorkspaceExpanded] = useState(false);
     const [accessExpanded, setAccessExpanded] = useState(false);
     const [leaving, setLeaving] = useState(false);
     const [reviewNotice, setReviewNotice] = useState<{ text: string; succeeded: boolean }>();
-    const list = useRef<HTMLDivElement>(null);
     const panel = useRef<HTMLElement>(null);
     const trigger = useRef<HTMLElement | null>(null);
-    const scrollTop = useRef(0);
     const statusDisclosure = useRef<HTMLDivElement>(null);
     const queueTab = useRef<HTMLButtonElement>(null);
     const selectionVersion = useRef(0);
@@ -76,10 +74,13 @@ export default function Workspace({ assignment, appearance, onAppearance, onLeav
     const canWrite = ready && (inEditorial ? Boolean(work.editorial?.draft) : liveWritable);
     const canAdjudicate = ready && (inEditorial ? Boolean(work.editorial?.ready) : liveWritable);
     const latestOrder = feed.passages[feed.passages.length - 1]?.order ?? 0;
+    const { attachList, follow, pausedAt, pause, resume } = usePassageScroll(latestOrder, inEditorial, inQueue);
     const unread = pausedAt === undefined ? 0 : feed.passages.filter((passage) => passage.order > pausedAt).length;
     const publication = work.published?.receipt.passage.passage_id === selectedId ? work.published : undefined;
     const nextReport = work.reports.find((item) => item.state === 'open' && item.case_id !== report?.case_id);
-    const openFlagCount = work.reports.filter((item) => item.state === 'open').length;
+    const openFlagCount = work.flagsChecked ? work.reports.filter((item) => item.state === 'open').length : undefined;
+    const flagsStale = Boolean(work.queueMessage || !ready);
+    const flagWarning = ready ? work.queueMessage : 'Waiting for a connection to check flags.';
     const liveText = inEditorial ? feed.passages.find((passage) => passage.passage_id === selectedId) : undefined;
     const [status, explanation] = stateLabel(feed);
 
@@ -95,35 +96,6 @@ export default function Workspace({ assignment, appearance, onAppearance, onLeav
         void update();
         return () => { controller.abort(); window.clearTimeout(timer); };
     }, [ready, inEditorial, view, service.state]);
-
-    const attachList = useCallback((node: HTMLDivElement | null) => {
-        list.current = node;
-        if (node) node.scrollTop = scrollTop.current;
-    }, []);
-
-    const keepLiveEdge = useEffectEvent(() => {
-        const node = list.current;
-        if (!node || inEditorial || pausedAt !== undefined || inQueue) return;
-        if (node.scrollTop < scrollTop.current - 4 && node.scrollHeight - node.clientHeight - node.scrollTop > 4) {
-            scrollTop.current = node.scrollTop;
-            setPausedAt(latestOrder);
-            return;
-        }
-        node.scrollTop = node.scrollHeight;
-        scrollTop.current = node.scrollTop;
-    });
-
-    useLayoutEffect(() => {
-        keepLiveEdge();
-    }, [inEditorial, feed.passages, pausedAt, view, feed.live?.interim.id, feed.live?.interim.en]);
-
-    useLayoutEffect(() => {
-        const node = list.current;
-        if (!node || typeof ResizeObserver === 'undefined') return;
-        const observer = new ResizeObserver(() => keepLiveEdge());
-        observer.observe(node);
-        return () => observer.disconnect();
-    }, [view]);
 
     useLayoutEffect(() => {
         if (!selectedId || !panel.current) return;
@@ -149,7 +121,7 @@ export default function Workspace({ assignment, appearance, onAppearance, onLeav
     function select(passage: Passage, origin?: HTMLElement) {
         selectionVersion.current += 1;
         trigger.current = origin ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
-        if (pausedAt === undefined) setPausedAt(latestOrder);
+        if (pausedAt === undefined) pause();
         setSelectedId(passage.passage_id);
         setReportId(undefined);
         setSuggestionId(undefined);
@@ -190,9 +162,7 @@ export default function Workspace({ assignment, appearance, onAppearance, onLeav
 
     function backToLive() {
         clearViewFeedback();
-        // The scroll event after this explicit jump must not pause following again.
-        scrollTop.current = 0;
-        setPausedAt(undefined);
+        resume();
         setView('passages');
     }
 
@@ -208,16 +178,9 @@ export default function Workspace({ assignment, appearance, onAppearance, onLeav
         return () => document.removeEventListener('keydown', handleKey);
     }, []);
 
-    function follow(event: UIEvent<HTMLDivElement>) {
-        const node = event.currentTarget;
-        if (!inEditorial && !selectedId) {
-            const atLiveEdge = node.scrollHeight - node.clientHeight - node.scrollTop <= 4;
-            if (!atLiveEdge && node.scrollTop < scrollTop.current - 4 && pausedAt === undefined) setPausedAt(latestOrder);
-        }
-        scrollTop.current = node.scrollTop;
-    }
-
     async function signOut() {
+        const hasChanges = Object.values(work.drafts).some(draft => draft.pending || Object.keys(changedFields(draft.base, draft.edited)).length);
+        if (hasChanges && !window.confirm('Sign out and clear all drafts in this tab? Unsent edits will be lost.')) return;
         setLeaving(true);
         try {
             await mutation('/api/verifier/logout', {});
@@ -322,7 +285,7 @@ export default function Workspace({ assignment, appearance, onAppearance, onLeav
     );
 
     return <div className="flex h-dvh flex-col">
-        <header className="relative z-10 shrink-0 bg-[var(--harmoni-masthead)] text-[var(--harmoni-on-masthead)]">
+        <header className="verifier-masthead relative z-10 shrink-0 bg-[var(--harmoni-masthead)] text-[var(--harmoni-on-masthead)]">
             <div className="relative mx-auto flex min-h-12 max-w-6xl flex-wrap items-center gap-x-3 px-3">
                 <Brand />
                 <span className="min-w-0 break-words text-sm font-semibold">{service.name} · Verifier</span>
@@ -338,8 +301,8 @@ export default function Workspace({ assignment, appearance, onAppearance, onLeav
         <main className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col gap-2 px-2 pt-1 sm:px-3">
             <div className="order-1 flex shrink-0 flex-wrap items-center justify-between gap-x-3 border-t border-[var(--harmoni-divider)] px-2 pb-[env(safe-area-inset-bottom)] lg:order-none lg:border-0">
                 <div className="flex flex-wrap gap-1" aria-label="Verifier workspace views">
-                    <button className={quiet} type="button" aria-pressed={view === 'passages'} onClick={() => changeView('passages')}>All passages</button>
-                    <button ref={queueTab} className={quiet} type="button" aria-pressed={view === 'queue'} onClick={() => changeView('queue')}>Review queue ({openFlagCount})</button>
+                    <button className="verifier-switch" type="button" aria-pressed={view === 'passages'} onClick={() => changeView('passages')}>All passages</button>
+                    <button ref={queueTab} className="verifier-switch" type="button" aria-pressed={view === 'queue'} onClick={() => changeView('queue')}>Review queue ({openFlagCount ?? '—'}){flagsStale && (work.flagsChecked ? ' · Stale' : work.queueMessage ? ' · Unavailable' : '')}</button>
                 </div>
                 {!inEditorial && !selected && pausedAt !== undefined && <button type="button" className={secondary} onClick={backToLive}>
                     Back to live{unread > 0 && ` · ${unread} new`}
@@ -350,8 +313,8 @@ export default function Workspace({ assignment, appearance, onAppearance, onLeav
                 <p className="font-semibold">Signed in as {assignment.name} · {service.name}</p>
                 <p className="text-sm text-[var(--harmoni-secondary)]">{service.day} · Singapore</p>
                 <div className="flex flex-wrap gap-2">
-                    <button type="button" className={secondary} aria-pressed={!inEditorial} onClick={() => changeMode('live')}>Live errata</button>
-                    <button type="button" className={secondary} aria-pressed={inEditorial} onClick={() => changeMode('editorial')}>Post-service errata</button>
+                    <button type="button" className="verifier-switch" aria-pressed={!inEditorial} onClick={() => changeMode('live')}>Live errata</button>
+                    <button type="button" className="verifier-switch" aria-pressed={inEditorial} onClick={() => changeMode('editorial')}>Post-service errata</button>
                     <button type="button" className={secondary} aria-expanded={accessExpanded} onClick={() => setAccessExpanded(!accessExpanded)}>Verifier access</button>
                     <button type="button" className={secondary} disabled={leaving} onClick={() => void signOut()}>Sign out</button>
                 </div>
@@ -370,18 +333,20 @@ export default function Workspace({ assignment, appearance, onAppearance, onLeav
             {inQueue && reviewNotice && <p role="status" className="shrink-0 px-2 text-sm">{reviewNotice.text}</p>}
             {work.notice && !editor && <p role="status" className="shrink-0 px-2 text-sm">{work.notice}</p>}
             <div className={`grid min-h-0 min-w-0 flex-1 grid-rows-[minmax(0,1fr)] gap-3 ${!inQueue && selected ? 'lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]' : ''}`}>
-                {inQueue ? <div className="min-h-0 overflow-y-auto overscroll-contain">
-                    <ReviewQueue reports={work.reports} suggestions={work.editorial?.suggestions ?? []}
-                        passages={passages} message={work.queueMessage} reportId={reportId} suggestionId={suggestionId}
+                {inQueue ? <div data-review-list="" className="min-h-0 min-w-0 overflow-y-auto overscroll-contain">
+                    <ReviewQueue reports={work.reports} openFlagCount={openFlagCount}
+                        checkingSuggestions={!work.editorial && !work.suggestionError} suggestionError={work.suggestionError}
+                        onRetry={ready ? () => void work.refreshPrivate(true) : undefined} suggestions={work.editorial?.suggestions ?? []}
+                        passages={passages} message={flagWarning} reportId={reportId} suggestionId={suggestionId}
                         editor={editor} onReport={chooseReport} onSuggestion={chooseSuggestion} />
                 </div> :
-                    <div ref={attachList} onScroll={follow} aria-label="Settled passages" tabIndex={0}
-                        className="relative min-h-0 min-w-0 overflow-y-auto overscroll-contain rounded-md bg-[var(--harmoni-surface)]">
+                    <div key="passages" ref={attachList} onScroll={follow} aria-label="Settled passages" tabIndex={0}
+                        className="relative min-h-0 min-w-0 overflow-y-auto overscroll-contain [overflow-anchor:none] rounded-md bg-[var(--harmoni-surface)]">
                         <div className="sr-only lg:not-sr-only lg:grid lg:grid-cols-[4rem_1fr_1fr] lg:gap-3 lg:border-b lg:border-[var(--harmoni-divider)] lg:px-3 lg:py-2 lg:text-xs lg:font-semibold">
                             <span>Time</span><span>Indonesian transcript</span><span>English translation</span>
                         </div>
                         {!passages.length && <p className="p-3" role="status">{service.state === 'prepared' ? 'Waiting for the assigned service to start.' : 'Settled passages will appear here.'}</p>}
-                        {passages.map((passage) => <button key={passage.passage_id} type="button" aria-pressed={selectedId === passage.passage_id}
+                        {passages.map((passage) => <button key={passage.passage_id} data-passage={passage.passage_id} type="button" aria-pressed={selectedId === passage.passage_id}
                             className={`grid w-full min-w-0 grid-cols-[3rem_minmax(0,1fr)] items-start gap-2 border-b border-l-2 border-b-[var(--harmoni-divider)] px-2 py-3 text-left lg:grid-cols-[4rem_minmax(0,1fr)_minmax(0,1fr)] lg:gap-3 lg:px-3 ${selectedId === passage.passage_id ? 'border-l-[var(--harmoni-gold-text)] bg-[var(--harmoni-field)]' : 'border-l-transparent'}`}
                             onClick={(event) => select(passage, event.currentTarget)}>
                             <span className="pt-0.5 text-xs tabular-nums text-[var(--harmoni-secondary)]">{formatPosition(passage.start_ms)}</span>
@@ -390,7 +355,7 @@ export default function Workspace({ assignment, appearance, onAppearance, onLeav
                                 <span lang={language} className="min-w-0 whitespace-pre-wrap break-words">{passage[language] || (language === 'en' ? <span lang="en" className="text-[var(--harmoni-secondary)]">English pending</span> : '—')}</span>
                             </span>)}
                             {passage.gap && <span className="col-start-2 text-xs font-semibold text-[var(--harmoni-caution)] lg:col-span-2">Caption gap</span>}
-                            {(work.drafts[passage.passage_id] || (passage.origin === 'verifier' && passage.changed?.length)) && <span className="col-start-2 text-xs font-semibold text-[var(--harmoni-gold-text)] lg:col-span-2">{work.drafts[passage.passage_id] ? 'Draft on this device' : 'Edited'}</span>}
+                            {(work.drafts[passage.passage_id] || (passage.origin === 'verifier' && passage.changed?.length)) && <span className="col-start-2 text-xs font-semibold text-[var(--harmoni-gold-text)] lg:col-span-2">{work.drafts[passage.passage_id] ? 'Draft in this tab' : 'Edited'}</span>}
                         </button>)}
                         {!inEditorial && feed.live && (feed.live.interim.id || feed.live.interim.en) && <section className="grid gap-1 p-3 text-sm text-[var(--harmoni-secondary)]" aria-label="Transcribing">
                             <h2 className="font-semibold">Transcribing</h2><BilingualText text={feed.live.interim} />

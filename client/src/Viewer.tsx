@@ -4,8 +4,10 @@ import LegacyViewer from './App';
 import type { FontSize } from './components/DisplaySettings';
 import { focusRing, HarmoniBrand, Icon } from './components/HarmoniUi';
 import { FlagComposer, FlagReceipt, PassageDetails, PassageText, ReaderPanel, ReaderServices, ReaderSettings, primaryButton, secondaryButton } from './components/ReaderPanels';
-import type { Appearance, Receipt } from './components/ReaderPanels';
+import type { Appearance } from './components/ReaderPanels';
 import TokenPrompt from './components/TokenPrompt';
+import useReaderFlags, { flagKey } from './hooks/useReaderFlags';
+import type { FlagTarget } from './hooks/useReaderFlags';
 import { useReaderSpeech } from './hooks/useReaderSpeech';
 import useReaderTranscript, { cachedReaderSnapshot, readerCacheKey } from './hooks/useReaderTranscript';
 import useWakeLock from './hooks/useWakeLock';
@@ -81,7 +83,7 @@ function ViewerSwitch({ label, checked, disabled, reason, onClick }: {
             onClick={onClick}>
             {label}
             <span aria-hidden="true" className={`flex h-[1.125rem] w-8 shrink-0 items-center rounded-full border px-0.5 ${checked
-                ? 'justify-end border-[var(--harmoni-primary)] bg-[var(--harmoni-primary)] text-[var(--harmoni-on-primary)]'
+                ? 'justify-end border-[var(--harmoni-boundary)] bg-[var(--harmoni-primary)] text-[var(--harmoni-on-primary)]'
                 : 'justify-start border-[var(--harmoni-boundary)] bg-[var(--harmoni-field)] text-[var(--harmoni-secondary)]'}`}>
                 <span className="size-3 shrink-0 rounded-full border border-current bg-current" />
             </span>
@@ -89,7 +91,7 @@ function ViewerSwitch({ label, checked, disabled, reason, onClick }: {
     );
 }
 
-const dockIconClass = `grid size-11 place-items-center rounded-lg border border-[var(--harmoni-boundary)] aria-expanded:border-[var(--harmoni-primary)] aria-expanded:bg-[var(--harmoni-primary)] aria-expanded:text-[var(--harmoni-on-primary)] ${focusRing}`;
+const dockIconClass = `grid size-11 place-items-center rounded-lg border border-[var(--harmoni-boundary)] aria-expanded:border-[var(--harmoni-boundary)] aria-expanded:ring-1 aria-expanded:ring-[var(--harmoni-boundary)] aria-expanded:bg-[var(--harmoni-primary)] aria-expanded:text-[var(--harmoni-on-primary)] ${focusRing}`;
 
 function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
     const [resolution, setResolution] = useState<Resolution | null>(null);
@@ -105,8 +107,9 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
     const [showOriginal, setShowOriginal] = useState(() => readPreference('showOriginal') === 'true');
     const [following, setFollowing] = useState(true);
     const [selected, setSelected] = useState<string | null>(null);
-    const [flag, setFlag] = useState<{ passage: Passage; editionId: string | null } | null>(null);
-    const [flagReceipts, setFlagReceipts] = useState<Record<string, Receipt>>({});
+    const [flag, setFlag] = useState<FlagTarget | null>(null);
+    const reports = useReaderFlags(!offline);
+    const pausedAt = useRef(0);
     const [seenCorrections, setSeenCorrections] = useState<Record<string, number>>({});
     const main = useRef<HTMLElement>(null);
     const english = useRef<HTMLDivElement>(null);
@@ -151,7 +154,8 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
         if (!current || current.service?.service_id !== service.service_id) return;
         const phase = service.state === 'interrupted' ? 'pending'
             : service.state === 'ended' ? 'ended' : current.phase;
-        updateResolution({ ...current, phase, service });
+        // Stream events can omit delivery provisioning. Do not infer readiness from a snapshot.
+        updateResolution({ ...current, phase, service: { ...current.service, ...service } });
     }, [updateResolution]);
 
     const transcript = useReaderTranscript({
@@ -316,6 +320,7 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
         trackScroll.current = new WeakMap();
         setSelected(null);
         setFlag(null);
+        setPanel(previous => previous === 'passage' || previous === 'flag' ? null : previous);
         setSeenCorrections(readTabValue<Record<string, number>>(`harmoni-corrections-seen:${serviceId}`) ?? {});
         setFollow(Boolean(resolutionRef.current?.phase === 'live'));
         if (english.current) moveScroll(english.current, 0);
@@ -329,11 +334,27 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
         }
         for (const pane of [english.current, indonesian.current]) {
             if (!pane) continue;
-            anchorScroll(pane, trackScroll.current.get(pane)?.anchor ?? null);
+            const saved = trackScroll.current.get(pane);
+            const initialAnchor = pane === indonesian.current && !saved ? paneAnchor(english.current) : null;
+            anchorScroll(pane, saved?.anchor ?? initialAnchor);
         }
     // Dismissal must not move a reading anchor held while the panel was open.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [transcript.passages, transcript.draft, showOriginal, size, isLive, followLive, anchorScroll]);
+    }, [transcript.passages, transcript.draft, reports.flags, showOriginal, size, isLive, followLive, anchorScroll]);
+
+    useLayoutEffect(() => {
+        if (typeof ResizeObserver === 'undefined') return;
+        const observer = new ResizeObserver(() => {
+            for (const pane of [english.current, indonesian.current]) {
+                if (!pane) continue;
+                if (!panel && isLive && followingRef.current) moveScroll(pane, pane.scrollHeight);
+                else anchorScroll(pane, trackScroll.current.get(pane)?.anchor ?? null);
+            }
+        });
+        if (english.current) observer.observe(english.current);
+        if (showOriginal && indonesian.current) observer.observe(indonesian.current);
+        return () => observer.disconnect();
+    }, [hasContent, panel, isLive, moveScroll, anchorScroll, showOriginal]);
 
     const handleScroll = (event: UIEvent<HTMLDivElement>) => {
         const pane = event.currentTarget;
@@ -342,8 +363,13 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
         const top = pane.scrollTop;
         trackScroll.current.set(pane, { anchor, top });
         if (stored?.scripted === top) return;
-        if (top < (stored?.top ?? 0) - 3) setFollow(false);
-        if (isLive && top > (stored?.top ?? 0) && pane.scrollHeight - top - pane.clientHeight < 20) setFollow(true);
+        // Compare with the live edge, not the size of one wheel or touch event.
+        const remaining = pane.scrollHeight - top - pane.clientHeight;
+        if (followingRef.current && top < (stored?.top ?? 0) && remaining > 1) {
+            pausedAt.current = transcript.passages.length;
+            setFollow(false);
+        }
+        if (isLive && top > (stored?.top ?? 0) && remaining <= 1) setFollow(true);
         if (!followingRef.current) anchorScroll(pane === english.current ? indonesian.current : english.current, anchor);
     };
 
@@ -398,6 +424,7 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
         const passage = earlier[0];
         if (!passage) return;
         savedReturn.current = { anchor: paneAnchor(english.current), top: english.current?.scrollTop ?? 0, following: followingRef.current };
+        if (followingRef.current) pausedAt.current = transcript.passages.length;
         setFollow(false);
         anchorScroll(english.current, { id: passage.passage_id, offset: 0 });
         anchorScroll(indonesian.current, { id: passage.passage_id, offset: 0 });
@@ -412,14 +439,6 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
         rememberService(undefined);
         void resolve({}, true);
     };
-    const checkFlag = async () => {
-        if (!flag || !serviceId) return false;
-        const checked = await resolveReader({ service_id: serviceId });
-        // The flag endpoint validates the revision the reader saw, even if a
-        // newer correction or edition landed while the receipt was in flight.
-        return checked.service?.service_id === serviceId && ['live', 'ended'].includes(checked.phase);
-    };
-
     const status: Status = resolution?.phase === 'auth' ? 'auth'
         : offline ? 'reconnecting'
         : resolution?.phase === 'waiting' ? 'standby'
@@ -428,11 +447,30 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
         : resolution?.phase === 'ended' ? 'ended' : 'connecting';
     const [statusLabel, heading, description] = screenText[status];
     const editionId = transcript.edition?.edition_id ?? null;
-    const receiptKey = (passage: Passage, edition: string | null) =>
-        `harmoni-flag-receipt-v2:${serviceId}:${edition ?? 'live'}:${passage.passage_id}:${passage.revision}`;
-    const receipt = currentPassage
-        ? flagReceipts[receiptKey(currentPassage, editionId)] ?? readTabValue<Receipt>(receiptKey(currentPassage, editionId))
-        : null;
+    const passageFlag = currentPassage && serviceId ? reports.lookup(flagKey(serviceId, currentPassage, editionId)) : null;
+    const composerKey = flag && flag.serviceId === serviceId && hasContent
+        ? flagKey(flag.serviceId, flag.passage, flag.editionId) : null;
+    const composerState = composerKey ? reports.lookup(composerKey) : null;
+    const modal = panel === 'flag' && Boolean(composerState);
+
+    // A late reply may update its own passage, never close another sheet.
+    useLayoutEffect(() => {
+        if (panel === 'flag' && composerState?.receipt) {
+            backToFlag.current = true;
+            setPanel('passage');
+            setFlag(null);
+        }
+    }, [panel, composerState?.receipt]);
+
+    const next = !offline && resolution?.phase === 'ended' && resolution.current_service?.state === 'live' &&
+        resolution.current_service.service_id !== serviceId ? resolution.current_service : null;
+    const joinedNext = next && resolution?.services.some(item => item.service_id === next.service_id);
+    const unread = Math.max(0, transcript.passages.length - pausedAt.current);
+    // The resolve response owns delivery state. Transcript snapshots do not confirm a sync.
+    const serviceDetails = resolution?.services.find(service => service.service_id === serviceId) ?? selectedService;
+    const delivery = serviceDetails?.email_delivery;
+    const canSubscribe = !editionId && (delivery === 'pending' || delivery === 'ready');
+    const previousSubscription = Boolean(!isLive && serviceId && readPreference(`harmoni-pdf-subscription:${serviceId}`));
     const lastReceived = transcript.lastReceived === null ? null : new Date(transcript.lastReceived);
     const listenReason = !speech.available ? 'Read-aloud is unavailable on this device.'
         : !isLive || offline ? 'Read-aloud is available during a connected live service.' : null;
@@ -446,7 +484,7 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
         <main ref={main} onClick={() => { if (isLive) void requestWakeLock(); }}
             onKeyDown={event => { if (event.key === 'Escape' && panel) closePanel(); }}
             className="grid h-[var(--reader-viewport,100dvh)] grid-rows-[auto_minmax(0,1fr)_auto] bg-[var(--harmoni-canvas)] text-[var(--harmoni-text)]">
-            <header className="bg-[var(--harmoni-masthead)] px-[max(0.75rem,env(safe-area-inset-left))] pt-[env(safe-area-inset-top)] text-[var(--harmoni-on-masthead)]">
+            <header inert={modal} className="bg-[var(--harmoni-masthead)] px-[max(0.75rem,env(safe-area-inset-left))] pt-[env(safe-area-inset-top)] text-[var(--harmoni-on-masthead)]">
                 <div className="mx-auto flex min-h-11 max-w-6xl items-center gap-2 py-1 sm:gap-4">
                     <HarmoniBrand masthead />
                     <span title={headerLabel} className="min-w-0 flex-1 truncate text-xs font-medium sm:text-sm">{headerLabel}</span>
@@ -465,7 +503,7 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
                         {error && pin.current && <button className={`${secondaryButton} m-3`} type="button" onClick={openLatest}>Open latest available service</button>}
                     </div>
                 ) : hasContent ? (
-                    <div className={`mx-auto grid h-full max-w-6xl grid-cols-1 ${showSource ? 'grid-rows-[minmax(0,3fr)_minmax(0,2fr)] lg:grid-cols-2 lg:grid-rows-1' : 'max-w-3xl'}`}>
+                    <div inert={modal} className={`mx-auto grid h-full max-w-6xl grid-cols-1 ${showSource ? 'grid-rows-[minmax(0,3fr)_minmax(0,2fr)] lg:grid-cols-2 lg:grid-rows-1' : 'max-w-3xl'}`}>
                         <div ref={english} role="region" aria-label="English caption transcript" onScroll={handleScroll}
                             className="relative min-h-0 overflow-y-auto overscroll-contain bg-[var(--harmoni-surface)] px-4 pb-20 pt-2 [overflow-anchor:none] sm:px-8">
                             {showSource && <p className="mb-1 text-xs font-semibold text-[var(--harmoni-secondary)]">English translation</p>}
@@ -480,8 +518,9 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
                                     <p className="mt-2 text-sm text-[var(--harmoni-secondary)]">{description}</p>
                                 </div>
                             )}
-                            {transcript.passages.map(passage => (
-                                <div key={passage.passage_id}>
+                            {transcript.passages.map(passage => {
+                                const report = serviceId && reports.flags[flagKey(serviceId, passage, editionId)];
+                                return <div key={passage.passage_id}>
                                     {passage.gap && <p className="my-3 border-y border-[var(--harmoni-divider)] py-1 text-center text-xs text-[var(--harmoni-secondary)]">Captions skipped some audio</p>}
                                     {passage.en && (
                                         <p data-passage={passage.passage_id} lang="en" className={`mb-3 ${textClass}`}>
@@ -497,8 +536,15 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
                                             ) : <PassageText passage={passage} before={transcript.previous[passage.passage_id]} language="en" />}
                                         </p>
                                     )}
-                                </div>
-                            ))}
+                                    {report && (
+                                        <p role="status" className="mb-2 flex items-center gap-1 text-xs font-semibold text-[var(--harmoni-secondary)]">
+                                            <Icon name="flag" className="size-3.5" />
+                                            {report.receipt ? 'Reported privately' : report.sending ? 'Sending flag…'
+                                                : report.refused ? 'Report unavailable' : 'Flag unconfirmed · Open passage to retry'}
+                                        </p>
+                                    )}
+                                </div>;
+                            })}
                             {transcript.draft.en && <p lang="en" className={`mb-3 text-[var(--harmoni-secondary)] ${textClass}`}>{transcript.draft.en}</p>}
                             {transcript.storagePending && <p className="text-xs text-[var(--harmoni-caution)]">Recent captions are waiting to be saved.</p>}
                             {(offline || status === 'reconnecting') && lastReceived && (
@@ -507,7 +553,11 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
                             {!isLive && selectedService && transcript.passages.length > 0 && (
                                 <div className="mt-5 border-t border-[var(--harmoni-divider)] pt-3">
                                     <p className="mb-2 text-sm font-semibold">{selectedService.name} · {serviceDate(selectedService)}</p>
-                                    <button className={secondaryButton} type="button" onClick={() => setPanel('services')}>Bilingual PDF and email delivery</button>
+                                    {(editionId || canSubscribe || previousSubscription) && (
+                                        <button className={secondaryButton} type="button" onClick={() => setPanel('services')}>
+                                            {editionId ? 'Bilingual PDF' : canSubscribe ? 'Bilingual PDF and email delivery' : 'Manage email request'}
+                                        </button>
+                                    )}
                                 </div>
                             )}
                         </div>
@@ -535,21 +585,6 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
                     </div>
                 )}
 
-                {!panel && hasContent && (
-                    <div className="pointer-events-none absolute inset-x-3 bottom-2 z-10 flex flex-wrap justify-center gap-2">
-                        {earlier.length > 0 && (
-                            <button className={`${secondaryButton} pointer-events-auto bg-[var(--harmoni-field)] shadow`} type="button" onClick={event => openEarlier(event.currentTarget)}>
-                                Earlier correction{earlier.length > 1 ? ` · ${earlier.length}` : ''}
-                            </button>
-                        )}
-                        {!following && isLive && (
-                            <button className={`${primaryButton} pointer-events-auto inline-flex items-center gap-2 shadow`} type="button" onClick={followLive}>
-                                Jump to live <Icon name="arrowDown" className="size-4" />
-                            </button>
-                        )}
-                    </div>
-                )}
-
                 {panel === 'settings' && (
                     <ReaderPanel id="reader-settings" title="Settings" onClose={closePanel}>
                         <ReaderSettings size={size} setSize={setSize} theme={theme} setTheme={setTheme} voices={speech.voices}
@@ -559,37 +594,74 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
                 )}
                 {panel === 'services' && (
                     <ReaderPanel id="reader-services" title="Your services" onClose={closePanel}>
-                        <ReaderServices service={hasContent ? selectedService : null} services={resolution?.services ?? []}
+                        <ReaderServices service={hasContent ? serviceDetails : null} services={resolution?.services ?? []}
                             current={resolution?.current_service ?? null} editionId={editionId} busy={busy} error={error}
                             onOpen={service => void openService(service)} onJoin={service => void openService(service, true)} />
                     </ReaderPanel>
                 )}
                 {panel === 'passage' && currentPassage && (
                     <ReaderPanel id="reader-passage" title="Selected passage" onClose={closePanel}
-                        titleAction={<button ref={flagTrigger} type="button" aria-label="Flag this passage" title="Flag this passage"
+                        titleAction={<button ref={flagTrigger} type="button" title={passageFlag?.receipt ? 'Flag received' : 'Flag this passage'}
                             className={`relative grid size-[22px] shrink-0 place-items-center rounded after:absolute after:-inset-[11px] after:content-[''] ${focusRing}`}
-                            onClick={() => { setFlag({ passage: currentPassage, editionId }); setPanel('flag'); }}>
+                            aria-disabled={Boolean(passageFlag?.receipt)}
+                            aria-label={passageFlag?.receipt ? 'Flag received for this passage' : 'Flag this passage'}
+                            onClick={() => {
+                                if (!serviceId || passageFlag?.receipt) return;
+                                reports.reopen(flagKey(serviceId, currentPassage, editionId));
+                                setFlag({ serviceId, passage: currentPassage, editionId });
+                                setPanel('flag');
+                            }}>
                             <Icon name="flag" className="size-3.5" />
                         </button>}>
                         <PassageDetails passage={currentPassage} before={transcript.previous[currentPassage.passage_id]} />
-                        {receipt && selectedService && <FlagReceipt receipt={receipt} passage={currentPassage} service={selectedService} />}
+                        {passageFlag?.receipt && selectedService && <FlagReceipt receipt={passageFlag.receipt} passage={currentPassage} service={selectedService} />}
+                        {passageFlag?.sending && <p className="mt-2 text-sm" role="status">Sending flag… You can continue reading.</p>}
+                        {passageFlag?.error && (
+                            <p role="alert" className="mt-2 text-sm text-[var(--harmoni-caution)]">
+                                {passageFlag.error} {!passageFlag.refused && 'Open the flag to retry.'}
+                            </p>
+                        )}
                         {savedReturn.current && <button className={`${secondaryButton} mt-3`} type="button" onClick={closePanel}>Back to reading</button>}
                     </ReaderPanel>
                 )}
-                {panel === 'flag' && flag && selectedService && (
-                    <ReaderPanel id="reader-flag" title="Flag passage" onClose={closePanel} modal>
-                        <FlagComposer key={`${flag.passage.passage_id}:${flag.passage.revision}:${flag.editionId}`} service={selectedService} passage={flag.passage}
-                            editionId={flag.editionId} online={!offline} recheck={checkFlag} onCancel={closePanel}
-                            onReceipt={value => {
-                                const key = receiptKey(flag.passage, flag.editionId);
-                                saveTabValue(key, value);
-                                setFlagReceipts(previous => ({ ...previous, [key]: value }));
-                                closePanel();
-                            }} />
-                    </ReaderPanel>
+                {modal && flag && selectedService && composerState && (
+                    <>
+                        <div className="absolute inset-0 z-10 bg-black/30" aria-hidden="true" />
+                        <ReaderPanel id="reader-flag" title="Flag passage" onClose={closePanel} modal>
+                            <FlagComposer key={composerKey} service={selectedService} passage={flag.passage}
+                                state={composerState} onCancel={closePanel}
+                                onSend={language => void reports.send(flag, language)} />
+                        </ReaderPanel>
+                    </>
                 )}
             </div>
-            <footer className="border-t border-[var(--harmoni-divider)] bg-[var(--harmoni-field)] pb-[max(0.25rem,env(safe-area-inset-bottom))] pt-1">
+            <footer inert={modal} className="border-t border-[var(--harmoni-divider)] bg-[var(--harmoni-field)] pb-[max(0.25rem,env(safe-area-inset-bottom))] pt-1">
+                {!panel && hasContent && (earlier.length > 0 || (!following && isLive) || next) && (
+                    <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-center gap-2 px-2 pb-1 text-sm">
+                        {earlier.length > 0 && (
+                            <button className={secondaryButton} type="button" onClick={event => openEarlier(event.currentTarget)}>
+                                Earlier correction{earlier.length > 1 ? ` · ${earlier.length}` : ''}
+                            </button>
+                        )}
+                        {!following && isLive && (
+                            <>
+                                <span>{unread ? `${unread} new passage${unread === 1 ? '' : 's'}` : 'Reading earlier passages'}</span>
+                                <button className={`${primaryButton} inline-flex items-center gap-2`} type="button" onClick={followLive}>
+                                    Jump to live <Icon name="arrowDown" className="size-4" />
+                                </button>
+                            </>
+                        )}
+                        {next && (
+                            <>
+                                <span role="status">{next.name} is live</span>
+                                <button className={secondaryButton} type="button" disabled={busy} onClick={() => void openService(next, !joinedNext)}>
+                                    {joinedNext ? 'Open' : 'Join'} {next.name}
+                                </button>
+                                {error && <p role="alert" className="text-[var(--harmoni-fault)]">{error}</p>}
+                            </>
+                        )}
+                    </div>
+                )}
                 <div role="group" aria-label="Reading controls" className="mx-auto grid w-fit grid-cols-[minmax(0,auto)_minmax(0,auto)_44px_44px] gap-1 px-2 sm:gap-2">
                     <ViewerSwitch label="Listen" checked={speech.enabled && !listenReason} disabled={Boolean(listenReason)} reason={listenReason ?? undefined} onClick={speech.toggle} />
                     <ViewerSwitch label="Original" checked={showSource} disabled={!canShowSource} reason={!canShowSource ? 'Original Indonesian is available with a service transcript.' : undefined} onClick={() => setShowOriginal(value => !value)} />

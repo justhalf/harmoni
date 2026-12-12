@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNod
 import AudioVisualizer from './components/AudioVisualizer';
 import Confirmation from './components/Confirmation';
 import LiveTranscription, { type BroadcastEvent, type CaptionState, type Passage } from './components/LiveTranscription';
-import RecordingDetails, { recordingLabel, type Recording } from './components/RecordingDetails';
+import RecordingDetails, { recordingLabel, recordingTone, needsRecovery, recoveryGuide, type Recording } from './components/RecordingDetails';
 import RehearsalDesk from './components/RehearsalDesk';
 import VerifierAccess from './components/VerifierAccess';
 import { ACTION, FIELD, FOCUS, PANEL, PRIMARY, SINGAPORE, formatSingaporeTime, json, operationId, type Appearance, type RequestAdmin, type Service } from './serviceDesk';
@@ -43,6 +43,14 @@ interface HostStatus {
     interim?: { id?: string; en?: string } | null;
     recording?: Recording | null;
     recordings?: Recording[];
+    recording_outcomes?: Recording[];
+    rehearsal_active?: boolean;
+    provider?: {
+        last_audio_sent_at?: number | null;
+        last_caption_at?: number | null;
+        audio_backlog_seconds?: number | null;
+        delayed?: boolean;
+    } | null;
     handoff?: { text: string; eligibility: string; audio: string };
     active_clients?: number;
     active_admins?: number;
@@ -51,22 +59,41 @@ interface HostStatus {
     storage_pending?: boolean;
 }
 interface Health extends BroadcastEvent { audio_live?: boolean }
-interface SessionCommand { active: boolean; service_id?: string; run_id?: string; expected_sequence?: number; session_name?: string; action_id: string }
+interface SessionCommand {
+    active: boolean;
+    service_id?: string;
+    run_id?: string;
+    expected_sequence?: number;
+    session_name?: string;
+    action_id: string;
+    expected_input?: number | string | null;
+    allow_end_rehearsal?: boolean;
+}
+interface StartReview {
+    kind: 'start';
+    name: string;
+    source: string;
+    input: number | string;
+    rehearsal: boolean;
+    runId?: string;
+}
 type Desk = 'live' | 'rehearsal' | 'audience' | 'verifiers';
-type ConfirmationState = { kind: 'end'; command: SessionCommand; name: string } | { kind: 'passphrase'; value: string } | { kind: 'device'; value: string; name: string };
+type ConfirmationState = StartReview | { kind: 'end'; command: SessionCommand; name: string } | { kind: 'passphrase'; value: string } | { kind: 'device'; value: string; name: string };
 
 const isStatus = (value: unknown): value is HostStatus => typeof value === 'object' && value !== null
     && 'run_id' in value && typeof value.run_id === 'string' && 'sequence' in value && typeof value.sequence === 'number';
 const today = () => new Intl.DateTimeFormat('sv-SE', { timeZone: SINGAPORE }).format(new Date());
 const humanDay = (day: string) => new Intl.DateTimeFormat('en-SG', { timeZone: SINGAPORE, dateStyle: 'full' }).format(new Date(`${day}T00:00:00+08:00`));
-const initialDesk = (): Desk => new URL(window.location.href).searchParams.get('desk') === 'verifiers' ? 'verifiers' : 'live';
+function initialDesk(): Desk {
+    const desk = new URL(window.location.href).searchParams.get('desk');
+    return desk === 'verifiers' || desk === 'audience' || desk === 'rehearsal' ? desk : 'live';
+}
 
-function Masthead({ children }: { children?: ReactNode }) {
+function Masthead() {
     return <header className="bg-harmoni-masthead text-harmoni-on-masthead">
         <div className="mx-auto flex min-h-12 max-w-[90rem] items-center gap-2 px-3 sm:gap-3 sm:px-5 lg:px-6">
             <img src={brand} alt="Harmoni" width="107" height="24" className="h-6 w-auto shrink-0" />
             <span className="shrink-0 border-l border-current/30 pl-2 text-xs font-semibold sm:pl-3 sm:text-sm">Service desk</span>
-            {children}
         </div>
     </header>;
 }
@@ -75,13 +102,12 @@ function WorkspaceButton({ children, current, inSession = false, onClick }: {
     children: ReactNode; current: boolean; inSession?: boolean; onClick: () => void;
 }) {
     const style = inSession
-        ? 'border-harmoni-primary bg-harmoni-primary text-harmoni-on-primary'
+        ? 'border-harmoni-border bg-harmoni-primary text-harmoni-on-primary'
         : current ? 'border-harmoni-border bg-harmoni-surface' : 'border-transparent hover:bg-harmoni-surface';
     return <button type="button" aria-current={current ? 'page' : undefined} data-in-session={inSession}
         className={`${WORKSPACE_ACTION} ${style}`} onClick={onClick}>
-        <span>{children}</span>
-        {inSession ? <span className="shrink-0 rounded border border-current px-1.5 py-0.5 text-xs">In session</span>
-            : current && <span aria-hidden="true">✓</span>}
+        <span>{current && <span aria-hidden="true">✓ </span>}{children}</span>
+        {inSession && <span className="shrink-0 rounded border border-current px-1.5 py-0.5 text-xs">In session</span>}
     </button>;
 }
 
@@ -129,6 +155,8 @@ export default function AdminApp() {
     const [desk, setDesk] = useState<Desk>(initialDesk);
     const [rehearsalActive, setRehearsalActive] = useState(false);
     const [more, setMore] = useState(false);
+    const [showAudio, setShowAudio] = useState(false);
+    const compactMeter = useRef<HTMLMeterElement>(null);
     const morePanel = useRef<HTMLDivElement>(null);
     const moreTrigger = useRef<HTMLButtonElement>(null);
     const contentHeading = useRef<HTMLDivElement>(null);
@@ -154,6 +182,8 @@ export default function AdminApp() {
     const [playing, setPlaying] = useState(false);
     const audioRef = useRef<HTMLAudioElement>(null);
     const [activePassphrase, setActivePassphrase] = useState('');
+    const [passphraseState, setPassphraseState] = useState<'checking' | 'current' | 'unavailable'>('checking');
+    const [lastVerified, setLastVerified] = useState<number>();
     const [passphraseEdit, setPassphraseEdit] = useState<string | null>(null);
     const draftPassphrase = passphraseEdit ?? activePassphrase;
     const passphraseRequest = useRef(0);
@@ -176,10 +206,13 @@ export default function AdminApp() {
         setReachable(null);
         setServices([]);
         setDesk(initialDesk());
+        setShowAudio(false);
         setRehearsalActive(false);
         setMore(false);
         setConfirmation(null);
         setActivePassphrase('');
+        setPassphraseState('checking');
+        setLastVerified(undefined);
         setPassphraseEdit(null);
         passphraseRequest.current++;
         setLoginError(error);
@@ -303,27 +336,53 @@ export default function AdminApp() {
         finally { setDevicesPending(false); }
     }, [requestAdmin]);
 
+    const confirmPassphrase = useCallback((value: string) => {
+        setActivePassphrase(value);
+        setLastVerified(Date.now());
+        setPassphraseState('current');
+    }, []);
+
     const loadPassphrase = useCallback(async (): Promise<string | null> => {
         const request = ++passphraseRequest.current;
+        setPassphraseState('checking');
+        setShareStatus('');
         try {
             const response = await requestAdmin('/api/admin/token');
-            if (!response.ok) return null;
+            if (!response.ok) throw new Error();
             const data = await response.json();
-            if (request !== passphraseRequest.current || typeof data.active_token !== 'string') return null;
-            setActivePassphrase(data.active_token);
+            if (request !== passphraseRequest.current) return null;
+            if (typeof data.active_token !== 'string' || !data.active_token) throw new Error();
+            confirmPassphrase(data.active_token);
             return data.active_token;
-        } catch { return null; }
-    }, [requestAdmin]);
+        } catch {
+            if (request === passphraseRequest.current) {
+                setActivePassphrase('');
+                setPassphraseState('unavailable');
+            }
+            return null;
+        }
+    }, [confirmPassphrase, requestAdmin]);
 
     const signedIn = Boolean(token);
     useEffect(() => {
         if (!signedIn) return;
         void reconcile();
         void loadDevices();
-        void loadPassphrase();
         const polling = window.setInterval(() => void reconcile(), 2500);
         return () => window.clearInterval(polling);
-    }, [signedIn, reconcile, loadDevices, loadPassphrase]);
+    }, [signedIn, reconcile, loadDevices]);
+
+    useEffect(() => {
+        if (!signedIn || desk !== 'audience') return;
+        void loadPassphrase();
+    }, [signedIn, desk, loadPassphrase]);
+
+    useEffect(() => {
+        if (!signedIn || desk !== 'audience' || saving) return;
+        const check = () => { if (document.visibilityState === 'visible') void loadPassphrase(); };
+        document.addEventListener('visibilitychange', check);
+        return () => document.removeEventListener('visibilitychange', check);
+    }, [signedIn, desk, saving, loadPassphrase]);
 
     useEffect(() => {
         if (!more) return;
@@ -378,32 +437,54 @@ export default function AdminApp() {
     const currentDeviceName = input === -1 ? 'Disabled' : sample || devices.find(device => device.index === input)?.name
         || status?.input?.name || (input === 'default' ? 'System default input' : 'Current input (unlisted)');
     const unlisted = typeof input === 'number' && input >= 0 && !devices.some(device => device.index === input);
-    const arrived = status?.audio_live ?? (status?.input?.last_frame_at ? Date.now() / 1000 - status.input.last_frame_at < 5 : health.audio_live ?? false);
+    const age = (stamp?: number | null) => stamp ? Math.max(0, (status?.observed_at ?? Date.now() / 1000) - stamp) : null;
+    const ageLabel = (stamp?: number | null) => {
+        const seconds = age(stamp);
+        return !reachable ? 'Unavailable' : seconds === null ? 'Waiting' : seconds < 60 ? `${seconds.toFixed(1)} s ago` : formatSingaporeTime(stamp);
+    };
+    const arrived = status?.audio_live ?? (status?.input?.last_frame_at ? (age(status.input.last_frame_at) ?? Infinity) < 5 : health.audio_live ?? false);
     const signal = status?.input?.signal === 'moving' || status?.input?.signal === true;
     const inputStatus = !reachable ? 'Audio status unavailable' : input === -1 ? 'Input disabled'
         : signal ? 'Signal moving' : status?.input?.signal === 'quiet' ? 'No signal'
             : status?.input?.signal === 'unavailable' ? 'Input unavailable' : arrived ? 'Audio arriving' : 'No recent audio';
-    const records = status?.recordings?.filter(recording => recording.service_id === status.service?.service_id) ?? [];
-    const record = status?.recording ?? null;
+    const inputColor = !reachable || input === -1 || status?.input?.signal === 'unavailable'
+        ? 'text-harmoni-fault' : signal ? 'text-harmoni-live' : 'text-harmoni-caution';
+    const outcomes = status?.recording_outcomes?.length ? status.recording_outcomes : status?.recording ? [status.recording] : [];
+    const recordingName = (record: Recording) => record.service_name ??
+        latestServices.find(service => service.service_id === record.service_id)?.name ?? activeName;
+    const record = outcomes.find(item => item.service_id === status?.service?.service_id) ?? status?.recording;
+    const faults = outcomes.filter(needsRecovery).sort((a, b) => Number(b.state === 'failed') - Number(a.state === 'failed'));
+    const delayed = active && status?.provider?.delayed;
+    const provider = status?.provider;
     const listeners = status?.active_clients ?? health.active_clients ?? 0;
     const admins = status?.active_admins ?? health.active_admins ?? 0;
     const statusLabel = reachable === null ? 'Checking server' : !reachable ? 'Server offline'
         : status?.service?.state === 'ending' ? 'Finishing captions'
             : status?.service?.state === 'interrupted' ? 'Session interrupted'
-                : captionState === 'live' && status?.passages?.length === 0 ? 'Waiting for speech' : SERVICE_STATUS[captionState];
+                : delayed && captionState === 'live' ? 'Translation delayed'
+                    : captionState === 'live' && status?.passages?.length === 0 ? 'Waiting for speech' : SERVICE_STATUS[captionState];
     const startProblem = reachable === false ? 'Reconnect to the host before starting captions.' : input === -1 ? 'Select an audio input before starting captions.'
         : !selectedName ? 'Enter a name for the custom service.' : devicesPending ? 'Checking audio input…' : '';
-    const statusColor = reachable === false ? 'text-harmoni-fault' : captionState === 'live' ? 'text-harmoni-live' : active ? 'text-harmoni-caution' : 'text-harmoni-muted';
+    const statusColor = reachable === false ? 'text-harmoni-fault' : !delayed && captionState === 'live' ? 'text-harmoni-live' : active ? 'text-harmoni-caution' : 'text-harmoni-muted';
 
     const changeDesk = (next: Desk) => {
         const url = new URL(window.location.href);
-        if (next === 'verifiers') url.searchParams.set('desk', 'verifiers');
+        if (next !== 'live') url.searchParams.set('desk', next);
         else url.searchParams.delete('desk');
         window.history.replaceState(window.history.state, '', url);
         setDesk(next);
         setMore(false);
+        setShowAudio(false);
         if (next !== 'rehearsal') setRehearsalActive(false);
-        if (next === 'audience') void loadPassphrase();
+        if (next === 'audience') {
+            setPassphraseState('checking');
+            if (next === desk && !saving) void loadPassphrase();
+        } else if (desk === 'audience' && !saving) {
+            passphraseRequest.current++;
+            setActivePassphrase('');
+            setPassphraseState('checking');
+            setShareStatus('');
+        }
         if (next !== 'live') audioRef.current?.pause();
         requestAnimationFrame(() => {
             if (next === 'live') moreTrigger.current?.focus();
@@ -458,8 +539,19 @@ export default function AdminApp() {
         }
     };
 
-    const requestStart = async () => {
-        if (commandPending || !reachable || startProblem) return;
+    const requestStart = async (review?: StartReview) => {
+        const rehearsal = rehearsalActive || Boolean(status?.rehearsal_active);
+        if (review && (active || !reachable || startProblem || review.runId !== status?.run_id || review.name !== selectedName
+            || review.input !== input || (rehearsal && !review.rehearsal))) {
+            setCommandError('The service or audio input changed. Check the current settings before starting.');
+            return;
+        }
+        if (commandPending || !reachable || startProblem || active) return;
+        if (!review && (sample || rehearsal)) {
+            setConfirmation({ kind: 'start', name: selectedName, source: currentDeviceName,
+                input, rehearsal, runId: status?.run_id });
+            return;
+        }
         setCommandPending(true);
         setCommandError('');
         try {
@@ -469,10 +561,16 @@ export default function AdminApp() {
                 setCommandError('The host or service changed. Review the confirmed status before starting.');
                 return;
             }
+            if ((updated?.input && 'index' in updated.input && (updated.input.index ?? 'default') !== input)
+                || (updated?.rehearsal_active && !review?.rehearsal)) {
+                setCommandError('The production source or rehearsal changed. Check the current settings before starting.');
+                return;
+            }
             const before = updated ?? status;
             const previous = lastCommand.current;
             const action = previous?.active && previous.service_id === service?.service_id && previous.expected_sequence === before?.sequence ? previous.action_id : operationId();
             await runCommand({ active: true, service_id: service?.service_id, run_id: before?.run_id,
+                expected_input: input === 'default' ? null : input, allow_end_rehearsal: review?.rehearsal ?? false,
                 expected_sequence: before?.sequence, session_name: status ? undefined : `${serviceDay}-${selectedName}`, action_id: action });
         } catch {
             setCommandError('The session could not be prepared. Check the confirmed status and try again.');
@@ -519,30 +617,42 @@ export default function AdminApp() {
     };
 
     const applyPassphrase = async (value: string) => {
-        passphraseRequest.current++;
+        const request = ++passphraseRequest.current;
         setSaving(true);
         setShareStatus('');
         try {
             const response = await requestAdmin('/api/admin/token', json({ new_token: value }));
+            if (request !== passphraseRequest.current) return;
             if (!response.ok) throw new Error();
-            passphraseRequest.current++;
-            setActivePassphrase(value);
+            confirmPassphrase(value);
             setPassphraseEdit(null);
             setShareStatus('Passphrase updated.');
         } catch {
-            if (await loadPassphrase() === value) {
+            if (request !== passphraseRequest.current) return;
+            const current = await loadPassphrase();
+            if (current === value) {
                 setPassphraseEdit(null);
                 setShareStatus('Passphrase updated.');
-            } else {
-                setShareStatus('The passphrase change could not be confirmed. The last confirmed passphrase is shown.');
+            } else if (current) {
+                setShareStatus('The change was not applied. The current passphrase is shown.');
             }
-        }
-        finally { setSaving(false); }
+        } finally { setSaving(false); }
     };
 
     const copy = async (value: string, label: string) => {
-        try { await navigator.clipboard.writeText(value); setShareStatus(`${label} copied.`); }
-        catch { setShareStatus(`Select the ${label.toLowerCase()} to copy it manually.`); }
+        const request = passphraseRequest.current;
+        try {
+            await navigator.clipboard.writeText(value);
+            if (request === passphraseRequest.current) setShareStatus(`${label} copied.`);
+        } catch {
+            if (request === passphraseRequest.current) setShareStatus(`Select the ${label.toLowerCase()} to copy it manually.`);
+        }
+    };
+
+    const copyPassphrase = async () => {
+        // Another operator may have changed the passphrase since the desk opened.
+        const confirmed = await loadPassphrase();
+        if (confirmed) await copy(confirmed, 'Passphrase');
     };
 
     const handleCaptionEvent = (payload: BroadcastEvent) => {
@@ -566,22 +676,20 @@ export default function AdminApp() {
     </div>;
 
     return <div className="min-h-[100dvh] bg-harmoni-shell text-harmoni-ivory">
-        <Masthead><span className="min-w-0 truncate text-xs opacity-90 sm:text-sm">{desk === 'rehearsal' && rehearsalActive
-            ? 'Private rehearsal · In session' : active ? `${activeName} · ${statusLabel}` : statusLabel}</span></Masthead>
+        <Masthead />
         <main className="mx-auto max-w-[90rem] space-y-3 px-3 py-3 sm:px-5 lg:px-6">
-            <div className={`${PANEL} flex flex-wrap items-end justify-between gap-2`}>
-                <div className="flex min-w-0 flex-wrap items-end gap-2 sm:gap-3">
+            <div className={`${PANEL} flex flex-wrap items-end justify-between gap-2 ${active ? 'active-service-controls' : ''}`}>
+                <div className={`flex min-w-0 gap-2 sm:gap-3 ${active ? 'flex-1 items-center justify-between' : 'flex-wrap items-end'}`}>
                     {!active ? <>
                         <label className="grid gap-1 text-xs font-semibold">Service<select aria-label="Service" value={sessionSelection} className={FIELD} onChange={event => setSessionSelection(event.target.value)} disabled={commandPending || !reachable}>
                             <option value="KU1">KU 1</option><option value="KU2">KU 2</option><option value="Custom">Custom service</option>
                         </select></label>
-                        {sessionSelection === 'Custom' && <label className="grid min-w-0 gap-1 text-xs font-semibold">Service name<input value={customName} className={FIELD} onChange={event => setCustomName(event.target.value)} maxLength={120} disabled={commandPending || !reachable} /></label>}
+                        {sessionSelection === 'Custom' && <label className="grid min-w-0 gap-1 text-xs font-semibold">Service name<input value={customName} className={FIELD} onChange={event => setCustomName(event.target.value)} maxLength={100} disabled={commandPending || !reachable} /></label>}
                     </> : <div className="min-w-0 py-1">
-                        <h1 className="break-words text-xl font-bold">{activeName}</h1>
-                        <p className={`text-xs font-semibold ${record ? 'text-harmoni-live' : 'text-harmoni-muted'}`}><span aria-hidden="true">{record ? '● ' : '○ '}</span>{record ? recordingLabel(record.state) : 'Recording status pending'}</p>
+                        <h1 title={activeName} className="line-clamp-2 break-words text-lg font-bold sm:text-xl">{activeName}</h1>
                     </div>}
                     <button type="button" onClick={active ? requestEnd : () => void requestStart()} disabled={!reachable || commandPending || (status?.service?.state === 'ending' && !retryEnd) || (!active && Boolean(startProblem))}
-                        aria-describedby={!active && startProblem ? 'start-problem' : undefined} className={active ? `${ACTION} border-harmoni-fault text-harmoni-fault` : PRIMARY}>
+                        aria-describedby={!active && startProblem ? 'start-problem' : undefined} className={active ? `${ACTION} shrink-0 text-harmoni-fault` : PRIMARY}>
                         {retryEnd && !commandPending ? 'Retry finalizing' : commandPending || status?.service?.state === 'ending' ? 'Confirming…' : active ? 'End session' : 'Start session'}
                     </button>
                 </div>
@@ -605,30 +713,54 @@ export default function AdminApp() {
                         </div>
                     </nav>}
                 </div>
-                <div className="flex w-full flex-wrap gap-x-4 gap-y-1 text-xs">
-                    <p role="status" className={`font-semibold ${statusColor}`}><span aria-hidden="true">{captionState === 'live' && reachable ? '● ' : reachable === false ? '! ' : '○ '}</span>{statusLabel}</p>
-                    <p className="text-harmoni-muted">{humanDay(serviceDay)} · Singapore</p>
+                <div className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                    <p role="status" className={`font-semibold ${statusColor}`}><span aria-hidden="true">{captionState === 'live' && reachable && !delayed ? '● ' : reachable === false || delayed ? '! ' : '○ '}</span>{statusLabel}</p>
+                    {active && <p className={`font-semibold ${recordingTone(reachable ? record?.state : undefined)}`}>
+                        <span aria-hidden="true">{!reachable || !record || record.state === 'pending' ? '○ ' : needsRecovery(record) ? '! ' : '● '}</span>
+                        {!reachable ? 'Recording unknown' : record ? recordingLabel(record.state, record.problem) : 'Recording status pending'}
+                    </p>}
+                    <p className={`text-harmoni-muted ${active ? 'hidden sm:block' : ''}`}>{humanDay(serviceDay)} · Singapore</p>
                     {!active && startProblem && <p id="start-problem" className="text-harmoni-caution">{startProblem}</p>}
                     {!active && status?.service?.state === 'ended' && <p className="text-harmoni-muted">{status.service.name} ended. Hosting continues. Finish or stop hosting from the booth Control Panel.</p>}
                 </div>
+                {active && <div className="flex w-full flex-wrap items-center gap-2 border-t border-harmoni-divider pt-1 text-xs">
+                    <div className="min-w-0 flex-1">
+                        <p className={`line-clamp-2 break-words font-semibold ${sample ? 'text-harmoni-caution' : inputColor}`}>
+                            {sample ? `Test file · ${sample}` : 'Mixer input'} · {inputStatus}
+                        </p>
+                        <meter ref={compactMeter} className="block h-3 w-full" min={0} max={1} aria-label="Production input level" />
+                    </div>
+                    {desk === 'live' && <button type="button" className={`${ACTION} min-[700px]:hidden`} aria-controls="audio-details"
+                        aria-expanded={showAudio} onClick={() => {
+                            if (showAudio) audioRef.current?.pause();
+                            setShowAudio(!showAudio);
+                            if (!showAudio) requestAnimationFrame(() => document.getElementById('audio-details')?.scrollIntoView?.({ block: 'start' }));
+                        }}>{showAudio ? 'Hide details' : 'Audio details'}</button>}
+                </div>}
                 {commandError && <p role="alert" className="w-full text-sm text-harmoni-fault">{commandError}</p>}
             </div>
+            {faults.length > 0 && <div role="alert" className={`${PANEL} space-y-1 text-sm`}>
+                {faults.map(fault => <p className="break-words" key={fault.service_id}>
+                    <strong className={recordingTone(fault.state)}>{!reachable && 'Last seen · '}{recordingName(fault)} · {recordingLabel(fault.state, fault.problem)}. </strong>
+                    {recoveryGuide(fault)}
+                </p>)}
+            </div>}
             <div hidden={desk !== 'live'} aria-label="Live service" role="region" className={WORKSPACE_EDGE} data-in-session={active}>
                 <div className="grid items-start gap-3 min-[700px]:grid-cols-[minmax(0,2fr)_minmax(14rem,1fr)]">
                     <LiveTranscription token={token} onAccessExpired={refresh} onEvent={handleCaptionEvent} visible={desk === 'live'} appearance={appearance} onAppearanceChange={updateAppearance}
                         snapshot={status ? { serviceId: status.service?.service_id, serviceName: status.service?.name, passages: status.passages, interim: status.interim, degraded: status.storage_pending || reachable === false } : undefined} />
-                    <aside className="grid min-w-0 gap-3">
+                    <aside id="audio-details" className={`min-w-0 gap-3 min-[700px]:order-none min-[700px]:grid ${!active ? 'grid' : showAudio ? 'order-first grid' : 'hidden'}`}>
                         <section className={PANEL} aria-labelledby="audio-heading">
                             <div className="flex flex-wrap items-baseline justify-between gap-2">
                                 <h2 id="audio-heading" className="text-lg font-bold">Audio input level</h2>
-                                <span className={`text-xs font-semibold ${signal || arrived ? 'text-harmoni-live' : 'text-harmoni-muted'}`}><span aria-hidden="true">{signal || arrived ? '● ' : '○ '}</span>{inputStatus}</span>
+                                {!active && <span className={`text-xs font-semibold ${inputColor}`}><span aria-hidden="true">{reachable && signal ? '● ' : '○ '}</span>{inputStatus}</span>}
                             </div>
                             <p className="mt-1 text-xs text-harmoni-muted">{channels === 1 ? 'Mono' : `${channels} capture channels · ${Math.min(channels, 2)} monitored`}{status?.input?.sample_rate ? ` · ${status.input.sample_rate} Hz` : ''}</p>
                             <div className="mt-2">
                                 <AudioVisualizer wsEndpoint={`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws/admin/audio`} adminSessionToken={token}
-                                    numChannels={sample ? 1 : Math.max(1, channels)} refreshAccess={refresh} />
+                                    numChannels={Math.max(1, channels)} refreshAccess={refresh} compactMeter={compactMeter} />
                             </div>
-                            <label className="mt-3 grid gap-1 text-xs font-semibold">Server audio source<select value={input} className={`${FIELD} w-full`} disabled={!reachable || devicesPending} onChange={event => {
+                            <label className="mt-3 grid gap-1 text-xs font-semibold">Server audio source<select value={input} className={`${FIELD} w-full`} disabled={!reachable || devicesPending || commandPending} onChange={event => {
                                 const value = event.target.value;
                                 const label = event.target.selectedOptions[0]?.textContent ?? value;
                                 if (active || value.startsWith('file:')) setConfirmation({ kind: 'device', value, name: label });
@@ -641,7 +773,7 @@ export default function AdminApp() {
                                 </optgroup>}
                                 {!!files.length && <optgroup label="Test recordings">{files.map(file => <option key={file} value={`file:${file}`}>{file}</option>)}</optgroup>}
                             </select></label>
-                            <button type="button" className={`${ACTION} mt-2`} disabled={!reachable || devicesPending} onClick={() => void loadDevices()}>Refresh audio sources</button>
+                            <button type="button" className={`${ACTION} mt-2`} disabled={!reachable || devicesPending || commandPending} onClick={() => void loadDevices()}>Refresh audio sources</button>
                             {audioError && <p className="mt-2 text-sm text-harmoni-fault">{audioError}</p>}
                             {sample && <div className="mt-3 grid gap-2 border-t border-harmoni-divider pt-3">
                                 <p className="text-xs text-harmoni-caution">This recording is selected as the production input. Choose Private rehearsal for isolated captions.</p>
@@ -655,8 +787,17 @@ export default function AdminApp() {
                         <section className={PANEL} aria-label="Host status">
                             <h2 className="text-lg font-bold">Host status</h2>
                             <dl className="mt-2 grid grid-cols-2 gap-y-1 text-sm">
-                                <dt className="text-harmoni-muted">Caption provider</dt><dd className={statusColor}>{statusLabel}</dd>
-                                <dt className="text-harmoni-muted">Recording</dt><dd>{recordingLabel(record?.state)}</dd>
+                                <dt className="text-harmoni-muted">Last audio input</dt><dd>{ageLabel(status?.input?.last_frame_at)}</dd>
+                                {active && provider && <>
+                                    <dt className="text-harmoni-muted">Sent to provider</dt><dd>{ageLabel(provider.last_audio_sent_at)}</dd>
+                                    <dt className="text-harmoni-muted">Last caption</dt><dd>{ageLabel(provider.last_caption_at)}</dd>
+                                    {provider.audio_backlog_seconds != null && <><dt className="text-harmoni-muted">Queued audio</dt>
+                                        <dd className={delayed ? 'text-harmoni-caution' : undefined}>{reachable ? `${provider.audio_backlog_seconds.toFixed(1)} s` : 'Unavailable'}</dd></>}
+                                </>}
+                                {outcomes.map(item => <div key={item.service_id} className="contents">
+                                    <dt className="break-words text-harmoni-muted">{recordingName(item)} audio</dt>
+                                    <dd className={recordingTone(reachable ? item.state : undefined)}>{reachable ? recordingLabel(item.state, item.problem) : 'Unavailable'}</dd>
+                                </div>)}
                                 {status?.service?.state === 'ended' && status.handoff && <>
                                     <dt className="text-harmoni-muted">Hosted transcript</dt><dd>{status.handoff.text}</dd>
                                     <dt className="text-harmoni-muted">Hosted reader access</dt><dd>{status.handoff.eligibility}</dd>
@@ -664,9 +805,11 @@ export default function AdminApp() {
                                 </>}
                                 <dt className="text-harmoni-muted">Connections</dt><dd>{reachable ? `${listeners} ${listeners === 1 ? 'listener' : 'listeners'} · ${admins} ${admins === 1 ? 'admin' : 'admins'}` : 'Unavailable'}</dd>
                             </dl>
-                            {status?.input?.last_frame_at != null && <p className="mt-2 text-xs text-harmoni-muted">Last audio frame {formatSingaporeTime(status.input.last_frame_at)}</p>}
                         </section>
-                        {record && <RecordingDetails key={record.service_id} request={requestAdmin} recording={record} segments={records} serviceName={latestServices.find(service => service.service_id === record.service_id)?.name ?? status?.service?.name} />}
+                        {outcomes.map(item => <RecordingDetails key={item.service_id} request={requestAdmin}
+                            recording={item}
+                            segments={status?.recordings?.filter(segment => segment.service_id === item.service_id) ?? []}
+                            serviceName={recordingName(item)} />)}
                     </aside>
                 </div>
             </div>
@@ -692,31 +835,48 @@ export default function AdminApp() {
                     <div className="mt-4 rounded-lg border border-harmoni-divider bg-harmoni-inset p-3">
                         <p className="text-sm font-bold">Current passphrase</p>
                         <div className="mt-2 flex flex-wrap items-center gap-3">
-                            <code className="select-all break-all font-semibold">{activePassphrase || 'Unavailable'}</code>
-                            <button type="button" className={ACTION} onClick={() => void copy(activePassphrase, 'Passphrase')} disabled={!activePassphrase}>Copy passphrase</button>
+                            {passphraseState === 'unavailable' ? <>
+                                <p role="alert" className="text-sm font-semibold text-harmoni-caution">Could not confirm the current passphrase. Check again before sharing.</p>
+                                <button type="button" className={PRIMARY} disabled={saving} onClick={() => void loadPassphrase()}>Check again</button>
+                            </> : <>
+                                {passphraseState === 'current' && !saving && <code className="select-all break-all font-semibold">{activePassphrase}</code>}
+                                <button type="button" className={ACTION} onClick={() => void copyPassphrase()} disabled={saving || passphraseState !== 'current'}>
+                                    {passphraseState === 'checking' ? 'Checking passphrase…' : 'Copy passphrase'}
+                                </button>
+                            </>}
                         </div>
+                        {lastVerified && <p className="mt-2 text-xs text-harmoni-muted">Last confirmed {formatSingaporeTime(lastVerified)}</p>}
                     </div>
                     <details className="mt-4">
                         <summary className={`cursor-pointer text-sm font-bold ${FOCUS}`}>Change passphrase</summary>
                         <form className="mt-3 grid gap-2" onSubmit={event => {
                             event.preventDefault();
-                            if (draftPassphrase.trim() && draftPassphrase.trim() !== activePassphrase) setConfirmation({ kind: 'passphrase', value: draftPassphrase.trim() });
+                            if (passphraseState === 'current' && draftPassphrase.trim() && draftPassphrase.trim() !== activePassphrase) setConfirmation({ kind: 'passphrase', value: draftPassphrase.trim() });
                         }}>
                             <p className="text-sm text-harmoni-muted">The booth keeps this passphrase for future services. Applying a new one disconnects current listeners.</p>
-                            <label className="grid gap-1 text-sm font-semibold">New passphrase<input className={FIELD} spellCheck={false} autoComplete="off" autoCapitalize="none" disabled={!reachable || saving}
-                                value={draftPassphrase} onChange={event => setPassphraseEdit(event.target.value)} /></label>
+                            <label className="grid gap-1 text-sm font-semibold">New passphrase<input className={FIELD} spellCheck={false} autoComplete="off" autoCapitalize="none" disabled={!reachable || saving || passphraseState !== 'current'}
+                                maxLength={128} value={passphraseState === 'current' ? draftPassphrase : passphraseEdit ?? ''} onChange={event => setPassphraseEdit(event.target.value)} /></label>
                             <div className="flex gap-2">
-                                <button type="button" className={ACTION} disabled={!reachable || saving} onClick={() => {
+                                <button type="button" className={ACTION} disabled={!reachable || saving || passphraseState !== 'current'} onClick={() => {
                                     const choose = (bank: string[]) => bank[Math.floor(Math.random() * bank.length)];
                                     setPassphraseEdit(`${choose(WORD_BANK_ADJ)}-${choose(WORD_BANK_NOUNS)}-${Math.floor(Math.random() * 99) + 1}`);
                                 }}>Generate</button>
-                                <button type="submit" className={PRIMARY} disabled={!reachable || saving || !draftPassphrase.trim() || draftPassphrase.trim() === activePassphrase}>{saving ? 'Applying…' : 'Apply'}</button>
+                                <button type="submit" className={PRIMARY} disabled={!reachable || saving || passphraseState !== 'current' || !draftPassphrase.trim() || draftPassphrase.trim() === activePassphrase}>{saving ? 'Applying…' : 'Apply'}</button>
                             </div>
                         </form>
                     </details>
                     {shareStatus && <p role="status" className="mt-2 text-sm">{shareStatus}</p>}
                 </section>}
             </div>}
+            {confirmation?.kind === 'start' && <Confirmation title={`Start ${confirmation.name} publicly with ${confirmation.source}?`}
+                confirmLabel={`Start ${confirmation.name} publicly`} cancelLabel={confirmation.rehearsal ? 'Keep rehearsing' : 'Cancel'}
+                onCancel={() => setConfirmation(null)} onConfirm={() => {
+                    setConfirmation(null);
+                    void requestStart(confirmation);
+                }}>
+                {confirmation.rehearsal && 'The private rehearsal will end. '}
+                {String(confirmation.input).startsWith('file:') ? 'This test recording will be the source for public captions.' : 'The production input will supply public captions.'}
+            </Confirmation>}
             {confirmation?.kind === 'end' && <Confirmation title={`End ${confirmation.name}?`} confirmLabel="End session" cancelLabel="Keep live" onCancel={() => setConfirmation(null)} onConfirm={() => {
                 setConfirmation(null);
                 setCommandPending(true);

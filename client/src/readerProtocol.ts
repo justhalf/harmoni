@@ -8,6 +8,7 @@ export interface Service {
     day: string;
     state: 'prepared' | 'live' | 'ending' | 'ended' | 'interrupted';
     edition_id: string | null;
+    email_delivery?: 'disabled' | 'pending' | 'ready';
 }
 
 export interface Resolution {

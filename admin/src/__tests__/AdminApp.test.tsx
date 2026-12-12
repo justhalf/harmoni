@@ -8,7 +8,7 @@
  * - Successful login clears raw password from state and transitions to dashboard
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { cleanup, render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import AdminApp from '../AdminApp';
 
 // Mock child components to isolate AdminApp behavior
@@ -23,6 +23,7 @@ describe('AdminApp Login', () => {
     const mockFetch = vi.fn();
 
     beforeEach(() => {
+        window.history.replaceState(null, '', '/');
         localStorage.clear();
         mockFetch.mockReset();
         vi.stubGlobal('fetch', mockFetch);
@@ -189,6 +190,98 @@ describe('AdminApp Login', () => {
         expect(start).toBeEnabled();
     });
 
+    it('restores the Client Dashboard and rechecks before copying a passphrase', async () => {
+        const write = vi.fn().mockResolvedValue(undefined);
+        const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: write } });
+        try {
+            const { menu } = await openWorkspace(false);
+            fireEvent.click(within(menu).getByRole('button', { name: 'Client Dashboard' }));
+            expect(await screen.findByText('blue-ocean-42')).toBeVisible();
+            expect(window.location.search).toBe('?desk=audience');
+            expect(window.location.href).not.toContain('blue-ocean-42');
+            const copy = () => fireEvent.click(screen.getByRole('button', { name: 'Copy passphrase' }));
+            copy();
+            expect(await screen.findByText('Passphrase copied.')).toBeVisible();
+            let active = '';
+            mockFetch.mockImplementation(async (url: string) => {
+                if (url === '/api/admin/token') return { ok: Boolean(active), json: async () => ({ active_token: active }) };
+                return { ok: true, json: async () => ({ access_token: 'renewed', run_id: 'run', sequence: 0, service: null }) };
+            });
+            copy();
+            expect(await screen.findByRole('alert')).toHaveTextContent('Could not confirm');
+            expect(screen.queryByText('Passphrase copied.')).toBeNull();
+            expect(screen.queryByText('blue-ocean-42')).toBeNull();
+            expect(write).toHaveBeenCalledTimes(1);
+
+            active = 'new-value';
+            fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+            expect(await screen.findByText(active)).toBeVisible();
+            active = 'changed-by-another-admin';
+            copy();
+            await waitFor(() => expect(write).toHaveBeenLastCalledWith(active));
+
+            cleanup();
+            render(<AdminApp />);
+            expect(await screen.findByRole('heading', { name: 'Client Dashboard' })).toBeVisible();
+            expect(await screen.findByText(active)).toBeVisible();
+            expect(mockFetch.mock.calls.some(([url]) => url === '/api/admin/session/toggle')).toBe(false);
+        } finally {
+            if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard);
+            else Reflect.deleteProperty(navigator, 'clipboard');
+        }
+    });
+
+    it('names the public source and confirms ending a rehearsal before preparing the service', async () => {
+        const source = 'file:Reading.wav';
+        const response = {
+            access_token: 'access', refresh_token: 'refresh', run_id: 'run', sequence: 2,
+            input: { index: source, channels: 2 }, active_device_index: source, audio_files: ['Reading.wav'],
+            rehearsal_active: true, service: null, service_id: 'ku1', name: 'KU1', state: 'prepared',
+        };
+        mockFetch.mockResolvedValue({ ok: true, json: async () => response });
+        window.history.replaceState(null, '', '/?desk=audience');
+        render(<AdminApp />);
+        fireEvent.change(screen.getByLabelText('Admin password'), { target: { value: 'fixture' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+        const start = await screen.findByRole('button', { name: 'Start session' });
+        await waitFor(() => expect(start).toBeEnabled());
+        fireEvent.click(start);
+        const confirm = await screen.findByRole('dialog', { name: 'Start KU1 publicly with Reading.wav?' });
+        expect(confirm).toHaveTextContent('private rehearsal will end');
+        fireEvent.click(within(confirm).getByRole('button', { name: 'Keep rehearsing' }));
+        expect(mockFetch.mock.calls.some(([url]) => url === '/api/admin/services' || url === '/api/admin/session/toggle')).toBe(false);
+        fireEvent.click(start);
+        fireEvent.click(screen.getByRole('button', { name: 'Start KU1 publicly' }));
+        await waitFor(() => expect(mockFetch.mock.calls.filter(([url]) => url === '/api/admin/session/toggle')).toHaveLength(1));
+        const sent = mockFetch.mock.calls.find(([url]) => url === '/api/admin/session/toggle');
+        expect(JSON.parse(String(sent?.[1].body))).toMatchObject({
+            service_id: 'ku1', expected_input: source, allow_end_rehearsal: true, expected_sequence: 2,
+        });
+    });
+
+    it('keeps a missing KU1 visible while KU2 is recording and identifies silence independently', async () => {
+        mockFetch.mockResolvedValue({ ok: true, json: async () => ({
+            access_token: 'access', refresh_token: 'refresh', run_id: 'run', sequence: 4,
+            service: { name: 'KU2', service_id: 's2', state: 'live', day: '2026-12-12' },
+            captions: { caption_state: 'live' }, audio_live: true, input: { signal: 'quiet' },
+            recording_outcomes: [
+                { service_id: 's1', service_name: 'KU1', state: 'failed', problem: 'missing', retryable: false },
+                { service_id: 's2', service_name: 'KU2', state: 'recording' },
+            ],
+        }) });
+        render(<AdminApp />);
+        fireEvent.change(screen.getByLabelText('Admin password'), { target: { value: 'fixture' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+        const warning = await screen.findByRole('alert');
+        expect(warning).toHaveTextContent('KU1 · Recording missing');
+        expect(warning).toHaveTextContent('Keep this PC on');
+        expect(warning).not.toHaveTextContent(/retry export/i);
+        expect(screen.getByText('Mixer input · No signal')).toHaveClass('text-harmoni-caution');
+        expect(screen.getByRole('meter', { name: 'Production input level' })).toBeVisible();
+        expect(screen.getByRole('button', { name: 'End session' })).toBeEnabled();
+    });
+
     const openWorkspace = async (live: boolean) => {
         const body = {
             access_token: 'test-access-token',
@@ -240,6 +333,7 @@ describe('AdminApp Login', () => {
         const liveService = within(menu).getByRole('button', { name: /Live service/ });
         expect(liveService).toHaveAttribute('data-in-session', 'true');
         expect(liveService).toHaveTextContent('In session');
+        expect(liveService).toHaveTextContent('✓');
         expect(liveService).toHaveAttribute('aria-current', 'page');
         expect(within(menu).getByRole('button', { name: 'Private rehearsal' })).toHaveAttribute('data-in-session', 'false');
         expect(screen.getByRole('region', { name: 'Live service' })).toHaveAttribute('data-in-session', 'true');

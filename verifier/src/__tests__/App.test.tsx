@@ -161,6 +161,41 @@ describe('Verifier assignment', () => {
     });
 });
 
+describe('Following a live service', () => {
+    it.each([60, 2, 1])('keeps the visible passage through %i px scroll steps and rows growing above it', async (step) => {
+        mockServer();
+        render(<App />);
+        const row = await screen.findByRole('button', { name: /Paulus menulis/ });
+        const pane = screen.getByLabelText('Settled passages');
+        let above = 0;
+        let below = 0;
+        Object.defineProperties(pane, {
+            scrollHeight: { get: () => 1300 + above + below },
+            clientHeight: { value: 300 },
+        });
+        vi.spyOn(row, 'getBoundingClientRect').mockImplementation(() => {
+            const top = 930 + above - pane.scrollTop;
+            return { top, bottom: top + 100 } as DOMRect;
+        });
+        const toggle = screen.getByRole('button', { name: 'Workspace' });
+        // Re-render after each simulated layout change.
+        fireEvent.click(toggle);
+        expect(pane.scrollTop).toBe(1000);
+        for (let distance = 0; distance < 60; distance += step) {
+            pane.scrollTop -= step;
+            fireEvent.scroll(pane);
+        }
+        below = 100;
+        fireEvent.click(toggle);
+        expect(pane.scrollTop).toBe(940);
+        above = 37;
+        fireEvent.click(toggle);
+        expect(pane.scrollTop).toBe(977);
+        fireEvent.click(screen.getByRole('button', { name: 'Back to live' }));
+        expect(pane.scrollTop).toBe(1137);
+    });
+});
+
 describe('Live corrections', () => {
     it('keeps a local draft and pauses publication while the booth saves captions', async () => {
         const fetcher = mockServer((path) => path === `${rootPath}/live-status`
@@ -172,7 +207,7 @@ describe('Live corrections', () => {
         fireEvent.change(field, { target: { value: 'Peace.' } });
         expect(field).toHaveValue('Peace.');
         expect(screen.getByRole('button', { name: 'Publish correction' })).toBeDisabled();
-        expect(screen.getByText(/Your draft stays on this device/)).toBeVisible();
+        expect(screen.getByText(/Your draft stays in this tab/)).toBeVisible();
         expect(fetcher.mock.calls.some(([path]) => path === correctionPath)).toBe(false);
     });
 
@@ -248,6 +283,111 @@ describe('Private review', () => {
         observed_revision: 1, created_at: 1_797_000_000, counts: { passage: 1, id: 1, en: 1, both: 1 }, current: passage,
     };
 
+    it('keeps an unknown or stale count distinct from a verified empty queue', async () => {
+        let failing = true;
+        mockServer(path => {
+            if (path === `${rootPath}/flags`) return failing ? json({}, 503) : json({ cases: [openFlag] });
+        });
+        render(<App />);
+        fireEvent.click(await screen.findByRole('button', { name: 'Review queue (—) · Unavailable' }));
+        const retry = await screen.findByRole('button', { name: 'Try again' });
+        expect(screen.queryByText('No open review items.')).not.toBeInTheDocument();
+        failing = false;
+        fireEvent.click(retry);
+        expect(await screen.findByRole('button', { name: 'Review queue (1)' })).toHaveAttribute('aria-pressed', 'true');
+        failing = true;
+        fireEvent.click(screen.getByRole('button', { name: 'All passages' }));
+        expect(await screen.findByRole('button', { name: 'Review queue (1) · Stale' })).toBeVisible();
+    });
+
+    it.each([
+        { id: 0, en: 1, both: 0, language: 'English', focus: 'English (EN)' },
+        { id: 1, en: 0, both: 0, language: 'Indonesian', focus: 'Indonesian (ID)' },
+        { id: 0, en: 0, both: 1, language: 'Indonesian and English', focus: 'Indonesian (ID)' },
+    ])('shows $language before expanding the flag and focuses $focus', async ({ id, en, both, language, focus }) => {
+        const report = { ...openFlag, counts: { passage: 0, id, en, both } };
+        mockServer(path => path === `${rootPath}/flags` ? json({ cases: [report] }) : undefined);
+        render(<App />);
+        fireEvent.click(await screen.findByRole('button', { name: 'Review queue (1)' }));
+        expect(within(screen.getByRole('article')).getByText(language)).toBeVisible();
+        fireEvent.click(screen.getByRole('button', { name: 'Open flag' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Edit passage' }));
+        expect(screen.getByRole('textbox', { name: focus })).toHaveFocus();
+        expect(screen.getAllByRole('textbox')).toHaveLength(2);
+        const resolve = screen.getByRole('checkbox', { name: 'Resolve when published' });
+        expect(resolve).toBeChecked();
+        fireEvent.click(resolve);
+        expect(screen.getByRole('button', { name: 'Publish correction' })).toBeDisabled();
+        fireEvent.click(resolve);
+        expect(screen.getByRole('button', { name: 'Publish and resolve flag' })).toBeDisabled();
+    });
+
+    it('retains changes when the verifier cancels discarding an edit or signing out', async () => {
+        const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+        const fetcher = mockServer();
+        render(<App />);
+        await openEditor();
+        const field = screen.getByRole('textbox', { name: 'English (EN)' });
+        fireEvent.change(field, { target: { value: 'Keep this change.' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Discard draft' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Workspace' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+        expect(confirm).toHaveBeenCalledTimes(2);
+        expect(fetcher.mock.calls.some(([path]) => path === '/api/verifier/logout')).toBe(false);
+        expect(field).toHaveValue('Keep this change.');
+    });
+
+    it('explains a truncated clip and offers one playback control through to replay', async () => {
+        const original = URL;
+        class AudioURL extends original {
+            static createObjectURL() { return 'blob:test-audio'; }
+            static revokeObjectURL() { /* local fake */ }
+        }
+        vi.stubGlobal('URL', AudioURL);
+        mockServer(path => path.endsWith('/clip?context=1') ? new Response('clip', { headers: {
+            'Content-Type': 'audio/wav', 'X-Clip-State': 'partial', 'X-Clip-Reason': 'size_limit',
+            'X-Clip-Duration-Ms': '21845', 'X-Clip-Requested-Ms': '25000',
+        } }) : undefined);
+        const { container, unmount } = render(<App />);
+        try {
+            fireEvent.click(await screen.findByRole('button', { name: /Paulus menulis/ }));
+            fireEvent.click(screen.getByRole('button', { name: 'Play Indonesian clip' }));
+            expect(await screen.findByText(/first 21.85 of 25.00 seconds/)).toBeVisible();
+            expect(screen.queryByRole('button', { name: 'More context' })).not.toBeInTheDocument();
+            const audio = container.querySelector('audio')!;
+            fireEvent.play(audio);
+            expect(screen.getByRole('button', { name: 'Pause Indonesian clip' })).toBeVisible();
+            fireEvent.ended(audio);
+            expect(screen.getByRole('button', { name: 'Replay Indonesian clip' })).toBeVisible();
+            expect(screen.getAllByRole('button', { name: /Indonesian clip/ })).toHaveLength(1);
+        } finally {
+            unmount();
+            vi.unstubAllGlobals();
+        }
+    });
+
+    it('ignores a prior queue refresh after switching views and opening a new flag', async () => {
+        let pending: ((response: Response) => void) | undefined;
+        let poll = 0;
+        const newFlag = { ...openFlag, case_id: 'next', counts: { passage: 0, en: 1, id: 0, both: 0 } };
+        mockServer(path => {
+            if (path !== `${rootPath}/flags`) return;
+            poll += 1;
+            if (poll === 2) return new Promise<Response>(resolve => { pending = resolve; });
+            return json({ cases: poll === 1 ? [openFlag] : [newFlag] });
+        });
+        render(<App />);
+        fireEvent.click(await screen.findByRole('button', { name: 'Review queue (1)' }));
+        await waitFor(() => expect(pending).toBeDefined());
+        fireEvent.click(screen.getByRole('button', { name: 'All passages' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Review queue (1)' }));
+        await screen.findByText('English');
+        fireEvent.click(screen.getByRole('button', { name: 'Open flag' }));
+        await act(async () => { pending?.(json({ cases: [] })); });
+        expect(screen.getByRole('button', { name: 'Close flag' })).toBeVisible();
+        expect(screen.getByRole('button', { name: 'Review queue (1)' })).toBeVisible();
+    });
+
     it('shows exclusive reporting groups and resolves a case with its reviewed version', async () => {
         let resolved = false;
         const reports = [openFlag];
@@ -265,7 +405,8 @@ describe('Private review', () => {
         const details = within(screen.getByRole('region', { name: 'Private flag details' }));
         expect(details.getByText('4 reporting browsers')).toBeInTheDocument();
         expect(details.getByText('ID and EN')).toBeInTheDocument();
-        fireEvent.click(details.getByRole('button', { name: 'Resolve as reviewed' }));
+        fireEvent.click(details.getByText('Other flag actions'));
+        fireEvent.click(details.getByRole('button', { name: 'Resolve without editing' }));
         await waitFor(() => expect(resolved).toBe(true));
         const [, options] = fetcher.mock.calls.find(([path]) => String(path).endsWith('/disposition'))!;
         expect(JSON.parse(String(options?.body))).toMatchObject({ state: 'resolved', version: 2 });
@@ -314,6 +455,7 @@ describe('Private review', () => {
         render(<App />);
         fireEvent.click(await screen.findByRole('button', { name: 'Review queue (1)' }));
         fireEvent.click(screen.getByRole('button', { name: 'Open flag' }));
+        fireEvent.click(screen.getByText('Other flag actions'));
         const dismiss = await screen.findByRole('button', { name: 'Dismiss flag' });
         await waitFor(() => expect(dismiss).toBeEnabled());
         fireEvent.click(dismiss);

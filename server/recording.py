@@ -19,6 +19,8 @@ import wave
 import numpy as np
 import soxr
 
+from clip_result import PassageClip
+
 
 logger = logging.getLogger("harmoni")
 RECORDING_FLUSH_INTERVAL = 2.0
@@ -67,14 +69,81 @@ def _has_export(manifest: Path, entry: dict) -> bool:
         return False
 
 
-def recording_status() -> list[dict]:
+def _source_frames(path: Path, entry: dict) -> int:
+    """Use the same PCM checks for offering a retry and performing the export."""
+    if (not isinstance(entry.get("segment_id"), str) or not entry["segment_id"]
+            or not isinstance(entry.get("started_at"), (int, float))
+            or type(entry.get("channels")) is not int or entry["channels"] <= 0
+            or type(entry.get("sample_rate")) is not int or entry["sample_rate"] <= 0
+            or type(entry.get("frames")) is not int or entry["frames"] < 0
+            or not path.is_file()):
+        raise ValueError("Invalid PCM metadata or missing source.")
+    with path.open("rb") as source:
+        frames, remainder = divmod(os.fstat(source.fileno()).st_size, entry["channels"] * 2)
+    # An interrupted writer may have complete frames beyond its last flush.
+    if remainder or not frames or frames < entry["frames"] or (
+        entry.get("state") != "recording" and frames != entry["frames"]
+    ):
+        raise ValueError("Unverified PCM frame boundary.")
+    return frames
+
+
+def recording_status(service_ids: set[str] | None = None) -> list[dict]:
     records = []
     for manifest, entry in _manifests():
+        if not isinstance(entry.get("service_id"), str) or (
+            service_ids is not None and entry["service_id"] not in service_ids
+        ):
+            continue
         record = {key: entry.get(key) for key in ("segment_id", "service_id", "state", "artifact", "error", "frames", "started_at")}
         if record["state"] == "ready" and not _has_export(manifest, entry):
-            record.update(state="failed", error="Playable export is missing or incomplete. Retry recording export.")
+            record.update(state="failed", error="Playable export is missing or incomplete.")
+        if record["state"] != "ready":
+            try:
+                _source_frames(manifest.with_suffix(""), entry)
+                record["raw_verified"] = True
+            except (OSError, ValueError):
+                record["raw_verified"] = False
         records.append(record)
     return records
+
+
+def recording_outcome(
+    service: dict, segments: list[dict], inventory: dict[str, str | None], *, exporting: bool,
+    capture_error: str | None = None,
+) -> dict:
+    """Summarise the entire production service, including absent segments."""
+    sealed = service["state"] in {"ended", "interrupted"}
+    priority = {"failed": 5, "recoverable": 4, "recording": 3, "finalizing": 2, "ready": 1}
+    row = max(segments, key=lambda item: priority.get(str(item.get("state")), 5), default={})
+    result = {
+        **row, "service_id": service["service_id"], "service_name": service["name"],
+        "started_at": service["started_at"], "ended_at": service["ended_at"],
+        "problem": None, "retryable": False, "error": None,
+    }
+    expected = inventory.keys() - {""}
+    found = {s["segment_id"] for s in segments if isinstance(s.get("segment_id"), str)}
+    failure = inventory.get("") or capture_error
+    if failure or (sealed and (not segments or expected - found or len(found) != len(segments))):
+        problem = "incomplete" if segments else "missing"
+        return {**result, "state": "failed", "problem": problem,
+                "error": failure or "One or more recording segments could not be verified."}
+    if not sealed:
+        state = row.get("state", "pending")
+        if state in ("failed", "recoverable"):
+            return {**result, "state": "failed", "problem": "incomplete", "error": row.get("error")}
+        return {**result, "state": state if state != "ready" else "pending"}
+    if exporting:
+        return {**result, "state": "finalizing"}
+    unfinished = [s for s in segments if s["state"] != "ready"]
+    if not unfinished:
+        return {**result, "state": "ready"}
+    if all(s.get("raw_verified") for s in unfinished):
+        return {**result, "state": "recoverable", "problem": "export", "retryable": True,
+                "error": "Raw audio is available. Retry the export in Control Panel."}
+    problem = "incomplete" if any(s["state"] == "ready" or s.get("raw_verified") for s in segments) else "missing"
+    return {**result, "state": "failed", "problem": problem,
+            "error": "Original recording could not be verified. Keep this PC on."}
 
 
 @dataclass
@@ -212,22 +281,17 @@ class AudioRecording:
 def recover_recordings(service_id: str | set[str] | None = None, *, recheck_ready: bool = False) -> None:
     selected = {service_id} if isinstance(service_id, str) else service_id
     for manifest, entry in _manifests():
-        if selected is not None and entry.get("service_id") not in selected:
+        if not isinstance(entry.get("service_id"), str) or (
+            selected is not None and entry["service_id"] not in selected
+        ):
             continue
         state = entry.get("state")
         if state == "ready" and (not recheck_ready or _has_export(manifest, entry)):
             continue
         path = manifest.with_suffix("")
         try:
-            channels = int(entry["channels"])
-            frames, remainder = divmod(path.stat().st_size, channels * 2)
-            if remainder or not frames or frames < entry["frames"]:
-                raise ValueError("Unverified PCM frame boundary.")
-            # An interrupted recording can contain additional complete frames
-            # written after its last durable high-water mark.
-            if state != "recording" and frames != entry["frames"]:
-                raise ValueError("Unexpected PCM size.")
-            recording = AudioRecording(path, entry["sample_rate"], channels, None, time.monotonic(),
+            frames = _source_frames(path, entry)
+            recording = AudioRecording(path, entry["sample_rate"], entry["channels"], None, time.monotonic(),
                                        entry["segment_id"], entry["service_id"], entry["started_at"], frames)
             recording._manifest("finalizing")
             recording._export()
@@ -306,7 +370,7 @@ def _clip_pcm(data: bytes, segment: ClipSegment, rate: int, channels: int) -> by
     return np.clip(np.rint(samples), -32768, 32767).astype("<i2").tobytes()
 
 
-def passage_clip(service_id: str, ranges: list[dict], context_seconds: float = 0) -> tuple[bytes, str] | None:
+def passage_clip(service_id: str, ranges: list[dict], context_seconds: float = 0) -> PassageClip | None:
     segments, partial = _clip_segments(service_id, ranges)
     if not segments:
         return None
@@ -319,6 +383,8 @@ def passage_clip(service_id: str, ranges: list[dict], context_seconds: float = 0
         round((min(segment.end, segment.readable) - segment.start) * rate / segment.rate)
         for segment in segments
     )
+    limit_hit = core_frames > remaining
+    missing = partial
     context_budget = max(0, remaining - core_frames)
     pcm = bytearray()
     for index, segment in enumerate(segments):
@@ -337,9 +403,10 @@ def passage_clip(service_id: str, ranges: list[dict], context_seconds: float = 0
         try:
             data = segment.read(start, stop)
         except OSError:
-            partial = True
+            partial = missing = True
             continue
-        partial |= stop < segment.end or len(data) != (stop - start) * segment.channels * 2
+        missing |= len(data) != (stop - start) * segment.channels * 2
+        partial |= stop < segment.end or missing
         if data:
             converted = _clip_pcm(data, segment, rate, channels)[:remaining * frame_width]
             pcm.extend(converted)
@@ -352,4 +419,10 @@ def passage_clip(service_id: str, ranges: list[dict], context_seconds: float = 0
         wav.setnchannels(channels)
         wav.setsampwidth(2)
         wav.writeframes(pcm)
-    return output.getvalue(), "partial" if partial else "ready"
+    duration = round(1000 * len(pcm) / (frame_width * rate))
+    if missing or (partial and not limit_hit):
+        # An unavailable segment can have an unknown duration.
+        return PassageClip(output.getvalue(), "partial", duration, None, "missing_audio")
+    if limit_hit:
+        return PassageClip(output.getvalue(), "partial", duration, round(1000 * core_frames / rate), "size_limit")
+    return PassageClip(output.getvalue(), "ready", duration, duration)

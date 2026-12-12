@@ -28,7 +28,9 @@ try {
     $routeResults = $null
     $pendingCommand = $null
     $completedCommand = $null
-    $lastChecked = [DateTime]::MinValue
+    $lastCommandId = $null
+    $lastCommandError = $null
+    $unconfirmed = $null
     $previous = Read-JsonFile $JournalPath
     $backendBase = "http://127.0.0.1:$($profile.backend_port)"
     Write-JsonFile $IdentityPath @{ instance = $instance; process = (Current-ProcessIdentity) }
@@ -178,18 +180,34 @@ try {
             $localOrigin = "http://127.0.0.1:$($site.local_port)"
             $publicOrigin = "https://$($site.hostname)"
             $local = Test-Route $localOrigin $role
+            if ($role -eq 'admin' -and $local -eq 'ready') { $local = Test-AdminAuthentication $localOrigin }
+            $localTime = [DateTime]::UtcNow.ToString('o')
             $public = if (-not $LocalOnly) { Test-Route $publicOrigin $role }
                 elseif ($routeResults) { $routeResults[$role].public }
                 else { 'not probed' }
             if ($role -eq 'admin') {
-                if ($local -eq 'ready') { $local = Test-AdminAuthentication $localOrigin }
                 if (-not $LocalOnly -and $public -eq 'ready') { $public = Test-AdminAuthentication $publicOrigin }
             }
             if ($LocalOnly) { Write-HealthLog "$role local $local" }
             else { Write-HealthLog "$role local $local, public $public" }
-            $result[$role] = @{ local = $local; public = $public }
+            $publicTime = if (-not $LocalOnly) { [DateTime]::UtcNow.ToString('o') }
+                elseif ($routeResults) { $routeResults[$role].public_checked_at }
+            $result[$role] = @{
+                local = $local; public = $public
+                local_checked_at = $localTime; public_checked_at = $publicTime
+            }
         }
         $script:routeResults = $result
+        if ($OperatorRoot) {
+            $marker = Join-Path $OperatorRoot 'local-check.json'
+            try {
+                if (@($result.Values | Where-Object { $_.local -ne 'ready' }).Count) {
+                    if ([IO.File]::Exists($marker)) { [IO.File]::Delete($marker) }
+                } else {
+                    Write-JsonFile $marker @{ checked_at = [DateTime]::UtcNow.ToString('o') }
+                }
+            } catch { Write-HealthLog 'Local check history unavailable' }
+        }
         return $result
     }
 
@@ -231,7 +249,7 @@ try {
         Release-Capture
     }
 
-    function Start-Host {
+    function Start-Host([switch]$LocalOnly) {
         if ($phase -eq 'running') { return }
         if ($phase -notin @('stopped', 'complete', 'interrupted')) { throw 'Recover the previous run before starting a new one.' }
         if ($previous -and (Test-ProcessIdentity $previous.backend)) {
@@ -294,6 +312,9 @@ try {
             throw
         }
         $script:runId = [Guid]::NewGuid().ToString('N')
+        $script:lastCommandId = $null
+        $script:lastCommandError = $null
+        $script:unconfirmed = $null
         $script:serviceToken = [Guid]::NewGuid().ToString('N') + [Guid]::NewGuid().ToString('N')
         $script:confirmed = $null
         $script:pendingCommand = $null
@@ -304,6 +325,15 @@ try {
         $values.HARMONI_RUN_ID = $runId
         $values.HARMONI_LOCAL_TOKEN = $serviceToken
         try {
+            if ($LocalOnly) {
+                # A first-run probe must not reconcile a real service day or contact the archive.
+                $probePath = Join-Path $OperatorRoot ("local-probe-" + $runId)
+                $values.HARMONI_DATA_DIR = Join-Path $probePath 'data'
+                $values.HARMONI_RECORDINGS_DIR = Join-Path $probePath 'recordings'
+                $values.HARMONI_ARCHIVE_URL = ''
+                $values.HARMONI_ARCHIVE_MAINTENANCE_URL = ''
+                $values.HARMONI_LOCAL_PROBE = '1'
+            }
             Set-ResourceJournal 'starting'
             $server = Join-Path $InstallRoot 'server'
             $start = [Diagnostics.ProcessStartInfo]::new($PythonPath, ('"{0}" {1}' -f (Join-Path $server 'runtime.py'), $profile.backend_port))
@@ -330,6 +360,15 @@ try {
             if (@($localRoutes.Values | Where-Object { $_.local -ne 'ready' }).Count) {
                 throw 'A local web route failed the run identity or build check.'
             }
+            if ($LocalOnly) {
+                Stop-OwnedRuntime
+                Stop-OwnedService $profile.nginx_service
+                Set-ResourceJournal 'stopped'
+                $script:phase = 'stopped'
+                $script:runId = $null
+                $script:confirmed = $null
+                return
+            }
             Set-ResourceJournal 'running'
             Start-PublicConnector
             $script:phase = 'running'
@@ -350,20 +389,54 @@ try {
                 Set-ResourceJournal 'recovery'
             }
             throw $script:startError
+        } finally {
+            if ($LocalOnly -and $probePath -and $phase -eq 'stopped') {
+                Remove-Item -LiteralPath $probePath -Recurse -Force -ErrorAction SilentlyContinue
+                $script:confirmed = $null
+            }
         }
     }
 
     function Resolve-Command($Request) {
         try { return Read-Local 'commands' $Request }
         catch {
-            try { return Read-Local ("commands/" + $Request.command_id) }
-            catch { throw 'The stop command was not confirmed. Read the current status before deciding whether to retry.' }
+            if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -in @(400, 403, 404, 409, 422)) {
+                if ($pendingCommand.command_id -eq $Request.command_id) { $script:pendingCommand = $null }
+                throw 'The host or service changed. Check the current state before trying again.'
+            }
+            # A missing response is not consent to issue another command.
+            try { $receipt = Read-Local ("commands/" + $Request.command_id) }
+            catch { $receipt = $null }
+            if ($receipt.status -in @('acknowledged', 'accepted')) { return $receipt }
+            $script:unconfirmed = $Request
+            $script:missingReceipts = 0
+            throw 'Checking the command outcome. Keep this PC on.'
         }
+    }
+
+    function Request-Export($Payload) {
+        if ($phase -ne 'running' -or -not (Read-Status) -or $Payload.run_id -cne $runId -or
+            [long]$Payload.expected_sequence -ne [long]$confirmed.sequence -or
+            $Payload.command_id -notmatch '^[a-f0-9]{32}$' -or -not $Payload.service_id) {
+            throw 'The host or service changed. Review the current recording before retrying.'
+        }
+        $eligible = @($confirmed.recording_outcomes | Where-Object {
+            $_.service_id -ceq $Payload.service_id -and $_.retryable
+        })
+        if ($eligible.Count -ne 1) { throw 'The selected recording is no longer available for retry.' }
+        $response = Resolve-Command @{
+            command = 'retry_export'; command_id = $Payload.command_id
+            run_id = $runId; service_id = $Payload.service_id; expected_sequence = $Payload.expected_sequence
+        }
+        if ($response.status -notin @('acknowledged', 'accepted')) { throw 'Check the recording before retrying export.' }
     }
 
     function Confirm-Stop($Payload, [string]$Command) {
         if (-not (Read-Status) -or $Payload.run_id -cne $runId -or
             [long]$Payload.expected_sequence -ne [long]$confirmed.sequence) {
+            throw 'The host or service changed while this dialog was open. Review fresh status and try again.'
+        }
+        if ($Command -in @('skip_ku2', 'close_day') -and $Payload.service_id -cne $confirmed.service_id) {
             throw 'The host or service changed while this dialog was open. Review fresh status and try again.'
         }
         $resumeEmergency = $Command -eq 'drain' -and $pendingCommand.command -eq 'emergency_end'
@@ -435,6 +508,10 @@ try {
     function Check-ExitedRuntime {
         if ($phase -in @('running', 'saving', 'recovery') -and $backendProcess -and $backendProcess.HasExited) {
             $script:phase = 'interrupted'
+            if ($unconfirmed) {
+                $script:unconfirmed = $null
+                $script:lastCommandError = 'The host exited before confirming the request. Check the recording before restarting.'
+            }
             Release-Capture
             try { Stop-OwnedService $profile.connector_service } catch { }
             try { Stop-OwnedService $profile.nginx_service } catch { }
@@ -450,6 +527,31 @@ try {
         } elseif ($previous -and $previous.state -in @('starting', 'running', 'recovery') -and -not $confirmed) {
             $phase = 'interrupted'
         }
+        if ($fresh -and $unconfirmed -and $unconfirmed.run_id -ceq $runId) {
+            try {
+                $receipt = Read-Local ("commands/" + $unconfirmed.command_id)
+                $script:missingReceipts = 0
+                if ($receipt.status -in @('acknowledged', 'accepted')) {
+                    # Keep an interrupted shutdown visible for explicit completion.
+                    if ($unconfirmed.command -ne 'retry_export') {
+                        $script:phase = 'recovery'
+                        Set-ResourceJournal 'recovery'
+                    }
+                    $script:lastCommandError = $null
+                    $script:unconfirmed = $null
+                }
+            } catch {
+                if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404) {
+                    $script:missingReceipts += 1
+                    if ($missingReceipts -ge 3) {
+                        $script:lastCommandError = 'No command receipt found. Check the service and recording status before retrying.'
+                        if ($pendingCommand.command_id -ceq $unconfirmed.command_id) { $script:pendingCommand = $null }
+                        $script:unconfirmed = $null
+                    }
+                } else { $script:missingReceipts = 0 }
+                Write-HealthLog 'Command receipt unavailable'
+            }
+        }
         @{
             phase = $phase
             fresh = $fresh
@@ -460,6 +562,9 @@ try {
             routes = $routeResults
             pending_command = $pendingCommand
             completed_command = $completedCommand
+            last_command_id = $lastCommandId
+            last_command_error = $lastCommandError
+            checking_command_id = if ($unconfirmed) { $lastCommandId }
         }
     }
 
@@ -486,7 +591,13 @@ try {
             $request = $line.Result | ConvertFrom-Json
             if ($request.identity -cne $instance -or $request.nonce -notmatch '^[a-f0-9]{32}$') { continue }
             $reply = @{ identity = $instance; nonce = $request.nonce; ok = $true }
+            $isCommand = $request.action -in @('retry_export', 'close_day', 'skip_ku2', 'drain', 'emergency_end')
             try {
+                if ($isCommand) {
+                    if ($unconfirmed) { throw 'Checking the prior command outcome. Keep this PC on.' }
+                    $lastCommandId = $request.payload.command_id
+                    $lastCommandError = $null
+                }
                 $reply.data = switch -Exact ($request.action) {
                     'status' { Get-ControllerStatus }
                     'focus' {
@@ -495,7 +606,28 @@ try {
                         Get-ControllerStatus
                     }
                     'start' { Start-Host; Get-ControllerStatus }
-                    'local_routes' { [void](Check-Routes -LocalOnly); Get-ControllerStatus }
+                    'local_routes' {
+                        if ($phase -eq 'complete') {
+                            # The isolated test must preserve the previous production results.
+                            $priorSnapshot = $confirmed
+                            $priorCommand = $completedCommand
+                            try { Start-Host -LocalOnly }
+                            finally {
+                                if ($phase -eq 'stopped') {
+                                    $phase = 'complete'
+                                    $confirmed = $priorSnapshot
+                                    $completedCommand = $priorCommand
+                                    Set-ResourceJournal 'complete'
+                                }
+                            }
+                        } elseif ($phase -eq 'stopped' -and $previous.state -notin @('starting','running','recovery')) {
+                            Start-Host -LocalOnly
+                        } elseif ($phase -eq 'running') {
+                            [void](Check-Routes -LocalOnly)
+                        } else { throw 'Finish the previous run before testing local sites.' }
+                        Get-ControllerStatus
+                    }
+                    'retry_export' { Request-Export $request.payload; Get-ControllerStatus }
                     'routes' { [void](Check-Routes); Get-ControllerStatus }
                     'retry_connector' {
                         if ($phase -ne 'running' -or -not (Read-Status)) { throw 'Check the current booth run before retrying the public connector.' }
@@ -513,6 +645,7 @@ try {
             catch {
                 $reply.ok = $false
                 $reply.message = $_.Exception.Message
+                if ($isCommand -and $request.payload.command_id -ceq $lastCommandId) { $lastCommandError = $reply.message }
             }
             $writer.WriteLine(($reply | ConvertTo-Json -Depth 12 -Compress))
             $writer.Flush()

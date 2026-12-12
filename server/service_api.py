@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from starlette.concurrency import run_in_threadpool
 
+from clip_result import PassageClip
 from service_store import (
     DomainError, Language, Record, ServiceStore, SuggestionResolver, VERIFIER_SESSION_SECONDS,
 )
@@ -25,7 +26,7 @@ VERIFIER_COOKIE = "harmoni_verifier"
 VERIFIER_BASE_URL = "https://harmoni-verifier-gpbb.justhalf.page/"
 ActionId = Annotated[str, StringConstraints(min_length=1, max_length=100)]
 PassageText = Annotated[str, StringConstraints(max_length=20000)]
-Clip = tuple[bytes, Literal["ready", "partial", "pending", "unavailable"]] | None
+Clip = PassageClip | tuple[bytes, Literal["ready", "partial", "pending", "unavailable"]] | None
 ClipProvider = Callable[[str, str, int], Clip | Awaitable[Clip]]
 Result = TypeVar("Result")
 logger = logging.getLogger("harmoni")
@@ -238,6 +239,8 @@ def make_service_router(
     get_run_id: Callable[[], str], *, clip_provider: ClipProvider | None = None,
     resolve_suggestion: SuggestionResolver | None = None, verifier_base_url: str = VERIFIER_BASE_URL,
     invitation_authority: InvitationAuthority | None = None,
+    email_delivery: Callable[[str], str] | None = None,
+    variable_clip_context: bool = True,
 ) -> APIRouter:
     verifier_url = urlsplit(verifier_base_url)
     if (verifier_url.scheme not in ("http", "https") or not verifier_url.hostname
@@ -380,7 +383,16 @@ def make_service_router(
                 raise
             _set_cookie(request, response, READER_COOKIE, identity, store.reader_lifetime_seconds)
         try:
-            return _call(store.resolve_reader, identity, body.service_id, join=body.join)
+            resolution = _call(store.resolve_reader, identity, body.service_id, join=body.join)
+            if email_delivery:
+                statuses: dict[str, str] = {}
+                for service in [resolution["service"], resolution["current_service"], *resolution["services"]]:
+                    if service:
+                        sid = service["service_id"]
+                        if sid not in statuses:
+                            statuses[sid] = _call(email_delivery, sid)
+                        service["email_delivery"] = statuses[sid]
+            return resolution
         except HTTPException as error:
             if error.status_code == 401 and not body.join and body.passphrase is None:
                 return {"phase": "auth", "service": None, "services": [], "current_service": None}
@@ -498,6 +510,10 @@ def make_service_router(
         await run_in_threadpool(_call, store.verifier_assignment, token, service_id)
         data, state = result if result is not None else (b"", "unavailable")
         headers = {"X-Clip-State": state, "Cache-Control": "no-store", "Cross-Origin-Resource-Policy": "same-origin"}
+        if not variable_clip_context or (isinstance(result, PassageClip) and result.reason == "size_limit"):
+            headers["X-Clip-Context-Available"] = "false"
+        if isinstance(result, PassageClip):
+            headers.update(result.headers())
         if state == "pending":
             raise HTTPException(status_code=409, detail={"message": "The recording clip is still being prepared."}, headers=headers)
         if state == "unavailable" or not data:

@@ -432,14 +432,19 @@ export default function VerifierAccess({ services, selectedServiceId, verifierOr
         <div className={buttonRow}>
             {invite.revealable && <>
                 <button type="button" className={ACTION} disabled={actionDisabled || authorityBlocked} onClick={() => { invocation.current = null; share(invite); }}>View invitation</button>
-                <button type="button" className={ACTION} disabled={actionDisabled || authorityBlocked} onClick={() => { invocation.current = null; share(invite, 'link'); }}>Copy link</button>
+                <button type="button" className={PRIMARY} disabled={actionDisabled || authorityBlocked} onClick={() => { invocation.current = null; share(invite, 'link'); }}>Copy link</button>
             </>}
-            <button type="button" className={ACTION} disabled={actionDisabled || !canIssue} onClick={() => replaceInvite(invite)}>
-                {invite.pending_count > 1 ? 'Replace all invitations' : 'Replace invitation'}
-            </button>
-            <button type="button" className={ACTION} disabled={actionDisabled} onClick={() => withdrawInvite(invite)}>
-                {invite.pending_count > 1 ? 'Withdraw all invitations' : 'Withdraw invitation'}
-            </button>
+            <details className="min-w-0">
+                <summary className={`${ACTION} cursor-pointer`} aria-label={`More invitation actions for ${invite.name}`}>More ▾</summary>
+                <div className="mt-2 flex flex-wrap gap-2">
+                    <button type="button" className={ACTION} disabled={actionDisabled || !canIssue} onClick={() => replaceInvite(invite)}>
+                        {invite.pending_count > 1 ? 'Replace all invitations' : 'Replace invitation'}
+                    </button>
+                    <button type="button" className={`${ACTION} text-harmoni-fault`} disabled={actionDisabled} onClick={() => withdrawInvite(invite)}>
+                        {invite.pending_count > 1 ? 'Withdraw all invitations' : 'Withdraw invitation'}
+                    </button>
+                </div>
+            </details>
         </div>
     </div>;
 
@@ -522,7 +527,7 @@ export default function VerifierAccess({ services, selectedServiceId, verifierOr
                         </select>
                     </label>
                     {prepareType === 'Custom' && <label className="grid gap-1 text-sm font-semibold">Custom service name
-                        <input className={FIELD} value={customName} onChange={event => setCustomName(event.target.value)} maxLength={120} required />
+                        <input className={FIELD} value={customName} onChange={event => setCustomName(event.target.value)} maxLength={100} required />
                     </label>}
                     <button type="submit" className={ACTION} disabled={busy || prepareType === 'Custom' && !customName.trim()}>Prepare service</button>
                 </form>
@@ -564,7 +569,7 @@ export default function VerifierAccess({ services, selectedServiceId, verifierOr
             {pane !== 'roster' && service && <p className="mt-1 text-sm text-harmoni-muted">{serviceLabel(service)}</p>}
             <div role="group" aria-label="Verifier views" className={`my-3 ${buttonRow}`}>
                 {(['current', 'history', 'roster'] as const).map(key => <button key={key} type="button" aria-pressed={pane === key}
-                    className={pane === key ? PRIMARY : ACTION} onClick={() => { setPane(key); setUsage(undefined); if (key === 'roster') void loadRoster(); }}>
+                    className={pane === key ? `${PRIMARY} border border-harmoni-border` : ACTION} onClick={() => { setPane(key); setUsage(undefined); if (key === 'roster') void loadRoster(); }}>
                     {key === 'current' ? 'Current' : key === 'history' ? 'History' : 'Manage roster'}
                 </button>)}
             </div>

@@ -37,6 +37,12 @@ For scheduled key rotation, use `HARMONI_INVITATION_KEYS` as a JSON map from key
 
 The uploader signs ordered messages containing sealed text, entitlement and verification state, and optionally the bounded clip objects. A receipt verifies the exact payload and records its sequence. A retry sends durable pending work. The latest reviewed transcript remains readable when mail is unavailable. After an interruption, inspect the transcript, eligibility and audio acknowledgments individually and retry using the original booth database. New devices receive the last eligible closed-day service only after the required receipts exist. Known attendees retain their own service. Confirm both outcomes with the booth stopped before cutover.
 
+## Enable email for a service
+
+Email requests are off by default. After commissioning delivery, set `HARMONI_EMAIL_SERVICES` on the booth and archive to a comma-separated list of exact service names or service IDs. For example, `KU1,KU2` enables those recurring services. Use a dated service ID for a single occurrence. Restart the respective apps to apply changes.
+
+The booth also requires the archive origin and signing key. It shows a request as waiting until the archive acknowledges eligibility, including the latest subscription changes. This receipt confirms synchronization only. The archive also requires `HARMONI_MAIL_FACTORY` and `HARMONI_MAIL_FROM`. Test the worker with a fixture address before enabling a service. Disabling new enrollment preserves existing cancellation links and published PDF access.
+
 ## Preview, publish and deliver
 
 1. Use the named verifier sign-in for the test service. A maintainer can reissue the invitation for an existing assignment on the archive when its previous session expires. Test both revoked and wrong-service access.

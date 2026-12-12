@@ -2,13 +2,14 @@
  * Monitors the server's 16 kHz Int16 PCM feed over the authenticated admin WebSocket.
  * Shows the first two channels when the input is multichannel.
  */
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
 
 interface VisualizerProps {
     wsEndpoint: string;
     adminSessionToken: string;
     numChannels: number;
     playAudio?: boolean;
+    compactMeter?: RefObject<HTMLMeterElement | null>;
     refreshAccess?: () => Promise<string | null>;
 }
 
@@ -25,7 +26,7 @@ const METER_STATUS = {
     unavailable: 'Audio meter unavailable.',
 };
 
-export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChannels, playAudio = false, refreshAccess }: VisualizerProps) {
+export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChannels, playAudio = false, refreshAccess, compactMeter }: VisualizerProps) {
     const [meterStatus, setMeterStatus] = useState<keyof typeof METER_STATUS>('connecting');
     const [levels, setLevels] = useState<number[]>([]);
     const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -35,6 +36,11 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
     const signedIn = Boolean(adminSessionToken);
     const playAudioRef = useRef(playAudio);
     const monitoredChannels = Math.min(2, numChannels);
+
+    // Reuse this feed for the pinned service controls without rerendering the transcript at meter speed.
+    useEffect(() => {
+        if (compactMeter?.current) compactMeter.current.value = Math.max(0, ...levels);
+    }, [compactMeter, levels]);
 
     useEffect(() => {
         playAudioRef.current = playAudio;
@@ -66,6 +72,7 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
             }
         }
         setMeterStatus('connecting');
+        setLevels([]);
         const output = audioContext.createGain();
         output.gain.value = playAudioRef.current ? 1 : 0;
         output.connect(audioContext.destination);

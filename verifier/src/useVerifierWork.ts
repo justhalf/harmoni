@@ -29,10 +29,13 @@ export function useVerifierWork({ assignment, onAuthorizedPassage, onRevoked }: 
     const [published, setPublished] = useState<PublishedCorrection>();
     const [editorial, setEditorial] = useState<EditorialState>();
     const [reports, setReports] = useState<ReviewCase[]>([]);
+    const [flagsChecked, setFlagsChecked] = useState(false);
+    const [suggestionError, setSuggestionError] = useState(false);
     const [queueMessage, setQueueMessage] = useState('');
     const [notice, setNotice] = useState('');
     const [busy, setBusy] = useState(false);
     const inFlight = useRef(false);
+    const editorialRefresh = useRef(0);
     const flagsRefresh = useRef(0);
     const editorialAttempt = useRef<{ payload: string; actionId: string } | undefined>(undefined);
 
@@ -61,17 +64,31 @@ export function useVerifierWork({ assignment, onAuthorizedPassage, onRevoked }: 
     }
 
     async function refreshPrivate(withReports: boolean, signal?: AbortSignal, withEditorial = true) {
+        const pending = new AbortController();
+        const abort = () => pending.abort();
+        if (signal?.aborted) return;
+        signal?.addEventListener('abort', abort, { once: true });
+        const deadline = window.setTimeout(abort, 8_000);
         const calls: Promise<void>[] = [];
-        if (withEditorial) calls.push(
-            request<EditorialState>(`${root}/editorial`, { signal }).then((data) => {
-                if (!signal?.aborted) setEditorial(data);
-            }),
-        );
+        if (withEditorial) {
+            const generation = ++editorialRefresh.current;
+            calls.push(request<EditorialState>(`${root}/editorial`, { signal: pending.signal }).then((data) => {
+                if (!signal?.aborted && editorialRefresh.current === generation) {
+                    setEditorial(data);
+                    setSuggestionError(false);
+                }
+            }).catch((error: unknown) => {
+                if (!signal?.aborted && editorialRefresh.current === generation) setSuggestionError(true);
+                throw error;
+            }));
+        }
         if (withReports) {
             const generation = ++flagsRefresh.current;
-            calls.push(request<{ cases: ReviewCase[] }>(`${root}/flags`, { signal }).then((data) => {
+            calls.push(request<{ cases: ReviewCase[] }>(`${root}/flags`, { signal: pending.signal }).then((data) => {
+                if (!Array.isArray(data.cases)) throw new Error('Missing flag list');
                 if (!signal?.aborted && flagsRefresh.current === generation) {
                     setReports(data.cases);
+                    setFlagsChecked(true);
                     setQueueMessage('');
                 }
             }).catch((error: unknown) => {
@@ -82,6 +99,8 @@ export function useVerifierWork({ assignment, onAuthorizedPassage, onRevoked }: 
             }));
         }
         const results = await Promise.allSettled(calls);
+        window.clearTimeout(deadline);
+        signal?.removeEventListener('abort', abort);
         if (signal?.aborted) return;
         if (results.some((result) => result.status === 'rejected' && isUnauthorized(result.reason))) onRevoked();
     }
@@ -137,7 +156,7 @@ export function useVerifierWork({ assignment, onAuthorizedPassage, onRevoked }: 
                 }
                 if (!options.canPublish) {
                     putDraft({ ...draft, pending: undefined });
-                    setNotice('Publication was not recorded. The draft remains on this device.');
+                    setNotice('Publication was not recorded. The draft remains in this tab.');
                     return;
                 }
             }
@@ -151,14 +170,14 @@ export function useVerifierWork({ assignment, onAuthorizedPassage, onRevoked }: 
                 if (current) onAuthorizedPassage(current);
                 if (error instanceof ApiError && error.status < 500) {
                     putDraft({ ...draft, pending: undefined });
-                    setNotice(current ? 'Compare the current wording and reapply your changes.' : 'Publication was refused. Your draft remains on this device.');
+                    setNotice(current ? 'Compare the current wording and reapply your changes.' : 'Publication was refused. Your draft remains in this tab.');
                     if (isUnauthorized(error)) throw error;
                     if (requestBody.case_id || requestBody.suggestion_id) await refreshPrivate(Boolean(requestBody.case_id));
                 } else {
                     setNotice('Publication is unconfirmed. Check publication before trying again.');
                 }
             }
-        }, 'Publication could not be checked. Your draft remains on this device.');
+        }, 'Publication could not be checked. Your draft remains in this tab.');
     }
 
     function startEditorial() {
@@ -198,7 +217,7 @@ export function useVerifierWork({ assignment, onAuthorizedPassage, onRevoked }: 
                 await refreshPrivate(Boolean(draft.caseTarget));
                 setNotice('The private draft changed. Review the current wording before saving again.');
             }
-        }, 'The private draft was not confirmed. Your edit remains on this device.');
+        }, 'The private draft was not confirmed. Your edit remains in this tab.');
     }
 
     function flag(passage: Passage) {
@@ -248,6 +267,6 @@ export function useVerifierWork({ assignment, onAuthorizedPassage, onRevoked }: 
         }, 'The suggestion was not updated. Refresh the queue and compare the current revision.', feedback);
     }
 
-    return { drafts, published, editorial, reports, queueMessage, notice, busy, clearDrafts, putDraft, discardDraft,
+    return { drafts, published, editorial, reports, flagsChecked, suggestionError, queueMessage, notice, busy, clearDrafts, putDraft, discardDraft,
         setNotice, refreshPrivate, publish, startEditorial, saveEditorial, flag, disposition, decideSuggestion };
 }

@@ -48,7 +48,8 @@ def _matching_input(portaudio: pyaudio.PyAudio, session: ActiveSession) -> int:
         info = portaudio.get_device_info_by_index(index)
         host = portaudio.get_host_api_info_by_index(info["hostApi"])["name"]
         if (info["name"] == session.audio_device_name and host == session.audio_host_api
-                and info["maxInputChannels"] >= session.audio_device_channels):
+                and info["maxInputChannels"] == session.audio_device_channels
+                and round(info["defaultSampleRate"]) == session.audio_device_framerate):
             candidates.append(index)
     if len(candidates) != 1:
         raise OSError("The selected audio endpoint is missing or ambiguous.")

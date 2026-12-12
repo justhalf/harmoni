@@ -1,8 +1,9 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useLayoutEffect, useId, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import type { FontSize } from './DisplaySettings';
 import { focusRing, Icon } from './HarmoniUi';
-import { actionId, changedWords, flagLanguage, passageTime, readerPost, ReaderRequestError, readPreference, readTabValue, savePreference, saveTabValue, serviceDate, servicePath } from '../readerProtocol';
+import { actionId, changedWords, flagLanguage, passageTime, readerPost, ReaderRequestError, readPreference, savePreference, serviceDate, servicePath } from '../readerProtocol';
+import type { FlagState, Receipt } from '../hooks/useReaderFlags';
 import type { FlagLanguage, Passage, Service } from '../readerProtocol';
 
 export const primaryButton = `min-h-11 rounded-lg bg-[var(--harmoni-primary)] px-4 py-2 text-sm font-semibold text-[var(--harmoni-on-primary)] enabled:hover:brightness-110 disabled:opacity-55 ${focusRing}`;
@@ -19,7 +20,7 @@ export function ReaderPanel({ id, title, titleAction, children, onClose, modal =
 }) {
     const panel = useRef<HTMLElement>(null);
     const closeButton = useRef<HTMLButtonElement>(null);
-    useEffect(() => {
+    useLayoutEffect(() => {
         closeButton.current?.focus({ preventScroll: true });
     }, []);
 
@@ -84,14 +85,14 @@ function PreferenceOptions<T extends string>({ label, options, value, onChange }
     return (
         <fieldset>
             <legend className="mb-1 text-sm font-semibold">{label}</legend>
-            <div className="grid grid-cols-3 gap-1 rounded-xl border border-[var(--harmoni-divider)] p-1">
+            <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,5.25rem),1fr))] gap-1 rounded-xl border border-[var(--harmoni-divider)] p-1">
                 {options.map(option => (
                     <button
                         key={option.value}
                         type="button"
                         aria-pressed={value === option.value}
                         onClick={() => onChange(option.value)}
-                        className={`flex min-h-11 items-center justify-center gap-1 rounded-lg px-1 text-sm aria-pressed:bg-[var(--harmoni-primary)] aria-pressed:font-bold aria-pressed:text-[var(--harmoni-on-primary)] ${focusRing}`}
+                        className={`flex min-h-11 items-center justify-center gap-1 rounded-lg border-2 border-transparent px-1 text-sm aria-pressed:border-[var(--harmoni-boundary)] aria-pressed:bg-[var(--harmoni-primary)] aria-pressed:font-bold aria-pressed:text-[var(--harmoni-on-primary)] ${focusRing}`}
                     >
                         <span aria-hidden="true" className={value === option.value ? undefined : 'invisible'}>✓</span>{option.label}
                     </button>
@@ -175,17 +176,6 @@ export function PassageDetails({ passage, before, both = false }: { passage: Pas
     );
 }
 
-interface FlagAction {
-    action_id: string;
-    observed_revision: number;
-    language: FlagLanguage;
-    edition_id?: string;
-}
-export interface Receipt {
-    receipt_id: string;
-    language: FlagLanguage;
-}
-
 export function FlagReceipt({ receipt, service, passage }: { receipt: Receipt; service: Service; passage: Passage }) {
     const time = passageTime(passage.start_ms);
     const language = receipt.language === 'id' ? 'Indonesian'
@@ -201,69 +191,26 @@ export function FlagReceipt({ receipt, service, passage }: { receipt: Receipt; s
 
 const flagButtonClass = `grid size-11 place-items-center rounded-lg ${focusRing}`;
 
-export function FlagComposer({ service, passage, editionId, online, recheck, onCancel, onReceipt }: {
+export function FlagComposer({ service, passage, state, onCancel, onSend }: {
     service: Service;
     passage: Passage;
-    editionId: string | null;
-    online: boolean;
-    recheck: () => Promise<boolean>;
+    state: FlagState;
     onCancel: () => void;
-    onReceipt: (receipt: Receipt) => void;
+    onSend: (language: FlagLanguage) => void;
 }) {
-    const pendingKey = `harmoni-flag-v2:${service.service_id}:${editionId ?? 'live'}:${passage.passage_id}:${passage.revision}`;
-    const [action, setAction] = useState(() => readTabValue<FlagAction>(pendingKey));
+    const { action, sending, error, refused } = state;
     const [id, setId] = useState(action?.language === 'id' || action?.language === 'both');
     const [en, setEn] = useState(action?.language === 'en' || action?.language === 'both');
-    const [error, setError] = useState(action ? 'Flag awaiting connection. Retry when you are ready.' : '');
-    const [refused, setRefused] = useState(false);
-    const [sending, setSending] = useState(false);
-    const inFlight = useRef(false);
-    const mounted = useRef(true);
-    useEffect(() => {
-        mounted.current = true;
-        return () => { mounted.current = false; };
-    }, []);
 
-    const submit = async (event: FormEvent) => {
+    const closeButton = useRef<HTMLButtonElement>(null);
+    useLayoutEffect(() => {
+        // Sending disables the focused submit control. Keep Escape and Tab inside the dialog.
+        if (sending) closeButton.current?.focus({ preventScroll: true });
+    }, [sending]);
+
+    const submit = (event: FormEvent) => {
         event.preventDefault();
-        if (inFlight.current || refused) return;
-        inFlight.current = true;
-        setSending(true);
-        setError('');
-        const nextAction = action ?? {
-            action_id: actionId(), observed_revision: passage.revision, language: flagLanguage(id, en),
-            ...(editionId ? { edition_id: editionId } : {}),
-        };
-        setAction(nextAction);
-        saveTabValue(pendingKey, nextAction);
-        try {
-            if (!online) throw new Error('Offline');
-            if (action && !(await recheck())) {
-                saveTabValue(pendingKey, null);
-                setRefused(true);
-                setError('This passage or its access has changed. Open it again to review the current wording.');
-                return;
-            }
-            const result = await readerPost<Receipt>(servicePath(
-                service.service_id, `passages/${encodeURIComponent(passage.passage_id)}/flags`,
-            ), nextAction);
-            saveTabValue(pendingKey, null);
-            if (mounted.current) onReceipt(result);
-        } catch (failure) {
-            if (failure instanceof ReaderRequestError && [401, 403, 404, 409, 422].includes(failure.status)) {
-                saveTabValue(pendingKey, null);
-                setRefused(true);
-                setError('This passage or its access has changed. Open it again to review the current wording.');
-            } else if (failure instanceof ReaderRequestError && failure.status === 429) {
-                const delay = Number(failure.retryAfter);
-                setError(delay > 0 ? `Too many flags. Retry in ${delay} seconds.` : 'Too many flags. Wait a moment before retrying.');
-            } else {
-                setError('Flag awaiting connection. Your report has not been confirmed.');
-            }
-        } finally {
-            inFlight.current = false;
-            setSending(false);
-        }
+        if (!sending && !refused) onSend(flagLanguage(id, en));
     };
 
     return (
@@ -277,9 +224,9 @@ export function FlagComposer({ service, passage, editionId, online, recheck, onC
                         ['ID', 'Indonesian (ID)', id, setId],
                         ['EN', 'English (EN)', en, setEn],
                     ] as const).map(([label, name, pressed, setPressed]) => (
-                        <button key={label} type="button" aria-label={name} aria-pressed={pressed} disabled={action !== null}
+                        <button key={label} type="button" aria-label={name} aria-pressed={pressed} disabled={Boolean(action || refused)}
                             className={flagButtonClass} onClick={() => setPressed(!pressed)}>
-                            <span className={`grid h-6 w-8 place-items-center rounded border text-xs font-semibold ${pressed ? 'border-[var(--harmoni-primary)] bg-[var(--harmoni-primary)] text-[var(--harmoni-on-primary)] shadow-[inset_0_-2px_var(--harmoni-gold)]' : 'border-[var(--harmoni-boundary)]'}`}>{label}</span>
+                            <span className={`grid h-6 w-8 place-items-center rounded border text-xs font-semibold ${pressed ? 'border-[var(--harmoni-boundary)] bg-[var(--harmoni-primary)] text-[var(--harmoni-on-primary)] shadow-[inset_0_-2px_var(--harmoni-gold)]' : 'border-[var(--harmoni-boundary)]'}`}>{label}</span>
                         </button>
                     ))}
                 </div>
@@ -288,7 +235,7 @@ export function FlagComposer({ service, passage, editionId, online, recheck, onC
                     <button className={primaryButton} type="submit" disabled={sending || refused}>
                         {sending ? 'Sending…' : action ? 'Retry flag' : 'Flag for review'}
                     </button>
-                    <button className={secondaryButton} type="button" onClick={onCancel}>Cancel</button>
+                    <button ref={closeButton} className={secondaryButton} type="button" onClick={onCancel}>{action || refused ? 'Close' : 'Cancel'}</button>
                 </div>
             </form>
         </div>
@@ -298,6 +245,7 @@ export function FlagComposer({ service, passage, editionId, online, recheck, onC
 interface SubscriptionResult {
     status: 'subscribed' | 'canceled';
     cancel_token?: string;
+    email_delivery?: Service['email_delivery'];
 }
 
 function SubscriptionForm({ service, released }: { service: Service; released: boolean }) {
@@ -305,6 +253,12 @@ function SubscriptionForm({ service, released }: { service: Service; released: b
     const emailId = useId();
     const [token, setToken] = useState(() => readPreference(subscriptionKey));
     const [email, setEmail] = useState('');
+    const [confirmedDelivery, setConfirmedDelivery] = useState<{ service: Service; status: Service['email_delivery'] }>();
+    // The receipt covers the immediate response. A newer service poll can confirm synchronization.
+    const latestDelivery = confirmedDelivery && confirmedDelivery.service === service ? confirmedDelivery.status : service.email_delivery;
+    const delivery = latestDelivery === 'pending' || latestDelivery === 'ready'
+        ? latestDelivery : 'disabled';
+    const requestedFor = `${service.name} on ${serviceDate(service)}`;
     const [consent, setConsent] = useState(false);
     const [result, setResult] = useState<'subscribed' | 'canceled' | null>(token ? 'subscribed' : null);
     const [error, setError] = useState('');
@@ -314,7 +268,7 @@ function SubscriptionForm({ service, released }: { service: Service; released: b
 
     const send = async (event: FormEvent) => {
         event.preventDefault();
-        if (inFlight.current || !consent) return;
+        if (inFlight.current || !consent || released || delivery === 'disabled') return;
         inFlight.current = true;
         setBusy(true);
         setError('');
@@ -324,6 +278,7 @@ function SubscriptionForm({ service, released }: { service: Service; released: b
             const response = await readerPost<SubscriptionResult>(servicePath(service.service_id, 'subscriptions'), {
                 email: address, consent: true, action_id: request.current.id,
             });
+            setConfirmedDelivery({ service, status: response.email_delivery ?? delivery });
             setResult(response.status);
             setToken(response.cancel_token ?? null);
             savePreference(subscriptionKey, response.cancel_token ?? null);
@@ -333,7 +288,7 @@ function SubscriptionForm({ service, released }: { service: Service; released: b
             } else if (failure instanceof ReaderRequestError && [404, 405, 501].includes(failure.status)) {
                 setError('Email delivery is unavailable for this service.');
             } else if (failure instanceof ReaderRequestError && failure.status === 409) {
-                setError('Email enrollment has closed. Open the released PDF for this service.');
+                setError('Email enrollment is unavailable. Check Your services for a released PDF.');
             } else {
                 setError('Email delivery could not be saved. Try again.');
             }
@@ -353,6 +308,7 @@ function SubscriptionForm({ service, released }: { service: Service; released: b
             setResult('canceled');
             savePreference(subscriptionKey, null);
             setToken(null);
+            setConfirmedDelivery(undefined);
             setConsent(false);
             request.current = null;
         } catch {
@@ -366,7 +322,15 @@ function SubscriptionForm({ service, released }: { service: Service; released: b
     if (result === 'subscribed') {
         return (
             <div className="space-y-2 text-sm">
-                <p role="status">Email delivery saved for {service.name} on {serviceDate(service)}.</p>
+                <p role="status">
+                    {delivery === 'disabled'
+                        ? `Email delivery is unavailable for ${requestedFor}. You can still cancel your earlier request.`
+                        : released
+                            ? `The bilingual PDF for ${requestedFor} has been released.`
+                            : delivery === 'pending'
+                                ? `Request saved for ${requestedFor}. Waiting for the archive.`
+                                : `You’ll receive one bilingual PDF when ${requestedFor} is released.`}
+                </p>
                 {token && <button className={secondaryButton} type="button" disabled={busy} onClick={() => void cancel()}>Cancel email delivery</button>}
                 {error && <p role="alert" className="text-[var(--harmoni-fault)]">{error}</p>}
             </div>
@@ -374,12 +338,16 @@ function SubscriptionForm({ service, released }: { service: Service; released: b
     }
     if (released) return <div className="space-y-2 text-sm">
         {result === 'canceled' && <p role="status">Future email delivery canceled for {service.name} on {serviceDate(service)}.</p>}
-        <p>Email enrollment has closed for this edition. You can download the bilingual PDF.</p>
+        {delivery !== 'disabled' && <p>Email enrollment has closed for this edition. You can download the bilingual PDF.</p>}
     </div>;
+    if (delivery === 'disabled') {
+        return result === 'canceled' ? <p role="status" className="text-sm">Email delivery canceled for {requestedFor}.</p> : null;
+    }
     return (
         <form onSubmit={send} className="space-y-3 text-sm">
             {result === 'canceled' && <p role="status">Email delivery canceled for {service.name} on {serviceDate(service)}.</p>}
             <p>Get one email for {service.name} on {serviceDate(service)} with one PDF containing the complete Indonesian transcript and English translation.</p>
+            {delivery === 'pending' && <p>Requests are saved here until the archive connects.</p>}
             <label htmlFor={emailId} className="block font-semibold">Email address</label>
             <input id={emailId} className={readerField} type="email" autoComplete="email" value={email} required onChange={event => setEmail(event.target.value)} />
             <label className={`flex min-h-11 items-center gap-3 rounded ${focusRing}`}>
@@ -402,27 +370,31 @@ export function ReaderServices({ service, services, current, editionId, busy, er
     onOpen: (service: Service) => void;
     onJoin: (service: Service) => void;
 }) {
-    const join = current && current.service_id !== service?.service_id;
+    const join = current?.state === 'live' && current.service_id !== service?.service_id &&
+        !services.some(item => item.service_id === current.service_id);
+    const others = services.filter(item => item.service_id !== service?.service_id);
+    const showPdf = service && (editionId || service.email_delivery === 'pending' || service.email_delivery === 'ready' ||
+        readPreference(`harmoni-pdf-subscription:${service.service_id}`));
     return (
         <div className="space-y-4">
             {service
-                ? <p><strong>{service.name}</strong> <span className="text-sm text-[var(--harmoni-secondary)]">· {serviceDate(service)}</span></p>
+                ? <p><strong>{service.name} · Reading</strong> <span className="text-sm text-[var(--harmoni-secondary)]">· {serviceDate(service)}</span></p>
                 : <p className="text-sm text-[var(--harmoni-secondary)]">This browser has no service open.</p>}
-            {services.length > 1 && (
+            {others.length > 0 && (
                 <ul className="divide-y divide-[var(--harmoni-divider)] rounded-lg border border-[var(--harmoni-divider)]">
-                    {services.map(item => (
+                    {others.map(item => (
                         <li key={item.service_id}>
-                            <button type="button" disabled={busy} aria-current={item.service_id === service?.service_id ? 'true' : undefined}
-                                onClick={() => onOpen(item)} className={`min-h-11 w-full rounded-lg px-3 text-left text-sm hover:bg-[var(--harmoni-surface)] aria-[current=true]:font-bold ${focusRing}`}>
-                                {item.name} · {serviceDate(item)}
+                            <button type="button" disabled={busy}
+                                onClick={() => onOpen(item)} className={`min-h-11 w-full rounded-lg px-3 text-left text-sm hover:bg-[var(--harmoni-surface)] ${focusRing}`}>
+                                Open {item.name} · {serviceDate(item)}
                             </button>
                         </li>
                     ))}
                 </ul>
             )}
-            {join && <button className={primaryButton} type="button" disabled={busy} onClick={() => onJoin(current)}>Join current service · {current.name}</button>}
+            {join && current && <button className={primaryButton} type="button" disabled={busy} onClick={() => onJoin(current)}>Join {current.name}</button>}
             {error && <p role="alert" className="text-sm text-[var(--harmoni-fault)]">{error}</p>}
-            {service && (
+            {service && showPdf && (
                 <section className="space-y-2 border-t border-[var(--harmoni-divider)] pt-3" aria-label="Bilingual PDF">
                     <h3 className="text-sm font-semibold">Bilingual PDF</h3>
                     {editionId && <a className={`${secondaryButton} inline-flex items-center`} href={servicePath(service.service_id, `editions/${encodeURIComponent(editionId)}/pdf`)} download>Download the bilingual PDF</a>}

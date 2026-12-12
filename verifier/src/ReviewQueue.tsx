@@ -1,13 +1,17 @@
 import type { ReactNode } from 'react';
-import { formatPosition, singaporeTime, type Passage, type ReviewCase, type Suggestion } from './api';
+import { formatPosition, languageLabels, reportedLanguages, singaporeTime, type Passage, type ReviewCase, type Suggestion } from './api';
 import { card, secondary } from './ui';
 import { BilingualText } from './PassageEditor';
 
-export default function ReviewQueue({ reports, suggestions, passages, message, reportId, suggestionId, editor, onReport, onSuggestion }: {
+export default function ReviewQueue({ reports, suggestions, passages, message, checkingSuggestions, suggestionError, openFlagCount, onRetry, reportId, suggestionId, editor, onReport, onSuggestion }: {
     reports: ReviewCase[];
     suggestions: Suggestion[];
     passages: Passage[];
     message: string;
+    checkingSuggestions: boolean;
+    suggestionError: boolean;
+    openFlagCount?: number;
+    onRetry?: () => void;
     reportId?: string;
     suggestionId?: string;
     editor?: ReactNode;
@@ -18,16 +22,31 @@ export default function ReviewQueue({ reports, suggestions, passages, message, r
     const pending = suggestions.filter((suggestion) => suggestion.state === 'open' || suggestion.state === 'pending');
 
     return <section aria-label="Private review queue" className="grid gap-2">
-        {message && <p role="status" className="px-3 text-sm">{message}</p>}
-        {cases.length === 0 && pending.length === 0 && !message && <p className="px-3">No open review items.</p>}
+        {(message || suggestionError) && <div className="flex flex-wrap items-center gap-2 px-3">
+            <p role="status" className="text-sm text-[var(--harmoni-caution)]">
+                {message} {message && openFlagCount !== undefined && 'Showing the last known flags.'}
+                {suggestionError && ' Suggestions could not be refreshed.'}
+            </p>
+            {onRetry && <button className={secondary} type="button" onClick={onRetry}>Try again</button>}
+        </div>}
+        {!message && openFlagCount === undefined && <p className="px-3" role="status">Checking flags…</p>}
+        {!message && !suggestionError && openFlagCount !== undefined && <p role="status" className="px-3 text-sm">
+            {checkingSuggestions ? 'Checking suggestions…' : pending.length === 0 && cases.length === 0 ? 'No open review items.'
+                : `${openFlagCount} open flag${openFlagCount === 1 ? '' : 's'} · ${pending.length} suggestion${pending.length === 1 ? '' : 's'}`}
+        </p>}
         {cases.map((report) => {
             const passage = passages.find((item) => item.passage_id === report.passage_id) ?? report.current;
             const count = report.counts && Object.values(report.counts).reduce((sum, amount) => sum + amount, 0);
+            const reported = reportedLanguages(report);
             const isOpen = report.case_id === reportId;
             return <article key={report.case_id} className={`${card} grid gap-2 p-3`}>
-                <h3 className="font-semibold">{report.source === 'audience' ? 'Audience flag' : 'Verifier flag'}</h3>
+                <h3 className="flex flex-wrap justify-between gap-1 font-semibold">
+                    {report.source === 'audience' ? 'Audience flag' : 'Verifier flag'}
+                    <span className="text-sm text-[var(--harmoni-gold-text)]">{reported.length
+                        ? reported.map(language => languageLabels[language]).join(' and ') : 'Whole passage'}</span>
+                </h3>
                 <p className="text-sm">{passage && `${formatPosition(passage.start_ms)} · `}Revision {report.observed_revision}
-                    {count != null && ` · ${count} reporting browsers`}
+                    {count != null && ` · ${count} reporting browser${count === 1 ? '' : 's'}`}
                     {report.state === 'resolved' && ' · Resolved'}
                     {report.state === 'dismissed' && ' · Dismissed'}</p>
                 {report.created_at > 0 && <p className="text-sm text-[var(--harmoni-secondary)]">{singaporeTime(report.created_at)}</p>}

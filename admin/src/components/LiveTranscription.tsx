@@ -325,7 +325,8 @@ export default function LiveTranscription({
             <div className="flex items-center justify-between gap-2 border-b border-harmoni-divider px-3 py-2 sm:px-4">
                 <div className="min-w-0">
                     <h2 id={headingId} className="text-lg font-bold">{isRehearsal ? 'Rehearsal captions' : 'Caption preview'}</h2>
-                    <p role={isRehearsal ? (error ? 'alert' : 'status') : undefined} className="text-xs text-harmoni-muted">{headerStatus}</p>
+                    {(isRehearsal || error || connection !== 'connected') && <p role={error ? 'alert' : 'status'}
+                        className="text-xs text-harmoni-muted">{headerStatus}</p>}
                 </div>
                 <div ref={displayMenu} className="relative shrink-0" onKeyDown={event => {
                     if (event.key !== 'Escape' || !options) return;
@@ -334,11 +335,11 @@ export default function LiveTranscription({
                     menuTrigger.current?.focus();
                 }}>
                     <button ref={menuTrigger} type="button" className={ACTION} aria-expanded={options} aria-controls={options ? `${headingId}-options` : undefined} onClick={() => setOptions(!options)}>Options</button>
-                    {options && <div id={`${headingId}-options`} className="absolute right-0 top-full z-10 mt-2 grid w-[min(17rem,calc(100vw-3rem))] gap-2 rounded-xl border border-harmoni-border bg-harmoni-inset p-3 shadow-lg">
+                    {options && <div id={`${headingId}-options`} className="absolute right-0 top-full z-10 mt-2 grid max-h-[min(60dvh,24rem)] w-[min(18rem,calc(100vw_-_3rem))] gap-2 overflow-y-auto rounded-xl border border-harmoni-border bg-harmoni-inset p-3 shadow-lg">
                         <p className="text-sm font-bold">Text size</p>
-                        <div role="group" aria-label="Text size" className="grid grid-cols-3 gap-1">
+                        <div role="group" aria-label="Text size" className="flex flex-wrap gap-1">
                             {(['small', 'regular', 'large'] as const).map(size => <button key={size} type="button" aria-pressed={fontSize === size}
-                                className={`${ACTION} gap-1 px-1 capitalize aria-pressed:border-harmoni-primary aria-pressed:bg-harmoni-primary aria-pressed:font-bold aria-pressed:text-harmoni-on-primary aria-pressed:hover:bg-harmoni-primary`} onClick={() => {
+                                className={`${FOCUS} inline-flex min-h-11 flex-auto items-center justify-center gap-1 rounded-lg border border-harmoni-border px-1 py-2 text-sm font-semibold capitalize hover:bg-harmoni-surface aria-pressed:bg-harmoni-primary aria-pressed:font-bold aria-pressed:text-harmoni-on-primary aria-pressed:hover:bg-harmoni-primary`} onClick={() => {
                                 setFontSize(size);
                                 localStorage.setItem('adminFontSize', size);
                             }}><span aria-hidden="true" className={fontSize === size ? undefined : 'invisible'}>✓</span>{size}</button>)}

@@ -13,3 +13,31 @@
         @apply focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--harmoni-focus)];
     }
 }
+
+.verifier-masthead button:focus-visible {
+    outline-color: var(--harmoni-gold);
+}
+
+.verifier-switch {
+    @apply inline-flex min-h-11 items-center justify-center gap-1 rounded-md border border-transparent px-2 py-2 text-sm font-semibold;
+}
+
+.verifier-switch[aria-pressed="true"] {
+    color: var(--harmoni-on-primary);
+    background-color: var(--harmoni-primary);
+    border-color: var(--harmoni-boundary);
+}
+
+.verifier-switch[aria-pressed="true"]::before {
+    content: '';
+    width: .45rem;
+    height: .75rem;
+    border: solid currentColor;
+    border-width: 0 2px 2px 0;
+    transform: translateY(-.1rem) rotate(45deg);
+}
+
+@media (forced-colors: active) {
+    .verifier-masthead button:focus-visible { outline-color: Highlight; }
+    .verifier-switch[aria-pressed="true"] { border-color: Highlight; }
+}

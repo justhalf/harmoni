@@ -61,6 +61,10 @@ class RehearsalRun:
 _running: RehearsalRun | None = None
 
 
+def rehearsal_active() -> bool:
+    return _running is not None and not _running.playback.done()
+
+
 async def stop_rehearsal_for_live_start() -> None:
     """Free the rehearsal's provider stream before the service connects."""
     if _running is not None:

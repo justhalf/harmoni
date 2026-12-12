@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import os
+from urllib.parse import urlsplit
 import secrets
 import sqlite3
 import time
@@ -447,9 +449,50 @@ class HostedStore:
             return connection.execute("SELECT payload FROM hosted_pdfs WHERE edition_id=?",
                                       (edition["edition_id"],)).fetchone()[0]
 
+    def email_delivery(self, service_id: str, connection: sqlite3.Connection | None = None) -> str:
+        """Only collect contacts for services explicitly provisioned by the maintainer."""
+        enabled = {item.strip() for item in os.getenv("HARMONI_EMAIL_SERVICES", "").split(",") if item.strip()}
+        if not enabled:
+            return "disabled"
+        if connection is None:
+            with self.services.transaction(write=False) as db:
+                return self.email_delivery(service_id, db)
+        name = self.services._service(connection, service_id)["name"]
+        if not enabled.intersection({service_id, name}):
+            return "disabled"
+        if self.archive_authority:
+            factory = os.getenv("HARMONI_MAIL_FACTORY", "").split(":")
+            configured = len(factory) == 2 and all(factory) and "@" in os.getenv("HARMONI_MAIL_FROM", "")
+            return "ready" if configured else "disabled"
+
+        # The booth can prove eligibility handoff, not mail-worker health.
+        try:
+            target = urlsplit(os.getenv("HARMONI_ARCHIVE_URL", ""))
+            loopback = target.scheme == "http" and target.hostname in {"127.0.0.1", "::1", "localhost"}
+            if ((target.scheme != "https" and not loopback) or not target.hostname or target.username
+                    or target.password or target.path not in ("", "/") or target.query or target.fragment
+                    or len(os.getenv("HARMONI_ARCHIVE_KEY", "").encode()) < 32):
+                return "disabled"
+            _ = target.port  # Reject a malformed port before accepting contact details.
+        except ValueError:
+            return "disabled"
+        if connection.execute(
+            "SELECT 1 FROM transfer_outbox WHERE service_id=? AND acknowledged_at IS NULL LIMIT 1",
+            (service_id,),
+        ).fetchone():
+            return "pending"
+        row = connection.execute(
+            """SELECT acknowledged_at FROM hosted_transfer_messages
+               WHERE service_id=? AND component='eligibility' ORDER BY sequence DESC LIMIT 1""",
+            (service_id,),
+        ).fetchone()
+        return "ready" if row and row[0] is not None else "pending"
+
     def subscribe(self, service_id: str, identity: str | None, email: str, action_id: str) -> dict[str, Any]:
         with self.services.transaction() as connection:
             reader_id = self.services.authorize_reader(identity, service_id, connection)
+            if self.email_delivery(service_id, connection) == "disabled":
+                raise HostedError(409, "Email delivery is unavailable for this service.")
             reader = _reader_digest(reader_id)
             payload = {"email": email, "consent": CONSENT_VERSION}
             prior = action_receipt(connection, service_id, "subscribe", reader, action_id, payload)

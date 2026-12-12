@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from clip_result import PassageClip
 from hosted_editorial import HostedError, HostedStore, canonical_json, digest
 
 TRANSFER_SCHEMA = """
@@ -31,6 +32,15 @@ CREATE TABLE IF NOT EXISTS hosted_day_checkpoints (
     service_id TEXT NOT NULL,
     service_state TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS hosted_clip_details (
+    service_id TEXT NOT NULL,
+    passage_id TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    requested_ms INTEGER,
+    reason TEXT,
+    PRIMARY KEY (service_id, passage_id, sha256)
+);
 CREATE TABLE IF NOT EXISTS hosted_audio_clips (
     service_id TEXT NOT NULL,
     passage_id TEXT NOT NULL,
@@ -46,7 +56,7 @@ PROTOCOL_VERSION = 1
 MAX_WIRE_BYTES = 32 * 1024 * 1024
 MAX_CLIP_BYTES = 4 * 1024 * 1024
 COMPONENTS = ("transcript", "eligibility", "audio")
-AUDIO_CALLBACK = Callable[[str, str, int], tuple[bytes, str] | None]
+AUDIO_CALLBACK = Callable[[str, str, int], PassageClip | tuple[bytes, str] | None]
 
 
 def sign(key: bytes, purpose: str, raw: bytes) -> str:
@@ -171,11 +181,14 @@ class ArchiveTransfer:
             if len(wav) > MAX_CLIP_BYTES:
                 clips.append({"passage_id": passage_id, "status": "unavailable"})
                 continue
+            details = {}
+            if isinstance(result, PassageClip):
+                details = {"duration_ms": result.duration_ms, "requested_ms": result.requested_ms, "reason": result.reason}
             clip_sha = hashlib.sha256(wav).hexdigest()
             with self.services.transaction() as connection:
                 self._queue(connection, service_id, f"audio:{passage_id}",
                             {"passage_id": passage_id, "status": status, "sha256": clip_sha,
-                             "wav": base64.b64encode(wav).decode("ascii")})
+                             "wav": base64.b64encode(wav).decode("ascii"), **details})
             clips.append({"passage_id": passage_id, "status": status, "sha256": clip_sha})
         with self.services.transaction() as connection:
             self._queue(connection, service_id, "audio", {"clips": clips})
@@ -398,6 +411,19 @@ class ArchiveTransfer:
             (service_id, passage_id, sha, payload["status"], wav, sequence),
         )
 
+        if "duration_ms" in payload:
+            duration = payload["duration_ms"]
+            requested = payload.get("requested_ms")
+            reason = payload.get("reason")
+            if (reason not in (None, "size_limit", "missing_audio") or type(duration) is not int
+                    or not 0 <= duration <= 45000
+                    or (requested is not None and (type(requested) is not int or not 0 <= requested < 2**63))):
+                raise HostedError(422, "Invalid playback range.")
+            connection.execute(
+                "INSERT OR REPLACE INTO hosted_clip_details VALUES (?,?,?,?,?,?)",
+                (service_id, passage_id, sha, duration, requested, reason),
+            )
+
     @staticmethod
     def _check_audio_manifest(connection: sqlite3.Connection, service_id: str, payload: dict[str, Any]) -> None:
         for clip in payload["clips"]:
@@ -410,13 +436,17 @@ class ArchiveTransfer:
             if row is None or row["sha256"] != clip["sha256"]:
                 raise HostedError(409, "A clip is still pending.")
 
-    def clip(self, service_id: str, passage_id: str, context: int) -> tuple[bytes, str] | None:
+    def clip(self, service_id: str, passage_id: str, context: int) -> PassageClip | tuple[bytes, str] | None:
         with self.services.connection() as connection:
             row = connection.execute(
-                """SELECT wav,status FROM hosted_audio_clips WHERE service_id=? AND passage_id=?
+                """SELECT wav,status,duration_ms,requested_ms,reason FROM hosted_audio_clips
+                   LEFT JOIN hosted_clip_details USING(service_id, passage_id, sha256)
+                   WHERE service_id=? AND passage_id=?
                    ORDER BY (status='ready') DESC,sequence DESC LIMIT 1""", (service_id, passage_id),
             ).fetchone()
             if row:
+                if row["duration_ms"] is not None:
+                    return PassageClip(row["wav"], row["status"], row["duration_ms"], row["requested_ms"], row["reason"])
                 return row["wav"], row["status"]
             complete = connection.execute(
                 "SELECT 1 FROM hosted_receipts WHERE service_id=? AND component='audio'", (service_id,),

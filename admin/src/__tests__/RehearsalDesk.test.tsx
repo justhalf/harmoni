@@ -49,6 +49,7 @@ describe('Private rehearsal', () => {
     let production = false;
 
     beforeEach(() => {
+        window.history.replaceState(null, '', '/');
         localStorage.clear();
         production = false;
         TestSocket.connections = [];
@@ -227,6 +228,32 @@ describe('Private rehearsal', () => {
         fireEvent.click(screen.getByRole('button', { name: 'Live service' }));
         expect(selected.close).toHaveBeenCalledOnce();
         expect(mockFetch.mock.calls.some(([url]) => url === '/api/admin/session/toggle' || url === '/api/admin/audio-device')).toBe(false);
+    });
+
+    it('restores the private screen after reload with only its input preview connected', async () => {
+        await login();
+        const { start } = await enterRehearsal();
+        expect(screen.getByText('Input preview')).toBeVisible();
+        fireEvent.click(start);
+        await waitFor(() => expect(TestSocket.connections).toHaveLength(3));
+        const active = TestSocket.connections[2];
+        act(() => {
+            active.open();
+            active.deliver(streamStatus('live'));
+        });
+        expect(screen.getByText('Rehearsal running')).toBeVisible();
+        expect(window.location.search).toBe('?desk=rehearsal');
+        cleanup();
+        expect(active.close).toHaveBeenCalledOnce();
+        TestSocket.connections = [];
+        render(<AdminApp />);
+        expect(await screen.findByRole('button', { name: 'Start rehearsal' })).toBeVisible();
+        expect(screen.queryByRole('button', { name: 'End rehearsal' })).toBeNull();
+        const meters = TestSocket.connections.filter(socket => socket.url.endsWith('/rehearsal'));
+        expect(meters).toHaveLength(1);
+        act(() => meters[0].open());
+        expect(JSON.parse(meters[0].send.mock.calls[0][0])).toMatchObject({ meter_only: true });
+        expect(mockFetch.mock.calls.some(([url]) => url === '/api/admin/session/toggle')).toBe(false);
     });
 
     it('refuses to start a private run when production is already active', async () => {

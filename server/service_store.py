@@ -51,6 +51,10 @@ CREATE TABLE IF NOT EXISTS services (
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_production ON services((1))
     WHERE state IN ('live', 'ending');
 CREATE INDEX IF NOT EXISTS service_day_started ON services(day, started_at);
+CREATE TABLE IF NOT EXISTS capture_inventory (
+    service_id TEXT NOT NULL REFERENCES services(service_id),
+    segment_id TEXT NOT NULL, error TEXT, PRIMARY KEY(service_id,segment_id)
+);
 CREATE TABLE IF NOT EXISTS passages (
     passage_id TEXT PRIMARY KEY, service_id TEXT NOT NULL REFERENCES services(service_id),
     position INTEGER NOT NULL, revision INTEGER NOT NULL,
@@ -581,6 +585,23 @@ class ServiceStore:
     def sealed_service_ids(self) -> list[str]:
         with self.connection() as db:
             return [row[0] for row in db.execute("SELECT service_id FROM services WHERE state IN ('ended','interrupted')")]
+
+    def note_capture(self, service_id: str, segments: tuple[str, ...], error: str | None) -> None:
+        """Keep the expected segment IDs independently of the recording volume.
+
+        An empty ID marks a write failure, including a writer that never opened.
+        A later successful segment must not erase a gap in the recording.
+        """
+        with self.transaction() as db:
+            db.executemany("INSERT OR IGNORE INTO capture_inventory VALUES (?,?,NULL)",
+                           [(service_id, segment) for segment in segments])
+            if error:
+                db.execute("INSERT OR IGNORE INTO capture_inventory VALUES (?,'',?)", (service_id, error))
+
+    def capture_inventory(self, service_ids: set[str]) -> dict[str, dict[str, str | None]]:
+        with self.connection() as db:
+            return {sid: dict(db.execute("SELECT segment_id,error FROM capture_inventory WHERE service_id=?", (sid,)))
+                    for sid in service_ids}
 
     def _passage(self, db: sqlite3.Connection, service_id: str, passage_id: str) -> sqlite3.Row:
         return _found(db.execute(

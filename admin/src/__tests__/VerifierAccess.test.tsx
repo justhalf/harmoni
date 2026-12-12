@@ -127,6 +127,7 @@ describe('Verifier access', () => {
             return access;
         });
         mount();
+        fireEvent.click(await screen.findByLabelText('More invitation actions for Maya'));
         const withdraw = await screen.findByRole('button', { name: 'Withdraw all invitations' });
         expect(screen.getAllByRole('button', { name: 'Replace all invitations' })).toHaveLength(1);
         expect(screen.queryByRole('button', { name: 'Copy link' })).not.toBeInTheDocument();

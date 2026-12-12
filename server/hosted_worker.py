@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from clip_result import PassageClip
 from hosted_archive import AUDIO_CALLBACK, ArchiveTransfer, MAX_WIRE_BYTES, sign, verify
 from hosted_editorial import HostedError, HostedStore, MailProvider, canonical_json
 from service_store import ServiceStore
@@ -85,7 +86,7 @@ def main() -> int:
             services = ServiceStore(root / "harmoni.sqlite3")
             archive = ArchiveTransfer(HostedStore(services))
 
-            def read_clip(service_id: str, passage_id: str, context: int) -> tuple[bytes, str] | None:
+            def read_clip(service_id: str, passage_id: str, context: int) -> PassageClip | None:
                 ranges = services.passage_detail(service_id, passage_id)["audio_ranges"]
                 return passage_clip(service_id, ranges, context)
 

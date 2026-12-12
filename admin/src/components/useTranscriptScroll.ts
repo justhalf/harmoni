@@ -140,8 +140,10 @@ export default function useTranscriptScroll(service: string | number | undefined
         onScroll: (event: UIEvent<HTMLDivElement>) => {
             const pane = event.currentTarget;
             const delta = pane.scrollTop - position.current;
+            // Keep the live baseline until small scroll events add up. Once
+            // paused, even a single pixel changes the reader's anchor.
+            if (!delta || (autoFollow.current && Math.abs(delta) <= motionThreshold)) return;
             position.current = pane.scrollTop;
-            if (Math.abs(delta) <= motionThreshold) return;
             anchor.current = firstVisibleRow(pane);
             if (delta < 0) follow(false);
         },

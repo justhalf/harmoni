@@ -9,3 +9,23 @@ body,
   margin: 0;
   @apply bg-harmoni-shell text-harmoni-ivory;
 }
+
+/* Leave space for the software keyboard and very short landscape displays. */
+@media (min-height: 32rem) {
+  .active-service-controls {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+  }
+
+  .active-service-controls ~ * :focus,
+  .active-service-controls ~ * #audio-details {
+    scroll-margin-top: 13rem;
+  }
+}
+
+@media (max-width: 699px) {
+  .active-service-controls {
+    padding: .625rem;
+  }
+}

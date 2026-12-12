@@ -81,7 +81,7 @@ def monitor_frames(interface: Any, device: dict[str, Any], sample_format: int, s
         while not stop.is_set():
             samples = array("h", stream.read(size, exception_on_overflow=False))
             peak = max((abs(sample) for sample in samples), default=0)
-            emit({"state": "Listening" if peak > 48 else "No signal", "level": round(100 * peak / 32768)})
+            emit({"state": "Listening" if peak > 250 else "No signal", "level": round(100 * peak / 32768)})
     except OSError:
         emit({"state": "Disconnected", "level": 0})
     finally:
@@ -106,7 +106,7 @@ async def check_key(key: str, region: str) -> None:
                             emit({"state": "Key or project permission rejected"})
                             return
                         if event.finished:
-                            emit({"state": "Real-time access verified"})
+                            emit({"state": "Real-time access verified", "verified": True})
                             return
         emit({"state": "Verification stream ended before confirmation"})
     except TimeoutError:

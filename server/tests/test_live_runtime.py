@@ -117,8 +117,26 @@ def test_live_correction_replays_to_same_service_and_local_controls_keep_scope(m
         assert accepted.status_code == 200
         start = {"active": True, "service_id": sid, "run_id": snapshot["run_id"],
                  "expected_sequence": snapshot["sequence"], "action_id": uuid4().hex}
+        changed = {**start, "expected_input": "file:previous.wav"}
+        assert admin.post("/api/admin/session/toggle", headers=credentials, json=changed).status_code == 409
+        assert not session.soniox_activated
         assert admin.post("/api/admin/session/toggle", headers=credentials, json=start).status_code == 200
-        assert spare.post("/api/viewer/resolve", json={"passphrase": session.admin_token}).json()["service"]["service_id"] == sid
+        monkeypatch.setenv("HARMONI_EMAIL_SERVICES", "")
+        selected = spare.post("/api/viewer/resolve", json={"passphrase": session.admin_token}).json()["service"]
+        assert selected["service_id"] == sid and selected["email_delivery"] == "disabled"
+        subscriptions = f"/api/viewer/services/{sid}/subscriptions"
+        opt_in = {"action_id": "mail-test", "email": "test@example.org", "consent": True}
+        assert spare.post(subscriptions, json=opt_in).status_code == 409
+        with main.store.connection() as db:
+            assert not db.execute("SELECT 1 FROM hosted_subscriptions WHERE service_id=?", (sid,)).fetchone()
+        monkeypatch.setenv("HARMONI_EMAIL_SERVICES", sid)
+        monkeypatch.setenv("HARMONI_ARCHIVE_URL", "https://archive.example.org")
+        monkeypatch.setenv("HARMONI_ARCHIVE_KEY", "k" * 32)
+        receipt = spare.post(subscriptions, json=opt_in).json()
+        assert receipt["email_delivery"] == "pending"
+        monkeypatch.setenv("HARMONI_ARCHIVE_URL", "")
+        assert spare.post(subscriptions + "/cancel", json={"cancel_token": receipt["cancel_token"]}).json()["status"] == "canceled"
+
 
         async def publish_sample():
             captured = session.record_audio(b"\x01\x00" * 1600, session.session_start_ts + 0.1)
@@ -162,6 +180,7 @@ def test_live_correction_replays_to_same_service_and_local_controls_keep_scope(m
         assert response.status_code == 200, response.text
         clip = verifier.get(f"/api/verifier/services/{sid}/passages/{pid}/clip")
         assert clip.status_code == 200 and clip.content.startswith(b"RIFF")
+        assert int(clip.headers["X-Clip-Duration-Ms"]) == 100
         for lang, wording in (("id", "Filipi."), ("en", "Philippi.")):
             subtitle_path = f"/api/admin/services/{sid}/subtitles/{lang}"
             assert spare.get(subtitle_path).status_code == 401

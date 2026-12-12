@@ -46,7 +46,10 @@ def assign(services: ServiceStore, service_id: str, name: str) -> tuple[str, dic
 
 
 @pytest.fixture
-def setup(tmp_path):
+def setup(tmp_path, monkeypatch):
+    monkeypatch.setenv("HARMONI_EMAIL_SERVICES", "KU1")
+    monkeypatch.setenv("HARMONI_ARCHIVE_URL", "https://archive.example.org")
+    monkeypatch.setenv("HARMONI_ARCHIVE_KEY", "k" * 32)
     booth = BoothServiceStore(tmp_path / "booth.sqlite3",
                               invitation_keys={"fixture": b"b" * 32}, invitation_key_id="fixture")
     source = HostedStore(booth)
@@ -191,7 +194,11 @@ def test_ku1_and_ku2_eligibility_and_private_audio(setup):
         clip = f'/api/verifier/services/{ku1}/passages/{passage["passage_id"]}/clip'
         assert client.get(clip).status_code == 401
         client.cookies.set("harmoni_verifier", maya)
-        assert client.get(clip).content[:4] == b"RIFF"
+        response = client.get(clip)
+        assert response.content[:4] == b"RIFF"
+        assert response.headers["X-Clip-Context-Available"] == "false"
+        assert source.email_delivery(ku1) == "ready"
+        assert source.email_delivery(ku2) == "disabled"
         booth.revoke_assignment(ku1, assignment["assignment_id"])
         sender.scan()
         transfer(sender, client, key)

@@ -65,6 +65,9 @@ class ActiveSession(BaseModel):
     # in the /health endpoint. If the gap exceeds 5 seconds, audio is considered dead.
     audio_last_received_ts: float = 0.0
     audio_signal: str = "unavailable"
+    last_audio_sent_at: float | None = None
+    last_caption_at: float | None = None
+    last_captured_sent_at: float | None = None
     audio_input_levels: tuple[float, ...] = Field(default=(), exclude=True)
     rehearsal_queue: asyncio.Queue[bytes] | None = Field(default=None, exclude=True)
     soniox_connected: bool = False
@@ -88,7 +91,30 @@ class ActiveSession(BaseModel):
     jwt_secret: str = Field(default_factory=get_jwt_secret)
     model_config = {"arbitrary_types_allowed": True}
     _recording: AudioRecording | None = PrivateAttr(default=None)
-    _exports: set[asyncio.Task[None]] = PrivateAttr(default_factory=set)
+    _exports: dict[asyncio.Task[None], str | None] = PrivateAttr(default_factory=dict)
+    _segments: list[str] = PrivateAttr(default_factory=list)
+    _note_capture: Callable[[str, tuple[str, ...], str | None], None] | None = PrivateAttr(default=None)
+
+    def begin_recording(self, note_capture: Callable[[str, tuple[str, ...], str | None], None]) -> None:
+        self.recording_error = None
+        self._segments = []
+        self._note_capture = note_capture
+
+    def _note_segment(self, segment_id: str | None) -> None:
+        if segment_id:
+            self._segments.append(segment_id)
+        if self._note_capture and self.current_service_id:
+            # Only segment boundaries and the first failure touch SQLite. Keep the
+            # recording loop independent of the database writer lock.
+            task = asyncio.create_task(asyncio.to_thread(
+                self._note_capture, self.current_service_id, (segment_id,) if segment_id else (), self.recording_error,
+            ))
+            self.track_export(task, self.current_service_id)
+
+    async def seal_capture_inventory(self) -> None:
+        if self._note_capture and self.current_service_id:
+            # Idempotent final checkpoint, also covers a transient database error.
+            await asyncio.to_thread(self._note_capture, self.current_service_id, tuple(self._segments), self.recording_error)
 
     def record_audio(self, data: bytes, captured_at: float | None = None) -> bytes:
         if self.current_session_name is None or not data:
@@ -99,6 +125,7 @@ class ActiveSession(BaseModel):
                     self.current_session_name, self.audio_device_framerate, self.audio_device_channels,
                     self.current_service_id,
                 )
+                self._note_segment(self._recording.segment_id)
             recording = self._recording
             start_frame = recording.frames
             recording.write(data)
@@ -108,8 +135,10 @@ class ActiveSession(BaseModel):
                 return CapturedChunk(data, recording.segment_id, start_frame, recording.sample_rate,
                                      recording.channels, max(0, start_ms))
         except OSError as error:
-            self.recording_error = "Could not write the service recording."
-            logger.warning("The service recording writer failed (%s).", type(error).__name__)
+            if not self.recording_error:
+                self.recording_error = "Could not write the complete service recording."
+                self._note_segment(None)
+                logger.warning("The service recording writer failed (%s).", type(error).__name__)
         return data
 
     def finish_recording(self) -> None:
@@ -118,17 +147,25 @@ class ActiveSession(BaseModel):
         recording = self._recording
         self._recording = None
         try:
-            task = recording.finish()
-            self._exports.add(task)
-            task.add_done_callback(self._export_done)
+            self.track_export(recording.finish(), recording.service_id)
         except OSError as error:
-            self.recording_error = "Could not safely close the service recording."
+            # The inventory and the last manifest still identify this segment.
+            # A sealed service must recheck the original PCM before any retry.
             logger.warning("The service recording could not be flushed (%s).", type(error).__name__)
 
+    def track_export(self, task: asyncio.Task[None], service_id: str | None) -> None:
+        self._exports[task] = service_id
+        task.add_done_callback(self._export_done)
+
+    def exporting_services(self) -> set[str | None]:
+        # gather() may finish before the event loop runs the cleanup callback.
+        return {sid for task, sid in self._exports.copy().items() if not task.done()}
+
     def _export_done(self, task: asyncio.Task[None]) -> None:
-        self._exports.discard(task)
+        self._exports.pop(task, None)
         if not task.cancelled() and task.exception() is not None:
-            self.recording_error = "Could not verify the service recording."
+            # A background KU1 failure must not mark a later KU2 as failed.
+            logger.warning("Recording verification needs attention (%s).", type(task.exception()).__name__)
 
     async def drain_exports(self) -> None:
         if self._exports:

@@ -201,7 +201,12 @@ async def test_long_stereo_clip_is_bounded_for_private_archive_transfer() -> Non
     rate = 48000
     source = np.zeros((rate * 25, 2), dtype="<i2")
     segment = await save_segment(rate, source)
-    output, status = recording.passage_clip(SERVICE, [interval(segment, 0, len(source))])
+    result = recording.passage_clip(SERVICE, [interval(segment, 0, len(source))])
+    assert result is not None
+    assert result.headers() == {
+        "X-Clip-Reason": "size_limit", "X-Clip-Requested-Ms": "25000", "X-Clip-Duration-Ms": "21845",
+    }
+    output, status = result
     assert status == "partial"
     assert len(output) <= recording.MAX_CLIP_BYTES
     assert len(clip_data(output)[1]) == (recording.MAX_CLIP_BYTES - 44) // 4

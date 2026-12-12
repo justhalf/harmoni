@@ -52,13 +52,22 @@ $viewport = [Windows.Forms.Panel]::new()
 $viewport.Dock = 'Fill'
 $viewport.AutoScroll = $true
 $form.Controls.Add($viewport)
-$menu.BringToFront()
+$viewport.BringToFront()
+# Scroll a single child so repeated status refreshes preserve the scroll offset.
+$content = [Windows.Forms.Panel]::new()
+$viewport.Controls.Add($content)
+$commandItems = [Collections.Generic.List[object]]::new()
 $ui = @{
     status = @{ phase = 'checking' }
     focus = 0
-    start_request = 0
+    start_request = $null
     job = $null
-    action = ''
+    queued = $null
+    reconcile = $null
+    nextRoutes = [DateTime]::UtcNow.AddSeconds(90)
+    nextPoll = [DateTime]::MinValue
+    nextDraw = [DateTime]::MinValue
+    notice = ''
     error = ''
     firstLaunch = [bool]$StartHosting
     report = $null
@@ -66,38 +75,49 @@ $ui = @{
 $timeline = [Windows.Forms.Panel]::new()
 $timeline.AccessibleName = 'KU workflow'
 $timeline.AccessibleRole = 'List'
-$viewport.Controls.Add($timeline)
+$content.Controls.Add($timeline)
 $timelineHeading = [Windows.Forms.Label]::new()
-$timelineHeading.AutoSize = $true
+$timelineHeading.AutoSize = $false
 $timelineHeading.Font = [Drawing.Font]::new('Segoe UI Semibold', 15)
 $timeline.Controls.Add($timelineHeading)
 $statusHeading = [Windows.Forms.Label]::new()
-$compactStatusFont = [Drawing.Font]::new('Segoe UI Semibold', 31)
-$wideStatusFont = [Drawing.Font]::new('Segoe UI Semibold', 38)
+$compactStatusFont = [Drawing.Font]::new('Segoe UI Semibold', 26)
+$wideStatusFont = [Drawing.Font]::new('Segoe UI Semibold', 32)
 $statusHeading.AccessibleRole = 'StaticText'
-$viewport.Controls.Add($statusHeading)
+$content.Controls.Add($statusHeading)
 $instruction = [Windows.Forms.Label]::new()
 $instruction.Font = [Drawing.Font]::new('Segoe UI', 17)
-$viewport.Controls.Add($instruction)
+$content.Controls.Add($instruction)
 $feedback = [Windows.Forms.Label]::new()
-$viewport.Controls.Add($feedback)
-$summary = [Windows.Forms.Label]::new()
-$summary.Font = [Drawing.Font]::new('Segoe UI', 16)
-$viewport.Controls.Add($summary)
+$content.Controls.Add($feedback)
+$summary = [Windows.Forms.Panel]::new()
+$summaryRows = [Collections.Generic.List[object]]::new()
+$resultFont = [Drawing.Font]::new('Segoe UI Semibold', 13)
+foreach ($label in @($instruction, $statusHeading, $feedback, $timelineHeading)) { $label.UseMnemonic = $false }
+$content.Controls.Add($summary)
 $primary = [Windows.Forms.Button]::new()
 $secondary = [Windows.Forms.Button]::new()
 $alternate = [Windows.Forms.Button]::new()
 foreach ($button in @($primary, $secondary, $alternate)) {
     $button.FlatStyle = 'Flat'
     $button.Font = [Drawing.Font]::new('Segoe UI Semibold', 16)
-    $viewport.Controls.Add($button)
+    $content.Controls.Add($button)
 }
 $stageList = [Collections.Generic.List[object]]::new()
 $arrowList = [Collections.Generic.List[object]]::new()
 for ($stageIndex = 0; $stageIndex -lt 6; $stageIndex++) {
     $stage = [Windows.Forms.Label]::new()
-    $stage.Tag = ''
-    $stage.BorderStyle = 'FixedSingle'
+    $stage.UseMnemonic = $false
+    $stage.Add_Paint({
+        param($Sender, $Event)
+        if ($null -eq $Sender.Tag) { return }
+        $outline = [Drawing.Pen]::new($Sender.ForeColor, 2)
+        $marker = [Drawing.SolidBrush]::new([Drawing.Color]$Sender.Tag)
+        try {
+            $Event.Graphics.DrawRectangle($outline, 1, 1, ($Sender.Width - 3), ($Sender.Height - 3))
+            $Event.Graphics.FillEllipse($marker, [int]($Sender.Width / 2 - 5), 5, 10, 10)
+        } finally { $outline.Dispose(); $marker.Dispose() }
+    })
     $stage.TextAlign = 'MiddleCenter'
     $stage.AccessibleRole = 'ListItem'
     $stage.Font = [Drawing.Font]::new('Segoe UI Semibold', 11)
@@ -107,7 +127,18 @@ for ($stageIndex = 0; $stageIndex -lt 6; $stageIndex++) {
         $arrow = [Windows.Forms.Label]::new()
         $arrow.TextAlign = 'MiddleCenter'
         $arrow.AccessibleRole = 'None'
-        $arrow.Font = [Drawing.Font]::new('Segoe UI Semibold', 25)
+        $arrow.Add_Paint({
+            param($Sender, $Event)
+            $pen = [Drawing.Pen]::new($Sender.ForeColor, 2)
+            try {
+                $g = $Event.Graphics
+                $g.TranslateTransform(($Sender.Width / 2), ($Sender.Height / 2))
+                if ($Sender.Width -gt $Sender.Height) { $g.RotateTransform(90) }
+                $g.DrawLine($pen, -9, 0, 9, 0)
+                $g.DrawLine($pen, 3, -6, 9, 0)
+                $g.DrawLine($pen, 3, 6, 9, 0)
+            } finally { $pen.Dispose() }
+        })
         $timeline.Controls.Add($arrow)
         $arrowList.Add($arrow)
     }
@@ -148,19 +179,143 @@ function Open-Admin([switch]$Local) {
         Start-Process "https://$($site.hosts.admin.hostname)/"
     }
 }
-function Invoke-Controller([string]$Action, $Payload = $null) {
-    if ($ui.job) { return }
-    $ps = [PowerShell]::Create()
-    $command = {
-        param($ScriptPath, $Action, $Payload)
-        $ErrorActionPreference = 'Stop'
-        . $ScriptPath
-        Send-ControlRequest $Action $Payload
-    }
-    [void]$ps.AddScript($command).AddArgument((Join-Path $PSScriptRoot 'Common.ps1')).AddArgument($Action).AddArgument($Payload)
-    $ui.action = $Action
-    $ui.job = @{ worker = $ps; result = $ps.BeginInvoke() }
+# A status probe never owns the user's action slot. Keep the confirmed
+# payload intact while a probe finishes, including the command ID and sequence.
+function Get-PanelAction {
+    if ($ui.reconcile) { return 'reconcile' }
+    if ($ui.queued) { return $ui.queued.action }
+    if ($ui.job -and -not $ui.job.background) { return $ui.job.action }
+    return ''
 }
+
+function Get-ProgressText([string]$Action) {
+    switch ($Action) {
+        'start' { 'Starting Harmoni' }
+        'local_routes' { 'Checking local sites...' }
+        'routes' { 'Checking site routes...' }
+        'retry_connector' { 'Retrying public connector...' }
+        'skip_ku2' { 'Checking the KU1 finish request...' }
+        'close_day' { 'Stopping Harmoni...' }
+        'emergency_end' { 'Ending the service and saving audio...' }
+        'drain' { 'Retrying recording export...' }
+        'retry_export' { "Retrying $($ui.exportName) export..." }
+        'reconcile' {
+            if ($ui.reconcile.action -eq 'retry_export') { 'Checking export outcome...' }
+            else { 'Checking stop outcome...' }
+        }
+    }
+}
+
+function Start-PanelRequest($Request) {
+    $ps = [PowerShell]::Create()
+    try {
+        $command = {
+            param($ScriptPath, $Action, $Payload)
+            $ErrorActionPreference = 'Stop'
+            . $ScriptPath
+            Send-ControlRequest $Action $Payload
+        }
+        [void]$ps.AddScript($command).AddArgument((Join-Path $PSScriptRoot 'Common.ps1')).AddArgument($Request.action).AddArgument($Request.payload)
+        $Request.worker = $ps
+        $Request.result = $ps.BeginInvoke()
+        $ui.job = $Request
+    } catch {
+        $ps.Dispose()
+        $ui.error = "Could not start the $($Request.action) request. Please try again."
+    }
+}
+
+function Start-NextRequest {
+    if ($ui.job) { return }
+    if ($ui.queued) {
+        $request = $ui.queued
+        $ui.queued = $null
+        Start-PanelRequest $request
+        return
+    }
+    $now = [DateTime]::UtcNow
+    if (-not $ui.reconcile -and $ui.status.phase -eq 'running' -and $now -ge $ui.nextRoutes) {
+        $ui.nextRoutes = $now.AddSeconds(90)
+        Start-PanelRequest @{ action = 'routes'; background = $true }
+    } elseif ($now -ge $ui.nextPoll) {
+        $ui.nextPoll = $now.AddMilliseconds(1500)
+        Start-PanelRequest @{ action = 'status'; background = $true }
+    }
+}
+
+function Invoke-Controller([string]$Action, $Payload = $null) {
+    if (Get-PanelAction) {
+        $ui.error = 'Wait for the current request to finish before taking another action.'
+        Show-Status
+        return
+    }
+    $ui.error = ''
+    $ui.notice = ''
+    if ($Action -eq 'local_routes') { $ui.setup = $null }
+    $ui.queued = @{ action = $Action; payload = $Payload; background = $false }
+    Start-NextRequest
+    Show-Status
+}
+
+function Resolve-PanelReceipt($Result) {
+    if (-not $ui.reconcile) { return }
+    $original = $ui.reconcile
+    # The controller handles pipe requests serially, so this status read
+    # follows the failed request. Never resubmit an uncertain stop.
+    if ($Result.last_command_id -ceq $original.payload.command_id) {
+        $ui.error = [string]$Result.last_command_error
+        if (-not $ui.error) {
+            $ui.notice = if ($original.action -eq 'retry_export') { 'Export request confirmed. Check the recording result.' }
+                else { 'Stop request confirmed. Check the host and recording results.' }
+        }
+    } else {
+        $ui.error = "Could not verify the request. $($original.failure) Check the current service before retrying."
+    }
+    $ui.reconcile = $null
+}
+
+function Get-RouteTime($Time) {
+    if (-not $Time) { return 'Unchecked' }
+    try { $stamp = [DateTimeOffset]$Time } catch { return 'Unchecked' }
+    $label = $stamp.ToOffset([TimeSpan]::FromHours(8)).ToString('HH:mm:ss')
+    if (([DateTimeOffset]::UtcNow - $stamp).TotalSeconds -gt 120) { return "Stale - $label SGT" }
+    return "Checked $label SGT"
+}
+
+function Get-RecordingResult($Recording) {
+    switch ($Recording.problem) {
+        'missing' { return 'Missing' }
+        'incomplete' { return 'Incomplete' }
+        'export' { return 'Raw saved - export pending' }
+    }
+    switch ($Recording.state) {
+        'recording' { 'Capturing' }
+        'ready' { 'Saved' }
+        'finalizing' { 'Saving' }
+        'failed' { 'Needs recovery' }
+        'recoverable' { 'Raw saved' }
+        default { 'Pending' }
+    }
+}
+
+function Show-RecordingDetails {
+    $snapshot = $ui.status.snapshot
+    $rows = foreach ($outcome in $snapshot.recording_outcomes) {
+        "$($outcome.service_name) - $(Get-RecordingResult $outcome)"
+        if ($outcome.error) { $outcome.error }
+        $files = @($snapshot.recordings | Where-Object { $_.service_id -ceq $outcome.service_id })
+        if (-not $files.Count) { '  No file was verified.' }
+        foreach ($file in $files) {
+            $label = if ($file.artifact) { $file.artifact } else { "Segment $($file.segment_id)" }
+            "  $label - $(Get-RecordingResult $file)"
+            if ($file.error) { "  $($file.error)" }
+        }
+        ''
+    }
+    if (-not $rows) { $rows = 'No service recording was reported for this run.' }
+    [void][Windows.Forms.MessageBox]::Show($form, ($rows -join [Environment]::NewLine), 'Recording details')
+}
+
 
 function Get-CommandPayload {
     $state = $ui.status.snapshot
@@ -179,7 +334,7 @@ function Confirm-Action([string]$Action) {
     }
     $live = $state.state -in @('starting', 'live', 'reconnecting', 'ending')
     $resumeEmergency = $Action -eq 'drain' -and $ui.status.pending_command.command -eq 'emergency_end'
-    if ($live -and $Action -ne 'emergency_end' -and -not $resumeEmergency) {
+    if ($live -and $Action -notin @('emergency_end','retry_export') -and -not $resumeEmergency) {
         $guard = New-BoothDialog "$($state.service_name) in progress" 245
         $text = [Windows.Forms.Label]::new()
         $text.Text = "End $($state.service_name) in Admin before stopping Harmoni."
@@ -202,9 +357,18 @@ function Confirm-Action([string]$Action) {
     $confirmation = New-BoothDialog 'Confirm Harmoni action' 265
     $body = [Windows.Forms.Label]::new()
     $body.SetBounds(22, 25, 550, 93)
-    $continue = 'Keep hosting'
+    $continue = 'Cancel'
     switch ($Action) {
+        'retry_export' {
+            $target = $state.recording_outcomes | Where-Object { $_.retryable } | Select-Object -First 1
+            if (-not $target) { $confirmation.Dispose(); $ui.error = 'Refresh the recording details before retrying.'; return }
+            $payload.service_id = $target.service_id
+            $ui.exportName = $target.service_name
+            $body.Text = "Retry export of the saved raw audio for $($target.service_name)? Hosting stays online. Any live service continues."
+            $apply = "Retry $($target.service_name) export"
+        }
         'skip_ku2' {
+            $continue = 'Keep hosting'
             $body.Text = 'KU1 is ended. Skip KU2 and finish this service day?'
             $apply = 'Skip KU2 and finish'
         }
@@ -216,6 +380,10 @@ function Confirm-Action([string]$Action) {
         'drain' {
             $body.Text = 'Retry saving the pending recording for this run. Keep the PC on until Harmoni verifies the result.'
             $apply = 'Retry recording export'
+            if ($state.local_safe -or ($resumeEmergency -and $live)) {
+                $body.Text = 'Continue the confirmed shutdown and check the recording outcome? Keep this PC on until the host confirms it is safe.'
+                $apply = 'Continue recovery'
+            }
         }
         default {
             $body.Text = 'Finish this run, save recordings and close public hosting?'
@@ -225,6 +393,7 @@ function Confirm-Action([string]$Action) {
     $confirmation.Controls.Add($body)
     $cancel = Add-SetupButton $confirmation $continue 22 130 155
     $submit = Add-SetupButton $confirmation $apply 190 130 370
+    $confirmation.CancelButton = $cancel
     $cancel.Add_Click({ $confirmation.Close() })
     $submit.Add_Click({ $confirmation.DialogResult = 'OK' })
     $result = $confirmation.ShowDialog($form)
@@ -243,7 +412,10 @@ function Show-ComponentStatus {
     )
     foreach ($role in @('viewer', 'admin', 'verifier')) {
         $route = $ui.status.routes.$role
-        if ($route) { $text += "$role - local $($route.local), public $($route.public)" }
+        if ($route) {
+            $text += "$role - local $($route.local), $(Get-RouteTime $route.local_checked_at)"
+            $text += "$role - public $($route.public), $(Get-RouteTime $route.public_checked_at)"
+        }
     }
     [void][Windows.Forms.MessageBox]::Show(($text -join [Environment]::NewLine), 'Component status')
 }
@@ -291,6 +463,12 @@ function New-SupportReport([string]$Action, [string]$Failure) {
         '^The private runtime did not confirm' { 'The local runtime did not confirm readiness.'; break }
         default { if ($Failure) { "The $Action action could not be confirmed." } else { 'Operator requested a check.' } }
     }
+    foreach ($outcome in $status.snapshot.recording_outcomes) {
+        if ($outcome.problem -in @('missing','incomplete','export')) {
+            $label = if ($outcome.service_name -in @('KU1','KU2')) { $outcome.service_name } else { 'Service' }
+            $reason += " $label recording needs attention ($($outcome.problem))."
+        }
+    }
     $id = [Guid]::NewGuid().ToString('N').Substring(0, 8)
     return @{
         id = $id; run = $status.snapshot.run_id; action = $Action; retry = ''; resolved = $false
@@ -302,6 +480,7 @@ function New-SupportReport([string]$Action, [string]$Failure) {
 function Show-ProblemReport {
     $report = New-BoothDialog 'Report a problem' 625
     $record = $ui.report
+    if ($record -and ($record.run -cne $ui.status.snapshot.run_id -or $record.resolved)) { $record = $null }
     if (-not $record) { $record = New-SupportReport 'status' $ui.status.error }
     $short = ($record.message + ' ' + $record.retry).Trim()
     $preview = Add-SetupControl $report 'TextBox' 'Message for maintainer' 12
@@ -332,10 +511,12 @@ function Show-ProblemReport {
     $saved = [Windows.Forms.Label]::new()
     $saved.SetBounds(22, 531, 555, 45)
     $report.Controls.Add($saved)
+    $dirty = @{ value = $false }
     $writeReport = {
         try {
             [void][IO.Directory]::CreateDirectory($directory)
             [IO.File]::WriteAllLines($savedPath, [string[]]@($short, $record.details, $note.Text))
+            $dirty.value = $false
             $saved.Text = 'Saved on this PC.'
             $open.Enabled = $true
         } catch {
@@ -349,36 +530,75 @@ function Show-ProblemReport {
         try { $lines = [IO.File]::ReadAllLines($savedPath); if ($lines.Length -ge 3) { $note.Text = $lines[2] } } catch { }
     }
     & $writeReport
+    $note.Add_TextChanged({
+        $dirty.value = $true
+        $open.Enabled = $false
+        $saved.Text = 'Unsaved note. Local only, excluded from the shared message.'
+    })
+    $report.Add_FormClosing({
+        param($Sender, $Event)
+        if (-not $dirty.value) { return }
+        $choice = [Windows.Forms.MessageBox]::Show($report, 'Save your local note before closing?', 'Unsaved note', 'YesNoCancel')
+        if ($choice -eq 'Yes') { & $writeReport; $Event.Cancel = $dirty.value }
+        elseif ($choice -eq 'Cancel') { $Event.Cancel = $true }
+    })
+    # The report, copy action and local note work even if QR generation fails.
     $image = Join-Path ([IO.Path]::GetTempPath()) ("harmoni-" + [Guid]::NewGuid().ToString('N') + '.png')
-    try {
-        $helper = Start-AudioHelper 'qr' @{ file = $image; message = $short }
+    $qr = @{ process = $null; deadline = $null }
+    $qrTimer = [Windows.Forms.Timer]::new()
+    $qrTimer.Interval = 150
+    $qrTimer.Add_Tick({
         try {
-            if ($helper.WaitForExit(5000) -and $helper.ExitCode -eq 0 -and (Test-Path -LiteralPath $image -PathType Leaf)) {
+            if (-not $qr.process) {
+                $qr.process = Start-AudioHelper 'qr' @{ file = $image; message = $short }
+                $qr.deadline = [DateTime]::UtcNow.AddSeconds(5)
+                return
+            }
+            if (-not $qr.process.HasExited -and [DateTime]::UtcNow -lt $qr.deadline) { return }
+            $qrTimer.Stop()
+            if (-not $qr.process.HasExited) { $qr.process.Kill() }
+            elseif ($qr.process.ExitCode -eq 0 -and (Test-Path -LiteralPath $image -PathType Leaf)) {
                 $picture.Image = [Drawing.Image]::FromFile($image)
                 $reportState.Text = 'Ready to send on your phone. Scan, choose the maintainer chat, review the message and send.'
-            } elseif (-not $helper.HasExited) { $helper.Kill(); $helper.WaitForExit() }
-        } finally { $helper.Dispose() }
-    } catch { }
+                return
+            }
+        } catch { $qrTimer.Stop() }
+        $reportState.Text = 'QR unavailable. Copy the message or photograph the preview.'
+    })
+    $report.Add_Shown({ $qrTimer.Start() })
     try { [void]$report.ShowDialog($form) }
     finally {
+        $qrTimer.Dispose()
+        if ($qr.process) {
+            try { if (-not $qr.process.HasExited) { $qr.process.Kill() } } catch { }
+            $qr.process.Dispose()
+        }
         if ($picture.Image) { $picture.Image.Dispose() }
         Remove-Item -LiteralPath $image -ErrorAction SilentlyContinue
         $report.Dispose()
     }
 }
+
 function Open-Guide([string]$Name) {
     $path = Join-Path $InstallRoot "help/$Name.html"
     if (Test-Path -LiteralPath $path) { Start-Process -FilePath $path }
     else { [void][Windows.Forms.MessageBox]::Show('The installed guide is missing. Repair Harmoni to restore Help.') }
 }
-function Add-MenuAction($Parent, [string]$Name, [scriptblock]$Handler) {
+function Add-MenuAction($Parent, [string]$Name, [scriptblock]$Handler, [switch]$Exclusive) {
     $item = $Parent.DropDownItems.Add($Name)
     $item.Add_Click($Handler)
+    if ($Exclusive) { $commandItems.Add($item) }
 }
 $maintenance = $menu.Items.Add('Maintenance')
-Add-MenuAction $maintenance 'Set Harmoni access and recordings' { Show-BoothSettings }
-Add-MenuAction $maintenance 'Configure audio input' { Show-AudioSetup }
-Add-MenuAction $maintenance 'Replace Cloudflare tunnel token' { Show-ConnectorSetup }
+Add-MenuAction $maintenance 'Booth setup' {
+    if ($ui.status.phase -in @('stopped','complete')) { Show-BoothSetup; $ui.setup = $null; Show-Status }
+    else { [void][Windows.Forms.MessageBox]::Show('Stop Harmoni before opening booth setup.') }
+} -Exclusive
+Add-MenuAction $maintenance 'Set Harmoni access and recordings' { Show-BoothSettings; $ui.setup = $null; Show-Status } -Exclusive
+Add-MenuAction $maintenance 'Configure audio input' { Show-AudioSetup; $ui.setup = $null; Show-Status } -Exclusive
+$tunnelMenu = $maintenance.DropDownItems.Add('Configure tunnel')
+$tunnelMenu.Add_Click({ Show-ConnectorSetup; $ui.setup = $null; Show-Status })
+$commandItems.Add($tunnelMenu)
 Add-MenuAction $maintenance 'Repair installation' {
     if ($ui.status.phase -notin @('stopped', 'complete')) {
         [void][Windows.Forms.MessageBox]::Show('Stop Harmoni before repairing the installation.')
@@ -386,18 +606,19 @@ Add-MenuAction $maintenance 'Repair installation' {
     }
     $installedSetup = Join-Path $InstallRoot 'deploy/windows/installer/Install-Harmoni.ps1'
     Start-Process -FilePath $PowerShellPath -ArgumentList ('-NoProfile -STA -ExecutionPolicy RemoteSigned -File "{0}" -InstallAction Repair' -f $installedSetup)
-}
-Add-MenuAction $maintenance 'Test locally' { Invoke-Controller 'local_routes' }
-Add-MenuAction $maintenance 'Validate site routes' { Invoke-Controller 'routes' }
-Add-MenuAction $maintenance 'Retry public connector' { Invoke-Controller 'retry_connector' }
+} -Exclusive
+Add-MenuAction $maintenance 'Test locally' { Invoke-Controller 'local_routes' } -Exclusive
+Add-MenuAction $maintenance 'Validate site routes' { Invoke-Controller 'routes' } -Exclusive
+Add-MenuAction $maintenance 'Retry public connector' { Invoke-Controller 'retry_connector' } -Exclusive
 Add-MenuAction $maintenance 'Open recording folder in File Explorer' {
     try { Open-RecordingDirectory (Get-RecordingDirectory $site (Read-JsonFile $PrivateSettings)) }
     catch { [void][Windows.Forms.MessageBox]::Show($_.Exception.Message) }
 }
 Add-MenuAction $maintenance 'Use local Admin' { Open-Admin -Local }
 $diagnostics = $menu.Items.Add('Diagnostics')
-Add-MenuAction $diagnostics 'Run health checks' { Invoke-Controller 'routes' }
+Add-MenuAction $diagnostics 'Run health checks' { Invoke-Controller 'routes' } -Exclusive
 Add-MenuAction $diagnostics 'Show component status' { Show-ComponentStatus }
+Add-MenuAction $diagnostics 'Recording details' { Show-RecordingDetails }
 Add-MenuAction $diagnostics 'View recent logs' { Show-RecentLogs }
 Add-MenuAction $diagnostics 'Open saved reports' {
     $reports = Join-Path $OperatorRoot 'reports'
@@ -406,6 +627,7 @@ Add-MenuAction $diagnostics 'Open saved reports' {
 }
 $help = $menu.Items.Add('Help')
 Add-MenuAction $help 'Report a problem' { Show-ProblemReport }
+Add-MenuAction $help 'Windows setup' { Open-Guide 'windows-setup' }
 Add-MenuAction $help 'KU quick guide' { Open-Guide 'ku-quick-guide' }
 Add-MenuAction $help 'Troubleshooting' { Open-Guide 'troubleshooting' }
 Add-MenuAction $help 'Maintainer runbook' { Open-Guide 'maintainer-runbook' }
@@ -421,7 +643,109 @@ foreach ($choice in @('System', 'Day', 'Night')) {
     })
 }
 
-function Show-Status {
+function Measure-PanelText([string]$Text, $TextFont, [int]$Width) {
+    if (-not $Text) { return 0 }
+    $size = [Drawing.Size]::new([Math]::Max(1, $Width), [int]::MaxValue)
+    $flags = [Windows.Forms.TextFormatFlags]'WordBreak,NoPrefix,TextBoxControl'
+    return [Windows.Forms.TextRenderer]::MeasureText($Text, $TextFont, $size, $flags).Height + 5
+}
+
+function Set-PanelLabel($Label, [string]$Text, [int]$X, [int]$Y, [int]$Width) {
+    $Label.Text = $Text
+    $Label.Visible = [bool]$Text
+    $height = Measure-PanelText $Text $Label.Font $Width
+    $Label.SetBounds($X, $Y, $Width, $height)
+    return $height
+}
+
+function Set-PanelSummary($Rows, $Palette, [int]$X, [int]$Y, [int]$Width) {
+    while ($summaryRows.Count -lt $Rows.Count) {
+        $key = [Windows.Forms.Label]::new()
+        $value = [Windows.Forms.Label]::new()
+        $key.UseMnemonic = $false
+        $value.UseMnemonic = $false
+        $value.Font = $resultFont
+        $summary.Controls.Add($key)
+        $summary.Controls.Add($value)
+        $summaryRows.Add(@{ key = $key; value = $value })
+    }
+    $offset = 0
+    for ($i = 0; $i -lt $summaryRows.Count; $i++) {
+        $line = $summaryRows[$i]
+        if ($i -ge $Rows.Count) {
+            $line.key.Visible = $false
+            $line.value.Visible = $false
+            continue
+        }
+        $row = $Rows[$i]
+        $line.key.ForeColor = $Palette.secondary
+        $line.value.ForeColor = if ($row.issue) { $Palette.fault } else { $Palette.text }
+        if ($Width -lt 340 * $ui.scale) {
+            $offset += 7
+            $offset += Set-PanelLabel $line.key $row.name 10 $offset ($Width - 20)
+            $offset += Set-PanelLabel $line.value $row.result 10 $offset ($Width - 20)
+        } else {
+            $split = [int]($Width * 0.49)
+            $keyHeight = Set-PanelLabel $line.key $row.name 10 ($offset + 8) ($split - 17)
+            $valueHeight = Set-PanelLabel $line.value $row.result $split ($offset + 7) ($Width - $split - 10)
+            $offset += [Math]::Max($keyHeight, $valueHeight) + 8
+        }
+    }
+    $summary.Visible = $Rows.Count -gt 0
+    $summary.BackColor = $Palette.surface
+    $summary.SetBounds($X, $Y, $Width, ($offset + 8))
+}
+
+function Set-Timeline($Stages, $Workflow, $Current, $ServicePosition, $Palette, $Narrow, [int]$Width) {
+    $snapshot = $ui.status.snapshot
+    $phase = $ui.status.phase
+    $performed = @($snapshot.services | Where-Object { $_.state -in @('live', 'ending', 'ended', 'interrupted') }).Count
+    $title = if ($phase -eq 'complete') { "$Workflow - Run complete" } else { "$Workflow - Step $($Current + 1) of $($Stages.Count)" }
+    $titleHeight = Set-PanelLabel $timelineHeading $title 0 0 $Width
+    $arrowWidth = [int](27 * $ui.scale)
+    $cardWidth = if ($Narrow) { $Width } else { [int][Math]::Floor(($Width - $arrowWidth * ($Stages.Count - 1)) / $Stages.Count) }
+    $cardHeight = 0
+    for ($i = 0; $i -lt $stageList.Count; $i++) {
+        $stage = $stageList[$i]
+        $stage.Visible = $i -lt $Stages.Count
+        if ($i -ge $Stages.Count) { continue }
+        $flag = if ($i -eq $Current) { 'Now' } elseif ($i -lt $Current) { 'Done' } else { 'Upcoming' }
+        if ($phase -eq 'complete') {
+            if ($i -eq 4 -and $Stages.Count -eq 6 -and $snapshot.service_name -eq 'KU1') {
+                $flag = if ($ui.status.completed_command -eq 'skip_ku2') { 'Skipped' } else { 'Unrun' }
+            }
+            if ($performed -eq 0 -and $i -ge 2 -and $i -lt ($Stages.Count - 1)) { $flag = 'Unrun' }
+            if ($ui.status.completed_command -eq 'emergency_end' -and $i -eq $ServicePosition) { $flag = 'Interrupted' }
+        }
+        $stage.Text = "$flag`r`n$($Stages[$i])"
+        $stage.AccessibleName = "$($i + 1) of $($Stages.Count), $($Stages[$i]), $flag"
+        $stage.ForeColor = if ($i -eq $Current) { $Palette.link } else { $Palette.text }
+        $stage.BackColor = if ($i -eq $Current) { $Palette.field } else { $Palette.surface }
+        $stage.Tag = if ($i -eq $Current) { $Palette.gold } else { $null }
+        $stage.Padding = [Windows.Forms.Padding]::new(4, 16, 4, 5)
+        $measured = Measure-PanelText $stage.Text $stage.Font ($cardWidth - 10)
+        $cardHeight = [Math]::Max($cardHeight, [int]($measured + 23))
+    }
+    $top = $titleHeight + 6
+    for ($i = 0; $i -lt $Stages.Count; $i++) {
+        $stage = $stageList[$i]
+        if ($Narrow) { $stage.SetBounds(0, ($top + ($cardHeight + $arrowWidth) * $i), $cardWidth, $cardHeight) }
+        else { $stage.SetBounds(($i * ($cardWidth + $arrowWidth)), $top, $cardWidth, $cardHeight) }
+    }
+    for ($i = 0; $i -lt $arrowList.Count; $i++) {
+        $arrow = $arrowList[$i]
+        $arrow.Visible = $i -lt ($Stages.Count - 1)
+        $arrow.ForeColor = $Palette.link
+        if ($Narrow) { $arrow.SetBounds(0, ($top + $cardHeight + ($cardHeight + $arrowWidth) * $i), $Width, $arrowWidth) }
+        else { $arrow.SetBounds(($cardWidth + $i * ($cardWidth + $arrowWidth)), $top, $arrowWidth, $cardHeight) }
+    }
+    $timelineHeading.ForeColor = $Palette.text
+    $timeline.Width = $Width
+    $timeline.Height = $stageList[$Stages.Count - 1].Bottom + 3
+}
+
+
+function Update-PanelLayout {
     $palette = Get-Palette
     $state = $ui.status.snapshot
     $phase = $ui.status.phase
@@ -452,9 +776,6 @@ function Show-Status {
             $head = "$name in progress"
             $next = 'Monitor captions and the input in Admin. End this service there when it finishes.'
             if (-not $ui.status.fresh) { $next = 'Last confirmed live. Wait for fresh local status before taking action.' }
-            if ($ui.status.routes.admin.public -eq 'unavailable') {
-                $third = 'Use local Admin'; $thirdAction = 'local'
-            }
         } elseif ($state.state -eq 'ended') {
             $current = $stages.Count - 1
             $head = "$name ended"
@@ -503,112 +824,166 @@ function Show-Status {
         $main = 'Start Harmoni'; $mainAction = 'start'
         $second = 'Open recordings'; $secondAction = 'recordings'
     }
-    if ($ui.job -and $ui.action -notin @('status', 'routes')) {
-        $head = if ($ui.action -eq 'start') { 'Starting Harmoni' } else { 'Finishing recording work' }
-        $next = 'Keep this PC on while Harmoni checks the results.'
+    $outcomes = @($state.recording_outcomes | Where-Object { $_.service_id })
+    $failed = $outcomes | Where-Object { $_.problem -in @('missing','incomplete') -or $_.state -eq 'failed' } | Select-Object -First 1
+    $retry = $outcomes | Where-Object { $_.retryable } | Select-Object -First 1
+    $fault = ''
+    if ($phase -in @('running', 'recovery')) {
+        if ($failed) {
+            $fault = "$($failed.service_name) recording is $((Get-RecordingResult $failed).ToLowerInvariant()). Keep this PC on. Open Diagnostics > Recording details and report the problem."
+        } elseif ($retry) {
+            $fault = "$($retry.service_name) export interrupted. Raw audio saved. Keep this PC on."
+        }
     }
-
-    $availableWidth = $viewport.ClientSize.Width - 32
-    $narrow = $availableWidth -le 680
-    $sideBySide = $availableWidth -ge 870
-    $timelineHeight = if ($narrow) { 54 + 92 * $stages.Count } else { 133 }
-    $statusY = if ($narrow) { 17 } else { $timelineHeight + 24 }
+    if ($phase -eq 'recovery') {
+        $emergencyLive = $ui.status.pending_command.command -eq 'emergency_end' -and $state.state -in @('starting','live','reconnecting','ending')
+        if ($state.local_safe -or $emergencyLive) {
+            $main = 'Continue recovery'; $mainAction = 'drain'
+        } elseif (-not $retry) {
+            $main = 'Report a problem'; $mainAction = 'report'
+            $second = 'Recording details'; $secondAction = 'details'
+        }
+    }
+    if ($phase -eq 'running') {
+        if ($retry) {
+            $third = "Retry $($retry.service_name) export"
+            $thirdAction = 'retry_export'
+            if ($current -eq 3) {
+                $next = "Retry the $($retry.service_name) export without stopping hosting. Start KU2 from Admin when it begins."
+            }
+        } elseif ($failed) {
+            $third = 'Report a problem'; $thirdAction = 'report'
+        }
+    }
+    if ($phase -eq 'saving') {
+        $head = 'Saving recordings'
+        $next = 'Keep this PC on until the host confirms shutdown.'
+        $main = 'Report a problem'; $mainAction = 'report'
+    }
+    $setup = $null
+    if ($phase -in @('stopped','complete')) {
+        $setup = Get-PanelSetup
+        $tunnelMenu.Text = if ($setup.tunnel) { 'Replace Cloudflare tunnel token' } else { 'Configure tunnel' }
+        if (-not $setup.complete -and $phase -eq 'stopped') {
+            $head = 'Continue setting up this PC'
+            $next = 'Hosting is stopped. Resume the remaining checks here or return from the Start menu.'
+            $main = 'Continue setup'; $mainAction = 'setup'
+            if ($setup.canStart) { $second = 'Start Harmoni'; $secondAction = 'start' }
+            $third = 'Windows setup guide'; $thirdAction = 'guide'
+        }
+    }
+    $busy = Get-PanelAction
+    $routeCheck = $ui.job -and $ui.job.action -eq 'routes'
+    if ($busy) {
+        $head = Get-ProgressText $busy
+        $next = if ($ui.queued) { 'Your request is next. Waiting for the current check to finish.' }
+            elseif ($busy -eq 'local_routes') { 'Testing Viewer, Admin and Verifier on this PC.' }
+            elseif ($busy -in @('routes','retry_connector') -and $ui.status.routes.admin.local -eq 'ready') { 'Local Admin remains available during the check.' }
+            else { 'Keep this PC on while the controller confirms the result.' }
+    }
+    $ui.scale = [Math]::Max(1.0, ([double]$form.DeviceDpi / 96))
+    $availableWidth = [Math]::Max(200, $viewport.ClientSize.Width - 32)
+    $narrow = $availableWidth -le (680 * $ui.scale)
+    $sideBySide = $availableWidth -ge (870 * $ui.scale)
+    Set-Timeline $stages $workflow $current $servicePosition $palette $narrow $availableWidth
+    $statusY = if ($narrow) { 15 } else { $timeline.Height + 32 }
     $controlWidth = if ($sideBySide) { [int]($availableWidth * 0.57) } else { $availableWidth }
-    $height = if ($narrow) { 57 } else { 64 }
     $statusHeading.Font = if ($narrow) { $compactStatusFont } else { $wideStatusFont }
-    $statusHeading.Text = $head
-    $statusHeading.SetBounds(16, $statusY, $controlWidth, $(if ($narrow) { 88 } else { 101 }))
-    $instruction.Text = $next
-    $instruction.SetBounds(16, ($statusY + 104), $controlWidth, 110)
-    $actionY = $statusY + 219
+    $actionY = $statusY
+    $actionY += Set-PanelLabel $statusHeading $head 16 $actionY $controlWidth
+    $actionY += 8
+    $actionY += Set-PanelLabel $instruction $next 16 $actionY $controlWidth
+    $actionY += 10
+
+    $messages = @()
+    if ($fault) { $messages += $fault }
+    if ($ui.error) { $messages += $ui.error }
+    if ($phase -eq 'running' -and $ui.status.error) { $messages += $ui.status.error }
+    $feedback.ForeColor = if ($messages.Count) { $palette.fault } else { $palette.secondary }
+    if ($ui.notice) { $messages += $ui.notice }
+    if ($routeCheck -and -not $busy) { $messages += 'Refreshing site checks...' }
+    if ($phase -eq 'running' -and -not $ui.status.fresh) { $messages += 'Status unavailable. Showing the last confirmed result.' }
+    $actionY += Set-PanelLabel $feedback ($messages -join [Environment]::NewLine) 16 $actionY $controlWidth
+    if ($messages.Count) { $actionY += 10 }
     foreach ($entry in @(@($primary, $main, $mainAction), @($secondary, $second, $secondAction), @($alternate, $third, $thirdAction))) {
         $button, $caption, $action = $entry
         $button.Visible = [bool]$caption
         $button.Text = $caption
         $button.Tag = $action
-        $button.Enabled = -not ($ui.job -and $ui.action -ne 'status')
+        $button.Enabled = (-not $busy -or $action -in @('admin','local','report','details','guide','recordings'))
         if ($caption) {
+            $height = [Math]::Max([int](55 * $ui.scale), [int](Measure-PanelText $caption $button.Font ($controlWidth - 20)) + 18)
             $button.SetBounds(16, $actionY, $controlWidth, $height)
             $actionY += $height + 9
         }
     }
-    $feedback.Text = if ($ui.error) { $ui.error } elseif ($phase -eq 'running') { $ui.status.error } else { '' }
-    $feedback.SetBounds(16, $actionY, $controlWidth, 53)
+    foreach ($item in $commandItems) { $item.Enabled = -not $busy }
     $summaryX = if ($sideBySide) { $controlWidth + 37 } else { 16 }
-    $summaryY = if ($sideBySide) { $statusY } else { $actionY + 61 }
-    $summaryWidth = if ($sideBySide) { $availableWidth - $controlWidth - 19 } else { $availableWidth }
+    $summaryY = if ($sideBySide) { $statusY } else { $actionY + 6 }
+    $summaryWidth = if ($sideBySide) { $availableWidth - $controlWidth - 21 } else { $availableWidth }
     $rows = @()
-    if ($state) {
-        foreach ($recording in @($state.recordings)) {
-            $matchingService = $state.services | Where-Object { $_.service_id -eq $recording.service_id } | Select-Object -First 1
-            $recordingName = if ($recording.service_name) { $recording.service_name } elseif ($matchingService.name) { $matchingService.name } else { $name }
-            $outcome = switch ($recording.state) {
-                'recording' { 'Capturing' }
-                'ready' { 'Saved' }
-                'finalizing' { 'Saving' }
-                'failed' { 'Needs recovery' }
-                'recoverable' { 'Raw retained' }
-                default { $recording.state }
-            }
-            if ($outcome) { $rows += "$recordingName recording - $outcome" }
+    if ($phase -eq 'stopped' -and $setup) {
+        $rows = @($setup.rows)
+    } elseif ($state) {
+        foreach ($outcome in $outcomes) {
+            $rows += @{ name = "$($outcome.service_name) recording"; result = (Get-RecordingResult $outcome); issue = ($outcome.state -in @('failed','recoverable')) }
         }
-        if ($phase -eq 'running' -and $name -eq 'KU1' -and $state.state -eq 'ended' -and $stages.Count -eq 6 -and -not $state.service_day.closed_at) { $rows += 'KU2 - Awaiting start' }
+        if ($phase -eq 'running' -and $current -eq 3) { $rows += @{ name = 'KU2'; result = 'Awaiting start' } }
+        if ($phase -eq 'complete' -and $ui.status.completed_command -eq 'skip_ku2') { $rows += @{ name = 'KU2'; result = 'Skipped' } }
+        $rows += @{ name = 'Host'; result = $phase }
         if ($phase -eq 'running') {
-            foreach ($role in @('viewer', 'admin', 'verifier')) { $rows += "Public $role - $($ui.status.routes.$role.public)" }
+            if ($state.state -in @('starting','live','reconnecting')) {
+                $signal = switch ($state.input.signal) {
+                    'moving' { 'Signal detected' }
+                    'quiet' { 'No signal' }
+                    default { 'Input unavailable' }
+                }
+                $rows += @{ name = 'Audio input'; result = $signal; issue = ($state.input.signal -ne 'moving') }
+                $rows += @{ name = 'Captions'; result = $state.captions.caption_state; issue = ($state.captions.caption_state -eq 'reconnecting') }
+            }
+            foreach ($role in @('viewer', 'admin', 'verifier')) {
+                $route = $ui.status.routes.$role
+                $age = Get-RouteTime $route.public_checked_at
+                $outcome = if ($route.public) { $route.public } else { 'Pending' }
+                $rows += @{ name = "Public $role`r`n$age"; result = $outcome; issue = ($outcome -ne 'ready' -or $age -notlike 'Checked*') }
+            }
         }
-        if ($state.handoff.text) { $rows += "Hosted transcript - $($state.handoff.text)" }
-        if ($state.handoff.eligibility) { $rows += "Hosted reader access - $($state.handoff.eligibility)" }
-        if ($state.handoff.audio) { $rows += "Hosted verifier clips - $($state.handoff.audio)" }
+        if ($state.handoff.text) { $rows += @{ name = 'Hosted transcript'; result = $state.handoff.text } }
+        if ($state.handoff.eligibility) { $rows += @{ name = 'Hosted reader access'; result = $state.handoff.eligibility } }
+        if ($state.handoff.audio) { $rows += @{ name = 'Hosted verifier clips'; result = $state.handoff.audio } }
     }
-    $summary.Text = $rows -join "`r`n`r`n"
-    $summary.Visible = $rows.Count -gt 0
-    $summary.SetBounds($summaryX, $summaryY, $summaryWidth, [Math]::Max(45, 60 * $rows.Count))
-    $timelineY = if ($narrow) { $summaryY + $summary.Height + 15 } else { 15 }
-    $timeline.SetBounds(16, $timelineY, $availableWidth, $timelineHeight)
-    $timelineHeading.Text = if ($phase -eq 'complete') { "$workflow - Run complete" } else { $workflow }
-    $timelineHeading.Location = [Drawing.Point]::new(0, 0)
-    $arrowWidth = 32
-    $cardWidth = [int](($availableWidth - $arrowWidth * ($stages.Count - 1)) / $stages.Count)
-    for ($i = 0; $i -lt $stageList.Count; $i++) {
-        $stage = $stageList[$i]
-        $stage.Visible = $i -lt $stages.Count
-        if ($i -ge $stages.Count) { continue }
-        $flag, $glyph = if ($i -eq $current) { 'Now', [char]0x25CF } elseif ($i -lt $current) { 'Done', [char]0x2713 } else { 'Upcoming', [char]0x25CB }
-        if ($phase -eq 'complete' -and $i -eq 4 -and $stages.Count -eq 6 -and $name -eq 'KU1') {
-            if ($ui.status.completed_command -eq 'skip_ku2') { $flag, $glyph = 'Skipped', [char]0x21B7 }
-            else { $flag, $glyph = 'Unrun', '-' }
-        }
-        $performed = @($state.services | Where-Object { $_.state -in @('live', 'ending', 'ended', 'interrupted') }).Count
-        if ($phase -eq 'complete' -and $performed -eq 0 -and $i -ge 2 -and $i -lt ($stages.Count - 1)) {
-            $flag, $glyph = 'Unrun', '-'
-        }
-        if ($phase -eq 'complete' -and $ui.status.completed_command -eq 'emergency_end' -and $i -eq $servicePosition) {
-            $flag, $glyph = 'Interrupted', [char]0x25CF
-        }
-        $stage.Text = "$glyph $flag`r`n$($stages[$i])"
-        $stage.AccessibleName = "$($i + 1) of $($stages.Count), $($stages[$i]), $flag"
-        $stage.ForeColor = if ($i -eq $current) { $palette.link } else { $palette.text }
-        $stage.BackColor = if ($i -eq $current) { $palette.field } else { $palette.surface }
-        if ($narrow) { $stage.SetBounds(0, (36 + 92 * $i), $availableWidth, 58) }
-        else { $stage.SetBounds(($i * ($cardWidth + $arrowWidth)), 40, $cardWidth, 81) }
-    }
-    for ($i = 0; $i -lt $arrowList.Count; $i++) {
-        $arrow = $arrowList[$i]
-        $arrow.Visible = $i -lt ($stages.Count - 1)
-        $arrow.Text = [string][char]$(if ($narrow) { 0x2193 } else { 0x2192 })
-        $arrow.ForeColor = $palette.link
-        if ($narrow) { $arrow.SetBounds(0, (92 + 92 * $i), $availableWidth, 34) }
-        else { $arrow.SetBounds(($cardWidth + $i * ($cardWidth + $arrowWidth)), 48, $arrowWidth, 63) }
-    }
+    Set-PanelSummary $rows $palette $summaryX $summaryY $summaryWidth
+    $timelineY = if ($narrow) { $summaryY + $summary.Height + 17 } else { 12 }
+    $timeline.Location = [Drawing.Point]::new(16, $timelineY)
+    $content.Size = [Drawing.Size]::new(($availableWidth + 32), ([Math]::Max($actionY, [Math]::Max($summary.Bottom, $timeline.Bottom)) + 20))
     $viewport.BackColor = $palette.canvas
     $viewport.ForeColor = $palette.text
-    $summary.BackColor = $palette.surface
-    $timelineHeading.ForeColor = $palette.text
-    $feedback.ForeColor = $palette.fault
     $primary.BackColor = $palette.primary
     $primary.ForeColor = $palette.'on-primary'
     foreach ($button in @($secondary, $alternate)) { $button.BackColor = $palette.surface; $button.ForeColor = $palette.text }
 }
+
+function Get-PanelSetup {
+    if (-not $ui.setup) {
+        try { $ui.setup = Get-BoothSetup }
+        catch {
+            $ui.setup = @{ rows = @(@{ name = 'Setup'; result = 'Unable to read booth settings'; issue = $true }) }
+        }
+    }
+    return $ui.setup
+}
+
+function Show-Status {
+    if ($ui.drawing) { return }
+    $ui.drawing = $true
+    $content.SuspendLayout()
+    try { Update-PanelLayout }
+    finally {
+        $content.ResumeLayout()
+        $ui.drawing = $false
+    }
+}
+
 
 foreach ($button in @($primary, $secondary, $alternate)) {
     $button.Add_Click({
@@ -617,6 +992,9 @@ foreach ($button in @($primary, $secondary, $alternate)) {
             'admin' { Open-Admin }
             'local' { Open-Admin -Local }
             'start' { Invoke-Controller 'start' }
+            'setup' { Show-BoothSetup; $ui.setup = $null }
+            'details' { Show-RecordingDetails }
+            'guide' { Open-Guide 'windows-setup' }
             'retry_connector' { Invoke-Controller 'retry_connector' }
             'recover' {
                 $question = 'Check the prior recording with a maintainer before beginning another service. Start a fresh standby run to reconcile the interrupted one?'
@@ -633,60 +1011,107 @@ foreach ($button in @($primary, $secondary, $alternate)) {
     })
 }
 
-$poll = [Windows.Forms.Timer]::new()
-$poll.Interval = 1500
-$poll.Add_Tick({
-    if ($ui.job -and $ui.job.result.IsCompleted) {
-        $finished = $ui.job
-        $ui.job = $null
-        try {
-            $result = @($finished.worker.EndInvoke($finished.result)) | Select-Object -Last 1
-            if ($finished.worker.HadErrors) { throw $finished.worker.Streams.Error[0].Exception.GetBaseException().Message }
-            if (-not $result) { throw 'The local controller is unavailable.' }
-            $ui.status = $result
-            if ($ui.status.error -and (-not $ui.report -or $ui.report.run -ne $result.snapshot.run_id -or $ui.report.resolved)) {
-                $ui.report = New-SupportReport $ui.action $ui.status.error
-            } elseif ($ui.report -and $ui.action -in @($ui.report.action, 'routes', 'retry_connector') -and $ui.action -ne 'status') {
-                $ui.report.resolved = -not $result.error
-                $ui.report.retry = "Latest $($ui.action) check: Admin local $($result.routes.admin.local), public $($result.routes.admin.public)."
+function Complete-PanelRequest {
+    $finished = $ui.job
+    $action = $finished.action
+    if ($action -eq 'local_routes') { $ui.setup = $null }
+    $ui.job = $null
+    try {
+        $result = @($finished.worker.EndInvoke($finished.result)) | Select-Object -Last 1
+        if ($finished.worker.HadErrors) { throw $finished.worker.Streams.Error[0].Exception.GetBaseException().Message }
+        if (-not $result) { throw 'The local controller is unavailable.' }
+        if ($ui.status.phase -eq 'checking') { $ui.error = '' }
+        $ui.status = $result
+        if ($action -eq 'status') {
+            if ($result.checking_command_id -and -not $ui.reconcile) {
+                $ui.reconcile = @{ payload = @{ command_id = $result.checking_command_id }; failure = 'The previous command was pending.' }
             }
-            if ($ui.action -ne 'status') { $ui.error = '' }
-            if ($ui.action -eq 'local_routes') { Show-ComponentStatus }
-            if ($ui.status.focus_request -gt $ui.focus) {
-                $ui.focus = $ui.status.focus_request
-                if ($form.WindowState -eq 'Minimized') { $form.WindowState = 'Normal' }
-                $form.Activate()
-            }
-            if ($ui.action -eq 'start' -and $ui.status.phase -eq 'running') { Open-Admin }
-            if ($ui.status.start_request -gt $ui.start_request) {
-                $ui.start_request = $ui.status.start_request
-                if ($ui.status.phase -in @('stopped', 'complete')) { Invoke-Controller 'start' }
-            }
-            if ($ui.firstLaunch) {
-                $ui.firstLaunch = $false
-                if ($ui.status.phase -in @('stopped', 'complete')) { Invoke-Controller 'start' }
-            }
-        } catch {
-            $ui.status.fresh = $false
-            $failure = $_.Exception.GetBaseException().Message
-            if ($ui.action -ne 'status') { $ui.error = $failure }
-            if (-not $ui.report -or $ui.report.resolved -or ($ui.action -ne 'status' -and $ui.report.action -ne $ui.action)) {
-                $ui.report = New-SupportReport $ui.action $failure
-            } else { $ui.report.retry = "The latest $($ui.action) check was unconfirmed." }
+            if (-not $result.checking_command_id) { Resolve-PanelReceipt $result }
         }
-        finally { $finished.worker.Dispose() }
+        if ($result.error -and (-not $ui.report -or $ui.report.run -ne $result.snapshot.run_id -or $ui.report.resolved)) {
+            $ui.report = New-SupportReport $action $result.error
+        } elseif ($ui.report -and $action -in @($ui.report.action, 'routes', 'retry_connector') -and -not $finished.background) {
+            $ui.report.resolved = -not $result.error
+            $ui.report.retry = "Latest $action check: Admin local $($result.routes.admin.local), public $($result.routes.admin.public)."
+        }
+        if ($action -in @('start','routes','retry_connector')) { $ui.nextRoutes = [DateTime]::UtcNow.AddSeconds(90) }
+        if (-not $finished.background) {
+            $ui.notice = switch ($action) {
+                'retry_export' { 'Export request confirmed. Check the recording result.' }
+                'local_routes' { 'Local checks finished. Review the results in Component status.' }
+                'routes' { 'Site checks finished.' }
+                default { '' }
+            }
+        }
+        if ($result.focus_request -gt $ui.focus) {
+            $ui.focus = $result.focus_request
+            if ($form.WindowState -eq 'Minimized') { $form.WindowState = 'Normal' }
+            $form.Activate()
+        }
+        # A counter may predate this instance of the panel. Restoring an old
+        # panel after a stop must never replay an earlier desktop Start.
+        $fromShortcut = $ui.firstLaunch -or ($null -ne $ui.start_request -and $result.start_request -gt $ui.start_request)
+        $ui.start_request = $result.start_request
+        $ui.firstLaunch = $false
+        if ($fromShortcut -and $result.phase -in @('stopped','complete') -and -not (Get-PanelAction) -and $finished.background -and $form.Enabled) {
+            if ((Get-PanelSetup).canStart) { Invoke-Controller 'start' }
+            else { $ui.notice = 'Finish setting up this PC before starting.' }
+        }
+    } catch {
+        $ui.status.fresh = $false
+        $failure = $_.Exception.GetBaseException().Message
+        if ($finished.payload.command_id) {
+            $ui.reconcile = @{ action = $action; payload = $finished.payload; failure = $failure }
+            $ui.nextPoll = [DateTime]::MinValue
+        } elseif (-not $finished.background) {
+            $ui.error = $failure
+        } elseif ($action -eq 'status' -and $ui.status.phase -eq 'checking') {
+            $ui.error = 'Waiting for the local controller. If this continues, reopen the Control Panel.'
+        }
+        if (-not $ui.report -or $ui.report.resolved -or (-not $finished.background -and $ui.report.action -ne $action)) {
+            $ui.report = New-SupportReport $action $failure
+        } else { $ui.report.retry = "The latest $action check was unconfirmed." }
+        return
+    } finally { $finished.worker.Dispose() }
+    if ($action -eq 'local_routes') { Show-ComponentStatus }
+    if ($action -eq 'start' -and $result.phase -eq 'running') {
+        try { Open-Admin } catch { $ui.error = 'The host is running. Open Admin from the Control Panel.' }
     }
-    if (-not $ui.job) { Invoke-Controller 'status' }
-    Show-Status
+}
+
+$poll = [Windows.Forms.Timer]::new()
+$poll.Interval = 150
+$poll.Add_Tick({
+    if ($ui.ticking) { return }
+    $ui.ticking = $true
+    try {
+        $finished = $ui.job -and $ui.job.result.IsCompleted
+        if ($finished) { Complete-PanelRequest }
+        Start-NextRequest
+        if ($finished -or [DateTime]::UtcNow -ge $ui.nextDraw) {
+            Show-Status
+            $ui.nextDraw = [DateTime]::UtcNow.AddSeconds(2)
+        }
+    } finally { $ui.ticking = $false }
 })
 $form.Add_Resize({ Show-Status })
-$form.Add_Shown({ Show-Status; Invoke-Controller 'status'; $poll.Start() })
+$form.Add_Shown({ Show-Status; Start-NextRequest; $poll.Start() })
+$form.Add_FormClosing({
+    param($Sender, $Event)
+    if ($ui.queued -and $Event.CloseReason -eq 'UserClosing') {
+        $ui.notice = 'Wait until your request reaches the controller before closing.'
+        $Event.Cancel = $true
+        Show-Status
+    }
+})
 try { [void]$form.ShowDialog() }
 finally {
     $poll.Dispose()
+    if ($ui.job) { $ui.job.worker.Dispose() }
     $form.Dispose()
     $compactStatusFont.Dispose()
     $wideStatusFont.Dispose()
+    $resultFont.Dispose()
     $uiMutex.ReleaseMutex()
     $uiMutex.Dispose()
 }

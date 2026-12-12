@@ -204,7 +204,8 @@ def make_hosted_router(
 
     @router.post(viewer + "/subscriptions")
     def subscribe(service_id: str, content: Subscribe, request: Request) -> dict[str, Any]:
-        return hosted.subscribe(service_id, viewer_identity(request), str(content.email).casefold(), content.action_id)
+        receipt = hosted.subscribe(service_id, viewer_identity(request), str(content.email).casefold(), content.action_id)
+        return {**receipt, "email_delivery": hosted.email_delivery(service_id)}
 
     @router.post(viewer + "/subscriptions/cancel")
     def cancel(service_id: str, content: Cancel) -> dict[str, Any]:

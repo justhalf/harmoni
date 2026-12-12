@@ -149,8 +149,8 @@ def create_app(
         producer_grants=load_producer_grants(),
     ))
     service_routes = make_service_router(
-        services, authorize_maintenance, lambda: passphrase, lambda: "archive", clip_provider=archive.clip,
-        verifier_base_url=configured_origin(verifier_base_url),
+        services, authorize_maintenance, lambda: passphrase, lambda: "archive", clip_provider=archive.clip, variable_clip_context=False,
+        email_delivery=hosted.email_delivery, verifier_base_url=configured_origin(verifier_base_url),
     )
     allowed_maintenance = {
         "/api/admin/services/{service_id}/invitations",

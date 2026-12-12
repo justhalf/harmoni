@@ -11,6 +11,9 @@ interface SubtitleFiles {
 
 export interface Recording {
     service_id?: string;
+    service_name?: string;
+    problem?: 'missing' | 'incomplete' | 'export' | null;
+    retryable?: boolean;
     segment_id?: string;
     state: string;
     artifact?: string | null;
@@ -19,9 +22,24 @@ export interface Recording {
     ended_at?: number | null;
     subtitles?: SubtitleFiles | null;
 }
-export const recordingLabel = (state?: string) => ({
+export const needsRecovery = (record: Recording) =>
+    ['failed', 'raw_recoverable', 'recoverable'].includes(record.state);
+
+export function recoveryGuide(record: Recording): string {
+    if (record.retryable) return 'Raw audio saved. Retry export in the booth Control Panel.';
+    return 'Keep this PC on. Report a problem in the booth Control Panel.';
+}
+
+export function recordingTone(state?: string) {
+    if (state === 'failed') return 'text-harmoni-fault';
+    if (state && ['capturing', 'recording', 'ready', 'saved'].includes(state)) return 'text-harmoni-live';
+    return 'text-harmoni-caution';
+}
+
+export const recordingLabel = (state?: string, problem?: Recording['problem']) => problem === 'missing' ? 'Recording missing'
+    : problem === 'incomplete' ? 'Recording incomplete' : problem === 'export' ? 'Export interrupted' : ({
     capturing: 'Recording', recording: 'Recording', pending: 'Recording pending', finalizing: 'Finalizing',
-    ready: 'Ready', saved: 'Ready', raw_recoverable: 'Needs attention · raw audio available', recoverable: 'Needs attention · raw audio available', failed: 'Needs attention',
+    ready: 'Ready', saved: 'Ready', raw_recoverable: 'Export interrupted', recoverable: 'Export interrupted', failed: 'Recording failed',
 }[state ?? ''] ?? 'No recording');
 
 export default function RecordingDetails({ recording, segments, serviceName, request }: {
@@ -29,8 +47,8 @@ export default function RecordingDetails({ recording, segments, serviceName, req
 }) {
     const [downloading, setDownloading] = useState<SubtitleLanguage | null>(null);
     const [subtitleError, setSubtitleError] = useState('');
-    const label = recordingLabel(recording.state);
-    const mark = ['failed', 'raw_recoverable', 'recoverable'].includes(recording.state) ? '!' : '●';
+    const label = recordingLabel(recording.state, recording.problem);
+    const mark = needsRecovery(recording) ? '!' : recording.state === 'pending' ? '○' : '●';
     const shortArtifact = recording.artifact?.split(/[\\/]/).pop();
     const subtitles = recording.subtitles;
     const download = async (language: SubtitleLanguage) => {
@@ -52,11 +70,11 @@ export default function RecordingDetails({ recording, segments, serviceName, req
         } finally { setDownloading(null); }
     };
     return <details className={PANEL}>
-        <summary className="cursor-pointer font-bold">Recording details</summary>
+        <summary className="cursor-pointer break-words font-bold">{serviceName} recording details</summary>
         <dl className="mt-2 grid gap-x-3 gap-y-1 text-sm sm:grid-cols-[auto_1fr]">
             <dt className="text-harmoni-muted">Service</dt><dd>{serviceName || 'Production service'}</dd>
             {recording.service_id && <><dt className="text-harmoni-muted">Service ID</dt><dd className="break-all font-mono">{recording.service_id}</dd></>}
-            <dt className="text-harmoni-muted">Status</dt><dd><span aria-hidden="true">{mark} </span>{label}</dd>
+            <dt className="text-harmoni-muted">Status</dt><dd className={recordingTone(recording.state)}><span aria-hidden="true">{mark} </span>{label}</dd>
             {recording.started_at != null && <><dt className="text-harmoni-muted">Capture started</dt><dd>{formatSingaporeTime(recording.started_at)}</dd></>}
             {recording.ended_at != null && <><dt className="text-harmoni-muted">Capture ended</dt><dd>{formatSingaporeTime(recording.ended_at)}</dd></>}
             {shortArtifact && <><dt className="text-harmoni-muted">Audio artifact</dt><dd className="break-all">{shortArtifact}</dd></>}
@@ -77,13 +95,13 @@ export default function RecordingDetails({ recording, segments, serviceName, req
             </button>
         </div>}
         {subtitleError && <p role="alert" className="mt-2 text-sm text-harmoni-fault">{subtitleError}</p>}
-        {segments.length > 1 && <ul aria-label="Recording segments" className="mt-3 grid gap-2 border-t border-harmoni-divider pt-2 text-sm">
+        {segments.length > 0 && <ul aria-label="Recording segments" className="mt-3 grid gap-2 border-t border-harmoni-divider pt-2 text-sm">
             {[...segments].sort((a, b) => (a.started_at ?? 0) - (b.started_at ?? 0)).map((segment, index) => <li key={segment.segment_id ?? index}>
                 <span className="font-semibold">Segment {index + 1}</span> · {recordingLabel(segment.state)}
                 {segment.artifact && <span className="block break-all text-harmoni-muted">{segment.artifact.split(/[\\/]/).pop()}</span>}
             </li>)}
         </ul>}
-        {(recording.error || segments.some(segment => segment.error)) && <p className="mt-2 text-sm text-harmoni-fault">Use recording recovery in the booth Control Panel.</p>}
+        {needsRecovery(recording) && <p className={`mt-2 text-sm ${recordingTone(recording.state)}`}>{recoveryGuide(recording)}</p>}
         <p className="mt-2 text-sm text-harmoni-muted">Open the recording folder from the booth Control Panel.</p>
     </details>;
 }
