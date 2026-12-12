@@ -81,6 +81,7 @@ async def test_final_archive_attempt_is_bounded_and_outages_leave_closure_availa
     assert attempts == [([main.sys.executable, "-m", "hosted_worker", "upload"], 8)]
 
 
+@pytest.mark.usefixtures("isolated_booth")
 def test_live_correction_replays_to_same_service_and_local_controls_keep_scope(monkeypatch, tmp_path):
     session = ActiveSession(admin_token=main.store.booth_passphrase())
     monkeypatch.setattr(main, "session_state", session)

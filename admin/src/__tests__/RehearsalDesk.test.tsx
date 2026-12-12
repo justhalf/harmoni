@@ -95,6 +95,7 @@ describe('Private rehearsal', () => {
         fireEvent.click(screen.getByRole('button', { name: 'Private rehearsal' }));
         const preview = await screen.findByRole('region', { name: 'Rehearsal captions' });
         const start = await screen.findByRole('button', { name: 'Start rehearsal' });
+        expect(screen.getByRole('option', { name: 'Same as Live' })).toHaveValue('mixer');
         await waitFor(() => expect(start).toBeEnabled());
         return { preview, start };
     };

@@ -5,12 +5,13 @@ import LiveTranscription, { type BroadcastEvent, type CaptionState, type Passage
 import RecordingDetails, { recordingLabel, recordingTone, needsRecovery, recoveryGuide, type Recording } from './components/RecordingDetails';
 import RehearsalDesk from './components/RehearsalDesk';
 import VerifierAccess from './components/VerifierAccess';
-import { ACTION, FIELD, FOCUS, PANEL, PRIMARY, SINGAPORE, formatSingaporeTime, json, operationId, type Appearance, type RequestAdmin, type Service } from './serviceDesk';
+import { ACTION, DISABLED, FIELD, FOCUS, PANEL, PRIMARY, SINGAPORE, formatSingaporeTime, json, operationId, type Appearance, type RequestAdmin, type Service } from './serviceDesk';
 import { configuredVerifierUrl } from './verifierAccess';
 import brand from '../../shared/brand/assets/harmoni-lockup-night.svg';
 import { refreshCurrentTab, watchWebUpdate } from '../../shared/web-update';
 
 const AUDIENCE_URL = 'https://harmoni-gpbb.justhalf.page';
+const AUDIENCE_HOST = new URL(AUDIENCE_URL).host;
 const VERIFIER_URL = configuredVerifierUrl(import.meta.env.VITE_HARMONI_VERIFIER_URL) ?? 'https://harmoni-verifier-gpbb.justhalf.page';
 const SESSION_KEY = 'admin_refresh_token';
 const THEME_KEY = 'harmoni-admin-appearance';
@@ -36,6 +37,7 @@ interface HostStatus {
     run_id: string;
     sequence: number;
     service: Service | null;
+    service_day?: { closed_at?: number | string | null } | null;
     services?: Service[];
     observed_at?: number;
     captions?: BroadcastEvent;
@@ -54,6 +56,7 @@ interface HostStatus {
     } | null;
     handoff?: { text: string; eligibility: string; audio: string };
     active_clients?: number;
+    waiting_clients?: number;
     active_admins?: number;
     audio_live?: boolean;
     admission?: boolean | string;
@@ -78,7 +81,7 @@ interface StartReview {
     rehearsal: boolean;
     runId?: string;
 }
-type Desk = 'live' | 'rehearsal' | 'audience' | 'verifiers';
+type Desk = 'live' | 'rehearsal' | 'verifiers';
 type ConfirmationState = StartReview | { kind: 'end'; command: SessionCommand; name: string } | { kind: 'passphrase'; value: string } | { kind: 'device'; value: string; name: string };
 
 const isStatus = (value: unknown): value is HostStatus => typeof value === 'object' && value !== null
@@ -88,7 +91,21 @@ const serviceDate = new Intl.DateTimeFormat('en-SG', { timeZone: SINGAPORE, day:
 const serviceWeekday = new Intl.DateTimeFormat('en-SG', { timeZone: SINGAPORE, weekday: 'short' });
 function initialDesk(): Desk {
     const desk = new URL(window.location.href).searchParams.get('desk');
-    return desk === 'verifiers' || desk === 'audience' || desk === 'rehearsal' ? desk : 'live';
+    return desk === 'verifiers' || desk === 'rehearsal' ? desk : 'live';
+}
+
+function handoffLabel(value: string) {
+    return value.charAt(0).toUpperCase() + value.slice(1).replace(/_/g, ' ');
+}
+
+function CopyButton({ label, onClick, disabled }: { label: string; onClick: () => void; disabled?: boolean }) {
+    return <button type="button" aria-label={label} title={label} onClick={onClick} disabled={disabled}
+        className={`grid size-11 shrink-0 place-items-center rounded-lg text-[var(--harmoni-link)] enabled:hover:bg-harmoni-divider ${FOCUS} ${DISABLED}`}>
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+            <rect x="8" y="8" width="13" height="13" rx="2" />
+            <path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1" />
+        </svg>
+    </button>;
 }
 
 function Masthead({ unsaved = false, busy = false }: { unsaved?: boolean; busy?: boolean }) {
@@ -101,7 +118,7 @@ function Masthead({ unsaved = false, busy = false }: { unsaved?: boolean; busy?:
         </div>
         {updated && <div className="mx-auto flex max-w-[90rem] items-center gap-3 border-t border-current/20 px-3 text-sm sm:px-5 lg:px-6">
             <span role="status">Dashboard updated.</span>
-            <button type="button" className="min-h-11 shrink-0 font-semibold underline underline-offset-4 disabled:opacity-60"
+            <button type="button" className={`min-h-11 shrink-0 rounded-lg px-2 font-semibold underline underline-offset-4 ${DISABLED}`}
                 disabled={busy} onClick={() => refreshCurrentTab(unsaved)}>Refresh now</button>
             <button type="button" className="min-h-11 shrink-0 font-semibold underline underline-offset-4" onClick={() => setUpdated(false)}>Dismiss</button>
         </div>}
@@ -393,12 +410,18 @@ export default function AdminApp() {
     }, [signedIn, reconcile, loadDevices]);
 
     useEffect(() => {
-        if (!signedIn || desk !== 'audience') return;
+        if (!signedIn || desk !== 'live') return;
+        // Old Client Dashboard bookmarks now open the live workspace.
+        const url = new URL(window.location.href);
+        if (url.searchParams.get('desk') === 'audience') {
+            url.searchParams.delete('desk');
+            window.history.replaceState(window.history.state, '', url);
+        }
         void loadPassphrase();
     }, [signedIn, desk, loadPassphrase]);
 
     useEffect(() => {
-        if (!signedIn || desk !== 'audience' || saving) return;
+        if (!signedIn || desk !== 'live' || saving) return;
         const check = () => { if (document.visibilityState === 'visible') void loadPassphrase(); };
         document.addEventListener('visibilitychange', check);
         return () => document.removeEventListener('visibilitychange', check);
@@ -452,7 +475,7 @@ export default function AdminApp() {
     // Suggest KU2 once KU1 finishes today, while respecting a manual choice
     // across status polls until the service starts or the booth day changes.
     const suggestKU2 = status?.service?.day === boothDay && status.service.name === 'KU1' && status.service.state === 'ended'
-        && !latestServices.some(service => service.day === boothDay && service.name === 'KU2' && service.state === 'ended');
+        && !status.service_day?.closed_at;
     const sessionSelection = serviceChoice?.day === boothDay ? serviceChoice.name : suggestKU2 ? 'KU2' : 'KU1';
     const selectedName = sessionSelection === 'Custom' ? customName.trim() : sessionSelection;
     useEffect(() => {
@@ -481,6 +504,8 @@ export default function AdminApp() {
     const delayed = active && status?.provider?.delayed;
     const provider = status?.provider;
     const listeners = status?.active_clients ?? health.active_clients ?? 0;
+    // Waiting audience members are already included in active_clients.
+    const waiting = status?.active_clients != null ? status.waiting_clients : health.waiting_clients;
     const admins = status?.active_admins ?? health.active_admins ?? 0;
     const statusLabel = reachable === null ? 'Checking server' : !reachable ? 'Server offline'
         : status?.service?.state === 'ending' ? 'Finishing captions'
@@ -500,10 +525,10 @@ export default function AdminApp() {
         setMore(false);
         setShowAudio(false);
         if (next !== 'rehearsal') setRehearsalActive(false);
-        if (next === 'audience') {
+        if (next === 'live' && !saving) {
             setPassphraseState('checking');
-            if (next === desk && !saving) void loadPassphrase();
-        } else if (desk === 'audience' && !saving) {
+            if (next === desk) void loadPassphrase();
+        } else if (desk === 'live' && !saving) {
             passphraseRequest.current++;
             setActivePassphrase('');
             setPassphraseState('checking');
@@ -511,8 +536,9 @@ export default function AdminApp() {
         }
         if (next !== 'live') audioRef.current?.pause();
         requestAnimationFrame(() => {
-            if (next === 'live') moreTrigger.current?.focus();
-            else contentHeading.current?.focus();
+            // A sticky live toolbar otherwise covers the newly focused heading.
+            document.documentElement.scrollTop = 0;
+            (next === 'live' ? moreTrigger : contentHeading).current?.focus({ preventScroll: true });
         });
     };
 
@@ -732,7 +758,7 @@ export default function AdminApp() {
                 }} onKeyDown={event => {
                     if (event.key === 'Escape' && more) { setMore(false); moreTrigger.current?.focus(); }
                 }}>
-                    <button ref={moreTrigger} type="button" className={ACTION} aria-expanded={more} aria-controls={more ? 'admin-menu' : undefined} onClick={() => setMore(!more)}>More</button>
+                    <button ref={moreTrigger} type="button" className={ACTION} disabled={saving} aria-expanded={more} aria-controls={more ? 'admin-menu' : undefined} onClick={() => setMore(!more)}>More</button>
                     {more && <nav id="admin-menu" aria-label="Admin workspace" className="absolute right-0 top-full z-20 mt-2 grid max-h-[min(65dvh,calc(100dvh_-_11rem))] w-72 max-w-[calc(100vw_-_3rem)] gap-2 overflow-y-auto overscroll-contain rounded-xl border border-harmoni-border bg-harmoni-surface p-2 shadow-lg">
                         <div role="group" aria-label="Service" className="grid gap-1">
                             <p aria-hidden="true" className="px-3 text-xs font-bold text-harmoni-muted">Service</p>
@@ -740,8 +766,6 @@ export default function AdminApp() {
                             <WorkspaceButton current={desk === 'rehearsal'} inSession={rehearsalActive} onClick={() => changeDesk('rehearsal')}>Private rehearsal</WorkspaceButton>
                         </div>
                         <div role="group" aria-label="Dashboards" className="grid gap-1 border-t border-harmoni-divider pt-2">
-                            <p aria-hidden="true" className="px-3 text-xs font-bold text-harmoni-muted">Dashboards</p>
-                            <WorkspaceButton current={desk === 'audience'} onClick={() => changeDesk('audience')}>Client Dashboard</WorkspaceButton>
                             <WorkspaceButton current={desk === 'verifiers'} onClick={() => changeDesk('verifiers')}>Verifiers Dashboard</WorkspaceButton>
                         </div>
                         <div role="group" aria-label="Account" className="border-t border-harmoni-divider pt-2">
@@ -756,7 +780,7 @@ export default function AdminApp() {
                         {!reachable ? 'Recording unknown' : record ? recordingLabel(record.state, record.problem) : 'Recording status pending'}
                     </p>}
                     {!active && startProblem && <p id="start-problem" className="text-harmoni-caution">{startProblem}</p>}
-                    {!active && status?.service?.state === 'ended' && <p className="text-harmoni-muted">{status.service.name} ended. Hosting continues. Finish or stop hosting from the booth Control Panel.</p>}
+                    {!active && status?.service?.state === 'ended' && <p className="text-harmoni-muted">{status.service.name} ended. {suggestKU2 && sessionSelection === 'KU2' ? 'Waiting for KU2.' : 'Hosting continues. Finish or stop hosting from the booth Control Panel.'}</p>}
                 </div>
                 {active && <div className="col-span-full flex w-full flex-wrap items-center gap-2 border-t border-harmoni-divider pt-1 text-xs">
                     <div className="min-w-0 flex-1">
@@ -781,10 +805,67 @@ export default function AdminApp() {
                 </p>)}
             </div>}
             <div hidden={desk !== 'live'} aria-label="Live service" role="region" className={WORKSPACE_EDGE} data-in-session={active}>
-                <div className="grid items-start gap-3 min-[700px]:grid-cols-[minmax(0,2fr)_minmax(14rem,1fr)]">
-                    <LiveTranscription token={token} onAccessExpired={refresh} onEvent={handleCaptionEvent} visible={desk === 'live'} appearance={appearance} onAppearanceChange={updateAppearance}
-                        snapshot={status ? { serviceId: status.service?.service_id, serviceName: status.service?.name, passages: status.passages, interim: status.interim, degraded: status.storage_pending || reachable === false } : undefined} />
-                    <aside id="audio-details" className={`min-w-0 gap-3 min-[700px]:order-none min-[700px]:grid ${!active ? 'grid' : showAudio ? 'order-first grid' : 'hidden'}`}>
+                <div className="grid items-start gap-3 min-[700px]:grid-cols-[minmax(0,2fr)_minmax(17rem,1fr)] min-[700px]:grid-rows-[auto_1fr]">
+                    {desk === 'live' && <section aria-labelledby="audience-heading" className={`${PANEL} min-[700px]:col-start-2 min-[700px]:row-start-1`}>
+                        <div className="mb-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                            <h2 id="audience-heading" className="text-lg font-bold">Audience passphrase</h2>
+                            <p className="flex items-center gap-1 text-xs font-semibold tabular-nums text-harmoni-muted">
+                                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                                    <circle cx="9" cy="8" r="4" />
+                                    <path d="M2 20v-1a4 4 0 0 1 4-4h6a4 4 0 0 1 4 4v1M16 4a4 4 0 0 1 0 8M19 15a4 4 0 0 1 3 4v1" />
+                                </svg>
+                                {reachable ? `${listeners} ${listeners === 1 ? 'listener' : 'listeners'}${waiting ? ` (${waiting} waiting)` : ''}` : 'Listeners unavailable'}
+                            </p>
+                        </div>
+                        <div className="rounded-lg border border-harmoni-divider bg-harmoni-inset">
+                            <div className="flex min-h-14 items-center justify-between gap-1 py-1 pl-3 pr-1">
+                                {passphraseState === 'unavailable' ? <div className="flex flex-wrap items-center gap-2 py-1">
+                                    <p role="alert" className="text-sm font-semibold text-harmoni-caution">Could not confirm the current passphrase. Check again before sharing.</p>
+                                    <button type="button" className={ACTION} disabled={saving} onClick={() => void loadPassphrase()}>Check again</button>
+                                </div> : <>
+                                    {passphraseState === 'current' && !saving
+                                        ? <code className="select-all break-all text-xl font-bold">{activePassphrase}</code>
+                                        : <p className="text-sm text-harmoni-muted">{saving ? 'Applying…' : 'Checking passphrase…'}</p>}
+                                    <CopyButton label="Copy passphrase" onClick={() => void copyPassphrase()} disabled={saving || passphraseState !== 'current'} />
+                                </>}
+                            </div>
+                            <div className="flex items-center justify-between gap-1 border-t border-harmoni-divider pl-3 pr-1">
+                                <a href={AUDIENCE_URL} aria-label="Open audience view" title={AUDIENCE_URL} target="_blank" rel="noreferrer"
+                                    className={`inline-flex min-h-11 min-w-0 items-center gap-1 text-xs text-[var(--harmoni-link)] underline underline-offset-2 [overflow-wrap:anywhere] min-[360px]:text-sm min-[700px]:text-xs min-[1024px]:text-sm ${FOCUS}`}>
+                                    {AUDIENCE_HOST}
+                                    <svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6">
+                                        <path d="M4 12 12 4M4 4h8v8" />
+                                    </svg>
+                                </a>
+                                <CopyButton label="Copy link" onClick={() => void copy(AUDIENCE_URL, 'Audience link')} />
+                            </div>
+                        </div>
+                        {shareStatus && <p role="status" className="mt-2 text-sm font-semibold">{shareStatus}</p>}
+                        <details className="-mb-3 open:mb-0">
+                            <summary className={`cursor-pointer py-3 text-sm font-semibold text-[var(--harmoni-link)] ${FOCUS}`}>Change passphrase</summary>
+                            {lastVerified && <p className="mb-2 text-xs text-harmoni-muted">Last confirmed {formatSingaporeTime(lastVerified)}</p>}
+                            <form className="grid gap-2 border-t border-harmoni-divider pt-3" onSubmit={event => {
+                                event.preventDefault();
+                                if (passphraseState === 'current' && draftPassphrase.trim() && draftPassphrase.trim() !== activePassphrase) setConfirmation({ kind: 'passphrase', value: draftPassphrase.trim() });
+                            }}>
+                                <p className="text-sm text-harmoni-muted">The booth keeps this passphrase for future services. Applying a new one disconnects current listeners.</p>
+                                <label className="grid gap-1 text-sm font-semibold">New passphrase<input className={FIELD} spellCheck={false} autoComplete="off" autoCapitalize="none" disabled={!reachable || saving || passphraseState !== 'current'}
+                                    maxLength={128} value={passphraseState === 'current' ? draftPassphrase : passphraseEdit ?? ''} onChange={event => setPassphraseEdit(event.target.value)} /></label>
+                                <div className="grid grid-cols-2 gap-2">
+                                    <button type="button" className={ACTION} disabled={!reachable || saving || passphraseState !== 'current'} onClick={() => {
+                                        const choose = (bank: string[]) => bank[Math.floor(Math.random() * bank.length)];
+                                        setPassphraseEdit(`${choose(WORD_BANK_ADJ)}-${choose(WORD_BANK_NOUNS)}-${Math.floor(Math.random() * 99) + 1}`);
+                                    }}>Generate</button>
+                                    <button type="submit" className={PRIMARY} disabled={!reachable || saving || passphraseState !== 'current' || !draftPassphrase.trim() || draftPassphrase.trim() === activePassphrase}>{saving ? 'Applying…' : 'Apply'}</button>
+                                </div>
+                            </form>
+                        </details>
+                    </section>}
+                    <div className="min-w-0 min-[700px]:col-start-1 min-[700px]:row-span-2 min-[700px]:row-start-1">
+                        <LiveTranscription token={token} onAccessExpired={refresh} onEvent={handleCaptionEvent} visible={desk === 'live'} appearance={appearance} onAppearanceChange={updateAppearance}
+                            snapshot={status ? { serviceId: status.service?.service_id, serviceName: status.service?.name, passages: status.passages, interim: status.interim, degraded: status.storage_pending || reachable === false } : undefined} />
+                    </div>
+                    <aside id="audio-details" className={`min-w-0 gap-3 min-[700px]:order-none min-[700px]:col-start-2 min-[700px]:row-start-2 min-[700px]:grid ${!active ? 'grid' : showAudio ? 'order-first grid' : 'hidden'}`}>
                         <section className={PANEL} aria-labelledby="audio-heading">
                             <div className="flex flex-wrap items-baseline justify-between gap-2">
                                 <h2 id="audio-heading" className="text-lg font-bold">Audio input level</h2>
@@ -834,11 +915,11 @@ export default function AdminApp() {
                                     <dd className={recordingTone(reachable ? item.state : undefined)}>{reachable ? recordingLabel(item.state, item.problem) : 'Unavailable'}</dd>
                                 </div>)}
                                 {status?.service?.state === 'ended' && status.handoff && <>
-                                    <dt className="text-harmoni-muted">Hosted transcript</dt><dd>{status.handoff.text}</dd>
-                                    <dt className="text-harmoni-muted">Hosted reader access</dt><dd>{status.handoff.eligibility}</dd>
-                                    <dt className="text-harmoni-muted">Hosted verifier clips</dt><dd>{status.handoff.audio}</dd>
+                                    <dt className="text-harmoni-muted">Hosted transcript</dt><dd>{handoffLabel(status.handoff.text)}</dd>
+                                    <dt className="text-harmoni-muted">Hosted reader access</dt><dd>{handoffLabel(status.handoff.eligibility)}</dd>
+                                    <dt className="text-harmoni-muted">Hosted verifier clips</dt><dd>{handoffLabel(status.handoff.audio)}</dd>
                                 </>}
-                                <dt className="text-harmoni-muted">Connections</dt><dd>{reachable ? `${listeners} ${listeners === 1 ? 'listener' : 'listeners'} · ${admins} ${admins === 1 ? 'admin' : 'admins'}` : 'Unavailable'}</dd>
+                                <dt className="text-harmoni-muted">Connected admins</dt><dd>{reachable ? admins : 'Unavailable'}</dd>
                             </dl>
                         </section>
                         {outcomes.map(item => <RecordingDetails key={item.service_id} request={requestAdmin}
@@ -859,48 +940,6 @@ export default function AdminApp() {
                         return credential;
                     }} />}
                 {desk === 'verifiers' && <VerifierAccess verifierOrigin={VERIFIER_URL} request={requestAdmin} />}
-                {desk === 'audience' && <section aria-labelledby="audience-heading" className={`${PANEL} max-w-2xl`}>
-                    <h2 id="audience-heading" className="text-xl font-bold">Client Dashboard</h2>
-                    <div className="mt-3 flex flex-wrap gap-2">
-                        <a href={AUDIENCE_URL} target="_blank" rel="noreferrer" className={ACTION}>Open audience view</a>
-                        <button type="button" onClick={() => void copy(AUDIENCE_URL, 'Audience link')} className={ACTION}>Copy link</button>
-                    </div>
-                    <a href={AUDIENCE_URL} target="_blank" rel="noreferrer" className={`mt-2 block break-all text-sm underline ${FOCUS}`}>{AUDIENCE_URL}</a>
-                    <div className="mt-4 rounded-lg border border-harmoni-divider bg-harmoni-inset p-3">
-                        <p className="text-sm font-bold">Current passphrase</p>
-                        <div className="mt-2 flex flex-wrap items-center gap-3">
-                            {passphraseState === 'unavailable' ? <>
-                                <p role="alert" className="text-sm font-semibold text-harmoni-caution">Could not confirm the current passphrase. Check again before sharing.</p>
-                                <button type="button" className={PRIMARY} disabled={saving} onClick={() => void loadPassphrase()}>Check again</button>
-                            </> : <>
-                                {passphraseState === 'current' && !saving && <code className="select-all break-all font-semibold">{activePassphrase}</code>}
-                                <button type="button" className={ACTION} onClick={() => void copyPassphrase()} disabled={saving || passphraseState !== 'current'}>
-                                    {passphraseState === 'checking' ? 'Checking passphrase…' : 'Copy passphrase'}
-                                </button>
-                            </>}
-                        </div>
-                        {lastVerified && <p className="mt-2 text-xs text-harmoni-muted">Last confirmed {formatSingaporeTime(lastVerified)}</p>}
-                    </div>
-                    <details className="mt-4">
-                        <summary className={`cursor-pointer text-sm font-bold ${FOCUS}`}>Change passphrase</summary>
-                        <form className="mt-3 grid gap-2" onSubmit={event => {
-                            event.preventDefault();
-                            if (passphraseState === 'current' && draftPassphrase.trim() && draftPassphrase.trim() !== activePassphrase) setConfirmation({ kind: 'passphrase', value: draftPassphrase.trim() });
-                        }}>
-                            <p className="text-sm text-harmoni-muted">The booth keeps this passphrase for future services. Applying a new one disconnects current listeners.</p>
-                            <label className="grid gap-1 text-sm font-semibold">New passphrase<input className={FIELD} spellCheck={false} autoComplete="off" autoCapitalize="none" disabled={!reachable || saving || passphraseState !== 'current'}
-                                maxLength={128} value={passphraseState === 'current' ? draftPassphrase : passphraseEdit ?? ''} onChange={event => setPassphraseEdit(event.target.value)} /></label>
-                            <div className="flex gap-2">
-                                <button type="button" className={ACTION} disabled={!reachable || saving || passphraseState !== 'current'} onClick={() => {
-                                    const choose = (bank: string[]) => bank[Math.floor(Math.random() * bank.length)];
-                                    setPassphraseEdit(`${choose(WORD_BANK_ADJ)}-${choose(WORD_BANK_NOUNS)}-${Math.floor(Math.random() * 99) + 1}`);
-                                }}>Generate</button>
-                                <button type="submit" className={PRIMARY} disabled={!reachable || saving || passphraseState !== 'current' || !draftPassphrase.trim() || draftPassphrase.trim() === activePassphrase}>{saving ? 'Applying…' : 'Apply'}</button>
-                            </div>
-                        </form>
-                    </details>
-                    {shareStatus && <p role="status" className="mt-2 text-sm">{shareStatus}</p>}
-                </section>}
             </div>}
             {confirmation?.kind === 'start' && <Confirmation title={`Start ${confirmation.name} publicly with ${confirmation.source}?`}
                 confirmLabel={`Start ${confirmation.name} publicly`} cancelLabel={confirmation.rehearsal ? 'Keep rehearsing' : 'Cancel'}

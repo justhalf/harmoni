@@ -93,6 +93,23 @@ describe('service-aware Viewer', () => {
         vi.unstubAllGlobals();
     });
 
+    it('gives English the primary reading pane when the original is visible', async () => {
+        fixture();
+        render(<Viewer />);
+        await screen.findByRole('button', { name: passage.en });
+        const toggle = screen.getByRole('switch', { name: 'Original' });
+        fireEvent.click(toggle);
+        const english = screen.getByRole('region', { name: 'English caption transcript' });
+        const original = screen.getByRole('region', { name: 'Original Indonesian transcript' });
+        expect(english).toHaveClass('bg-white', 'dark:bg-[var(--harmoni-surface)]');
+        expect(original).toHaveClass('bg-[var(--harmoni-canvas)]', 'text-[var(--harmoni-secondary)]');
+        expect(within(english).getByText(passage.en)).toBeVisible();
+        expect(within(original).getByText(passage.id)).toBeVisible();
+        fireEvent.click(toggle);
+        expect(original).not.toBeInTheDocument();
+        expect(english).toHaveClass('bg-[var(--harmoni-surface)]');
+    });
+
     it('resolves the passphrase before requesting a scoped snapshot and socket', async () => {
         const fetcher = fixture({
             getResolution: body => body.passphrase === 'service-passphrase'

@@ -298,3 +298,124 @@ foreach ($boothScale in @(1, 1.25, 1.5, 2)) {
     Show-BoothSettingsDialog
     Show-RecordingFolderDialog
 }
+
+# Exercise public links with a real, hidden form. The overrides keep the test
+# away from the clipboard, installed site profile, network and controller.
+& {
+    . (Join-Path $launcher 'Settings.ps1')
+    Add-Type -Path $boothDisplayFile -ReferencedAssemblies System.Windows.Forms,System.Drawing
+    $prior = [Harmoni.DisplayForm]::EnableDisplayScaling()
+    [Windows.Forms.Application]::EnableVisualStyles()
+    $boothScale = [Harmoni.DisplayForm]::SystemScale()
+    $iconPath = Join-Path $launcher '../../../shared/brand/assets/harmoni.ico'
+    $theme = Get-Content -Raw -LiteralPath (Join-Path $launcher '../../../shared/theme.json') | ConvertFrom-Json
+    $site = Get-Content -Raw -LiteralPath (Join-Path $launcher '../site-profile.example.json') | ConvertFrom-Json
+    $expectedPorts = @{ Viewer = 80; Admin = 8080; Verifier = 8090 }
+    function Test-LocalhostPorts { return $aliases }
+    function Get-Palette {
+        $colors = @{}
+        foreach ($token in $theme.$appearance.PSObject.Properties) {
+            $colors[$token.Name] = [Drawing.ColorTranslator]::FromHtml($token.Value)
+        }
+        return $colors
+    }
+    function Get-PanelAction { return $ui.queued.action }
+    function Get-RouteDisplay { @{ check = 'passed'; age = 'Checked 11:30:00 SGT' } }
+    function Invoke-Controller($action) { $ui.queued = @{ action = $action } }
+    $factory = (Get-Command New-BoothDialog).ScriptBlock
+    function New-BoothDialog {
+        $dialog = & $factory @args
+        $dialog | Add-Member -Force ScriptMethod ShowDialog {
+            $panels = @($this.Controls | Where-Object { $_ -is [Windows.Forms.Panel] })
+            if ($panels.Count -ne 3) { throw 'One row is required for each site.' }
+            foreach ($panel in $panels) {
+                $role = $panel.AccessibleName
+                $target = $site.hosts.$role
+                $heading = $panel.Controls | Where-Object Text -ceq $role
+                if (-not $heading.Font.Bold -or $heading -is [Windows.Forms.LinkLabel]) { throw "Unexpected $role heading." }
+                if ($appearance -eq 'Day' -and -not [Windows.Forms.SystemInformation]::HighContrast -and
+                    $heading.ForeColor -ne [Drawing.Color]::Black) { throw "$role should be black in the day theme." }
+                $urls = @("https://$($target.hostname)/", "http://127.0.0.1:$($target.port)")
+                if ($aliases) { $urls += "http://localhost:$($expectedPorts[$role])" }
+                $copies = @($panel.Controls | Where-Object { $_ -is [Windows.Forms.Button] })
+                if ($copies.Count -ne $urls.Count) { throw "Incorrect number of $role copy actions." }
+                foreach ($url in $urls) {
+                    $button = $copies | Where-Object Tag -ceq $url
+                    $label = $panel.Controls | Where-Object Text -ceq $url
+                    if (-not $label -or -not $button -or $button.Text -or $button.AccessibleName -notlike "Copy $role *" -or
+                        $button.Left -lt $label.Right -or $button.Top -ne $label.Top -or $button.Right -gt $panel.Width) {
+                        throw "Missing or misplaced copy action for $url."
+                    }
+                    if (($label -is [Windows.Forms.LinkLabel]) -ne $url.StartsWith('https://')) {
+                        throw 'Only the public URL may be opened directly in a browser.'
+                    }
+                }
+            }
+            $check = $this.Controls['testPublic']
+            $result = $this.Controls['testResult']
+            if ($check.Enabled -or $result.Text -notlike '*Start Harmoni*') { throw 'Offline site test must be disabled.' }
+            if (-not [Windows.Forms.SystemInformation]::HighContrast) {
+                $expected = if ($appearance -eq 'Day') { '#BCBEC0' } else { '#34393F' }
+                $bitmap = [Drawing.Bitmap]::new($check.Width, $check.Height)
+                try {
+                    $check.DrawToBitmap($bitmap, $check.ClientRectangle)
+                    if ($bitmap.GetPixel(4,4).ToArgb() -ne [Drawing.ColorTranslator]::FromHtml($expected).ToArgb()) {
+                        throw "Incorrect disabled button color for $appearance."
+                    }
+                } finally { $bitmap.Dispose() }
+            }
+            $ui.status.phase = 'running'
+            Update-PublicSitesCheck $this
+            if (-not $check.Enabled -or $result.AccessibleName -notlike 'Passed.*') { throw 'Ready routes are missing.' }
+            $result.Tag = [DateTime]::UtcNow.AddSeconds(3)
+            $result.Text = 'Copied Admin public link'
+            Update-PublicSitesCheck $this
+            if ($result.Text -notlike 'Copied Admin*') { throw 'Copy feedback disappeared before it could be read.' }
+            $click = $check.GetType().GetMethod('OnClick', [Reflection.BindingFlags]'NonPublic,Instance')
+            [void]$click.Invoke($check, @([EventArgs]::Empty))
+            if ($ui.queued.action -ne 'routes' -or $check.Enabled -or $result.AccessibleName -notlike 'Checking.*') {
+                throw 'A manual test should immediately show progress and queue a single route check.'
+            }
+            $ui.queued = $null
+            $ui.job = @{ action = 'routes' }
+            Update-PublicSitesCheck $this
+            if ($check.Enabled -or $result.AccessibleName -notlike 'Checking.*') { throw 'Duplicate test allowed.' }
+            $ui.job = $null
+            $ui.routeVerdict = @{ passed = $false; message = 'Admin public route unavailable' }
+            Update-PublicSitesCheck $this
+            if (-not $check.Enabled -or $result.AccessibleName -notlike 'Failed.*Admin*') { throw 'Failed check is missing.' }
+            $ui.routeVerdict = $null
+            Update-PublicSitesCheck $this
+
+            [void]$this.Handle
+            foreach ($dpi in @(96,144,192,288,120,96)) {
+                $work = [Drawing.Rectangle]::new(0,0,1366,768)
+                $this.FitDisplay($dpi,$work,$work.Location)
+                if (-not $work.Contains($this.Bounds) -or $check.Bottom -gt $this.DisplayRectangle.Bottom) {
+                    throw "The public links toolbar is clipped at $dpi DPI."
+                }
+                foreach ($panel in @($this) + $panels) {
+                    foreach ($item in $panel.Controls) {
+                        foreach ($other in $panel.Controls) {
+                            if ($item -ne $other -and $item.Bounds.IntersectsWith($other.Bounds)) {
+                                throw "Public link controls overlap at $dpi DPI. $($item.AccessibleName) and $($other.AccessibleName)"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return $dialog
+    }
+    try {
+        foreach ($appearance in 'Day','Night') {
+            foreach ($aliases in $true,$false) {
+                $ui = @{ status = @{ phase = 'stopped' } }
+                if ($appearance -eq 'Night' -and -not $aliases) {
+                    $site.hosts.verifier.hostname = ('very-long.' * 12) + 'fixture.invalid'
+                }
+                Show-PublicSites
+            }
+        }
+    } finally { [Harmoni.DisplayForm]::RestoreDisplayScaling($prior) }
+}

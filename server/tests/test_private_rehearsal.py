@@ -21,10 +21,18 @@ import soniox_client
 
 
 @pytest.fixture
-def rehearsal_client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
+def rehearsal_client(monkeypatch: pytest.MonkeyPatch, isolated_booth: None) -> Iterator[TestClient]:
     monkeypatch.setattr(main, "session_state", ActiveSession(audio_device_index=-1, admin_token="test-audience-passphrase"))
     monkeypatch.setattr(main, "manager", ConnectionManager())
+
+    async def wait_for_initial_cutoff_check() -> None:
+        # Startup checks the service day under this lock. Rehearsals correctly
+        # reject a request made while that check is still in progress.
+        async with main.service_controls_lock:
+            pass
+
     with TestClient(main.app) as client:
+        client.portal.call(wait_for_initial_cutoff_check)
         yield client
 
 

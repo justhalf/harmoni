@@ -589,14 +589,22 @@ class ServiceStore:
         last_due = local.date() if local.hour >= 22 else local.date() - timedelta(days=1)
         with self.connection() as db:
             rows = db.execute(
-                """SELECT r.run_id,r.day,r.sequence FROM booth_runs r JOIN service_days d USING(day)
+                """SELECT r.run_id,r.day,r.sequence,s.name,s.run_id AS service_run
+                FROM booth_runs r JOIN service_days d USING(day)
+                JOIN services s ON s.service_id=(
+                    SELECT service_id FROM services WHERE day=d.day AND state='ended' ORDER BY started_at DESC LIMIT 1
+                )
                 WHERE d.day<=? AND d.closed_at IS NULL
-                AND r.rowid=(SELECT MAX(r2.rowid) FROM booth_runs r2 WHERE r2.day=d.day) AND EXISTS (
-                    SELECT 1 FROM services s WHERE s.state='ended' AND s.day=d.day
-                ) ORDER BY d.day""", (last_due.isoformat(),),
+                AND r.rowid=(SELECT MAX(r2.rowid) FROM booth_runs r2 WHERE r2.day=d.day)
+                ORDER BY d.day""", (last_due.isoformat(),),
             ).fetchall()
         closed = []
         for row in rows:
+            # A late KU1 in the current run still has a KU2 decision pending.
+            # Keep the overnight fallback for an unattended or restarted booth.
+            if (row["day"] == local.date().isoformat() and row["run_id"] == row["service_run"]
+                    and row["name"].casefold() == "ku1"):
+                continue
             try:
                 closed.append(self.close_day(row["run_id"], row["sequence"], f"cutoff:{row['day']}:{row['sequence']}"))
             except DomainError as error:

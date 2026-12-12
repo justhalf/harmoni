@@ -22,6 +22,12 @@ const sizeClasses: Record<FontSize, string> = {
     regular: 'text-[1.375rem] lg:text-2xl',
     large: 'text-[1.75rem] lg:text-[2rem]',
 };
+const originalSizeClasses: Record<FontSize, string> = {
+    // Keep single-line translations aligned across the two desktop columns.
+    small: 'text-base lg:leading-[1.6875rem]',
+    regular: 'text-xl lg:leading-8',
+    large: 'text-2xl lg:text-[1.75rem] lg:leading-[3rem]',
+};
 
 function initialAppearance(): Appearance {
     const saved = readPreference(appearanceKey);
@@ -475,6 +481,7 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
     const listenReason = !speech.available ? 'Read-aloud is unavailable on this device.'
         : !isLive || offline ? 'Read-aloud is available during a connected live service.' : null;
     const textClass = `break-words font-display leading-[1.5] ${sizeClasses[size]}`;
+    const originalClass = `break-words font-display leading-[1.5] ${originalSizeClasses[size]}`;
     const canShowSource = hasContent && (transcript.passages.length > 0 || isLive);
     const showSource = showOriginal && canShowSource;
     const restartLabel = selectedService ? 'Check connection again' : 'Open latest available service';
@@ -504,10 +511,10 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
                         {error && pin.current && <button className={`${secondaryButton} m-3`} type="button" onClick={openLatest}>Open latest available service</button>}
                     </div>
                 ) : hasContent ? (
-                    <div inert={modal} className={`mx-auto grid h-full max-w-6xl grid-cols-1 ${showSource ? 'grid-rows-[minmax(0,3fr)_minmax(0,2fr)] lg:grid-cols-2 lg:grid-rows-1' : 'max-w-3xl'}`}>
+                    <div inert={modal} className={`mx-auto grid h-full grid-cols-1 ${showSource ? 'max-w-6xl grid-rows-[minmax(0,3fr)_minmax(0,2fr)] lg:grid-cols-[minmax(0,11fr)_minmax(0,9fr)] lg:grid-rows-1' : 'max-w-3xl'}`}>
                         <div ref={english} role="region" aria-label="English caption transcript" onScroll={handleScroll}
-                            className="relative min-h-0 overflow-y-auto overscroll-contain bg-[var(--harmoni-surface)] px-4 pb-20 pt-2 [overflow-anchor:none] sm:px-8">
-                            {showSource && <p className="mb-1 text-xs font-semibold text-[var(--harmoni-secondary)]">English translation</p>}
+                            className={`relative min-h-0 overflow-y-auto overscroll-contain px-4 [overflow-anchor:none] sm:px-8 ${showSource ? 'scroll-pt-10 bg-white pb-6 dark:bg-[var(--harmoni-surface)] lg:pb-16' : 'bg-[var(--harmoni-surface)] pb-20 pt-2'}`}>
+                            {showSource && <p className="sticky top-0 z-[1] bg-inherit py-2.5 text-sm font-bold text-[var(--harmoni-link)]">English translation</p>}
                             {editionId && selectedService && (
                                 <p className="mb-3 flex flex-wrap items-center gap-2 text-xs font-semibold text-[var(--harmoni-secondary)]">
                                     <Icon name="check" className="size-4 text-[var(--harmoni-live)]" /> Polished edition · {serviceDate(selectedService)}
@@ -531,7 +538,7 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
                                                 }}
                                                     aria-expanded={(panel === 'passage' || panel === 'flag') && selected === passage.passage_id}
                                                     aria-controls={(panel === 'passage' || panel === 'flag') && selected === passage.passage_id ? `reader-${panel}` : undefined}
-                                                    className={`inline select-text rounded text-left hover:bg-[var(--harmoni-field)] ${focusRing}`}>
+                                                    className={`inline select-text rounded text-left hover:bg-[var(--harmoni-canvas)] ${focusRing}`}>
                                                     <PassageText passage={passage} before={transcript.previous[passage.passage_id]} language="en" />
                                                 </button>
                                             ) : <PassageText passage={passage} before={transcript.previous[passage.passage_id]} language="en" />}
@@ -564,14 +571,14 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
                         </div>
                         {showSource && (
                             <div ref={indonesian} role="region" aria-label="Original Indonesian transcript" onScroll={handleScroll}
-                                className="relative min-h-0 overflow-y-auto overscroll-contain border-t border-[var(--harmoni-divider)] bg-[var(--harmoni-field)] px-4 pb-16 pt-3 [overflow-anchor:none] sm:px-8 lg:border-l lg:border-t-0">
-                                <p className="mb-1 text-xs font-semibold text-[var(--harmoni-secondary)]">Original Indonesian</p>
+                                className="relative min-h-0 scroll-pt-10 overflow-y-auto overscroll-contain border-t border-[var(--harmoni-divider)] bg-[var(--harmoni-canvas)] px-4 pb-6 text-[var(--harmoni-secondary)] [overflow-anchor:none] sm:px-8 lg:border-l lg:border-t-0 lg:pb-16">
+                                <p className="sticky top-0 z-[1] bg-inherit py-2.5 text-sm font-semibold">Original Indonesian</p>
                                 {transcript.passages.filter(passage => passage.id).map(passage => (
-                                    <p key={passage.passage_id} data-passage={passage.passage_id} lang="id" className={`mb-3 ${textClass}`}>
+                                    <p key={passage.passage_id} data-passage={passage.passage_id} lang="id" className={`mb-3 ${originalClass}`}>
                                         <PassageText passage={passage} before={transcript.previous[passage.passage_id]} language="id" />
                                     </p>
                                 ))}
-                                {transcript.draft.id && <p lang="id" className={`text-[var(--harmoni-secondary)] ${textClass}`}>{transcript.draft.id}</p>}
+                                {transcript.draft.id && <p lang="id" className={`italic ${originalClass}`}>{transcript.draft.id}</p>}
                             </div>
                         )}
                     </div>

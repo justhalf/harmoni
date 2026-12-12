@@ -1,4 +1,5 @@
 """Shared test fixtures for GPBB Harmoni server tests."""
+import asyncio
 import base64
 import os
 import sys
@@ -29,6 +30,22 @@ def pytest_configure(config: pytest.Config) -> None:
     environment.delenv("HARMONI_INVITATION_KEY_ID", raising=False)
     config.add_cleanup(directory.cleanup)
     config.add_cleanup(environment.undo)
+
+
+@pytest.fixture
+def isolated_booth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep registered routes on the same store but isolate each booth's service day."""
+    import main
+    from hosted_archive import ArchiveTransfer
+    from hosted_editorial import HostedStore
+    from service_store import ServiceStore
+
+    fresh = ServiceStore(tmp_path / "booth.sqlite3")
+    ArchiveTransfer(HostedStore(fresh))
+    monkeypatch.setattr(main.store, "path", fresh.path)
+    monkeypatch.setattr(main, "admin_sessions", {})
+    # Each TestClient lifespan has its own event loop.
+    monkeypatch.setattr(main, "service_controls_lock", asyncio.Lock())
 
 
 @pytest.fixture

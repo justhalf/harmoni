@@ -67,6 +67,26 @@ def test_audience_resolution_tracks_live_joins_and_final_service(store):
         store.authorize_reader(first_only, second_id)
 
 
+@pytest.mark.parametrize("finish", ["KU2", "skip", "overnight"])
+def test_late_ku1_keeps_the_current_booth_waiting_for_ku2(store, monkeypatch, finish):
+    monkeypatch.setattr(store, "today", lambda: "2026-12-13")
+    first = end(store, start(store))
+    late = datetime(2026, 12, 13, 22, 11, tzinfo=SINGAPORE)
+    assert store.close_due_days(now=late) == []
+    assert store.status("run")["service_day"]["closed_at"] is None
+    assert store.resolve_reader(store.issue_reader())["phase"] == "waiting"
+    if finish == "KU2":
+        second = end(store, start(store, "KU2", first["sequence"]))
+        closed, = store.close_due_days(now=late)
+        assert closed["final_service_id"] == second["service_id"]
+    elif finish == "skip":
+        closed = store.close_day("run", first["sequence"], "finish", skip=True)
+        assert closed["skipped_ku2"]
+    else:
+        closed, = store.close_due_days(now=datetime(2026, 12, 14, tzinfo=SINGAPORE))
+        assert closed["final_service_id"] == first["service_id"]
+
+
 def test_standby_restart_keeps_ku1_and_cutoff_advances_current_run(store, monkeypatch):
     monkeypatch.setattr(store, "today", lambda: "2026-12-13")
     first = end(store, start(store))

@@ -137,6 +137,23 @@ def exercise(admin: Page, reader: Page, verifier: Page) -> None:
     service_box = service.bounding_box()
     assert date_box and service_box and date_box["x"] + date_box["width"] <= service_box["x"]
     assert abs(date_box["y"] - service_box["y"]) < 8
+    audience = admin.get_by_role("region", name="Audience passphrase")
+    preview = admin.get_by_role("region", name="Caption preview")
+    current = audience.locator("code")
+    expect(current).to_have_text(re.compile(r"^[a-z2-9]{4}-[a-z2-9]{4}$"))
+    for width in (320, 700, 1280, 390):
+        admin.set_viewport_size({"width": width, "height": 844})
+        expect(current).to_be_in_viewport()
+        expect(preview.get_by_text("Peace and love 45.", exact=True)).to_be_in_viewport(ratio=0.95)
+        assert admin.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        panel = audience.bounding_box()
+        captions = preview.bounding_box()
+        assert panel and captions
+        if width < 700:
+            assert panel["y"] + panel["height"] <= captions["y"]
+        else:
+            assert abs(panel["y"] - captions["y"]) < 2
+            assert panel["x"] >= captions["x"] + captions["width"]
     button(admin, "Options").click()
     check_field_fill(admin.get_by_role("combobox", name="Appearance"))
     sizes = admin.get_by_role("group", name="Text size")
@@ -150,13 +167,33 @@ def exercise(admin: Page, reader: Page, verifier: Page) -> None:
     navigation = admin.get_by_role("navigation", name="Admin workspace")
     live = navigation.get_by_role("button", name=re.compile("^Live service"))
     expect(live).to_have_attribute("aria-current", "page")
-    button(admin, "Client Dashboard").click()
-    current = admin.locator("section:has(#audience-heading) code").last
-    expect(current).to_have_text(re.compile(r"^[a-z2-9]{4}-[a-z2-9]{4}$"))
+    expect(button(admin, "Client Dashboard")).to_have_count(0)
+    admin.keyboard.press("Escape")
     original = current.inner_text()
     join(original)
     last = button(reader, "Peace and love 45.")
     expect(last).to_be_visible()
+    toggle = reader.get_by_role("switch", name="Original")
+    toggle.click()
+    for width, scheme in ((1280, "dark"), (390, "light")):
+        reader.set_viewport_size({"width": width, "height": 844})
+        reader.emulate_media(color_scheme=scheme)
+        expect(reader.get_by_text("Original Indonesian", exact=True)).to_be_in_viewport()
+        expect(last).to_be_in_viewport()
+        english, source = reader.evaluate("""() => ['en', 'id'].map(lang => {
+            const line = document.querySelector('p[lang="' + lang + '"]');
+            const pane = line.closest('[role=region]');
+            return {
+                size: parseFloat(getComputedStyle(line).fontSize),
+                area: pane.clientWidth * pane.clientHeight,
+                fill: getComputedStyle(pane).backgroundColor,
+                color: getComputedStyle(line).color
+            };
+        })""")
+        assert english["area"] > source["area"] and english["size"] > source["size"]
+        assert english["fill"] != source["fill"] and english["color"] != source["color"]
+        assert source["fill"] != "rgb(255, 255, 255)"
+    toggle.click()
 
     admin.get_by_text("Change passphrase", exact=True).click()
     admin.get_by_label("New passphrase").fill("next-service-browser-fixture")
@@ -213,7 +250,10 @@ def exercise(admin: Page, reader: Page, verifier: Page) -> None:
     for name in ("Verifiers Dashboard", "Private rehearsal", "Live service"):
         button(admin, "More").click()
         expect(live).to_have_attribute("data-in-session", "true")
-        expect(live).not_to_have_attribute("aria-current", "page")
+        if name == "Verifiers Dashboard":
+            expect(live).to_have_attribute("aria-current", "page")
+        else:
+            expect(live).not_to_have_attribute("aria-current", "page")
         navigation.get_by_role("button", name=re.compile(f"^{name}")).click()
         title = "Verifiers" if name == "Verifiers Dashboard" else name
         view = admin.get_by_role("region" if name == "Live service" else "heading", name=title, exact=True)
@@ -228,6 +268,7 @@ def exercise(admin: Page, reader: Page, verifier: Page) -> None:
         admin.reload()
         expect(view).to_be_visible()
         if name == "Private rehearsal":
+            expect(admin.get_by_role("option", name="Same as Live")).to_have_count(1)
             expect(button(admin, "Start rehearsal")).to_be_visible()
             expect(button(admin, "End rehearsal")).to_have_count(0)
 

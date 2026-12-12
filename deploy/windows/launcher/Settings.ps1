@@ -41,10 +41,26 @@ function Add-SetupControl($Dialog, [string]$Type, [string]$LabelText, [int]$Y, [
     return $control
 }
 
+function Add-DisabledButtonStyle($Button) {
+    # WinForms still paints the primary fill behind disabled text. Keep the
+    # enabled appearance intact and let Windows handle high contrast.
+    $Button.Add_Paint({
+        param($Sender, $Event)
+        if ($Sender.Enabled -or -not $Sender.Parent -or [Windows.Forms.SystemInformation]::HighContrast) { return }
+        $dark = $Sender.Parent.BackColor.GetBrightness() -lt 0.5
+        $fill, $ink = if ($dark) { '#34393F', '#C0C5CB' } else { '#BCBEC0', '#494D52' }
+        $Event.Graphics.Clear([Drawing.ColorTranslator]::FromHtml($fill))
+        [Windows.Forms.TextRenderer]::DrawText($Event.Graphics, $Sender.Text, $Sender.Font,
+            $Sender.ClientRectangle, [Drawing.ColorTranslator]::FromHtml($ink),
+            [Windows.Forms.TextFormatFlags]'HorizontalCenter, VerticalCenter, WordBreak')
+    })
+}
+
 function Add-SetupButton($Dialog, [string]$Text, [int]$X, [int]$Y, [int]$Width) {
     $button = [Windows.Forms.Button]::new()
     $button.Text = $Text
     Set-BoothBounds $button $X $Y $Width 37
+    Add-DisabledButtonStyle $button
     $Dialog.Controls.Add($button)
     return $button
 }
@@ -889,6 +905,181 @@ function Show-AudioSetup {
             $settings.Dispose()
         }
     }
+}
+
+function Add-PublicAddress($Panel, $Role, $Kind, $Url, $X, $Y, $Width, $Tips, $Palette) {
+    # Only the public link works directly in a browser. Both tunnel origins
+    # expect the public hostname in the Host header sent by Cloudflare.
+    if ($Kind -eq 'public link') {
+        $address = [Windows.Forms.LinkLabel]::new()
+        $address.LinkColor = $Palette.link
+        $address.ActiveLinkColor = $Palette.text
+        $address.Add_LinkClicked({ Start-Process $this.Tag })
+    } else {
+        $address = [Windows.Forms.Label]::new()
+        $address.ForeColor = $Palette.text
+    }
+    $address.Text = $address.Tag = $Url
+    $address.AccessibleName = "$Role $Kind. $Url"
+    $address.UseMnemonic = $false
+    $address.AutoEllipsis = $true
+    $address.TextAlign = 'MiddleLeft'
+    $Panel.Controls.Add($address)
+    $Tips.SetToolTip($address, $Url)
+    $natural = [Math]::Ceiling($address.PreferredWidth / $boothScale) + 6
+    $length = [Math]::Min([int]$natural, [int]($Width - 36))
+    Set-BoothBounds $address $X $Y $length 32
+
+    $copy = [Windows.Forms.Button]::new()
+    $copy.Tag = $Url
+    $copy.AccessibleName = "Copy $Role $Kind"
+    $copy.AccessibleDescription = $Url
+    $copy.FlatStyle = 'Flat'
+    $copy.FlatAppearance.BorderSize = 0
+    $copy.ForeColor = $Palette.link
+    $copy.Cursor = [Windows.Forms.Cursors]::Hand
+    Set-BoothBounds $copy ($X + $length + 2) $Y 32 32
+    $Tips.SetToolTip($copy, $copy.AccessibleName)
+    $copy.Add_Paint({
+        param($Sender, $Event)
+        $pen = [Drawing.Pen]::new($Sender.ForeColor, 1.6)
+        try {
+            $g = $Event.Graphics
+            $g.ScaleTransform(($Sender.Width / 32.0), ($Sender.Height / 32.0))
+            $g.SmoothingMode = 'AntiAlias'
+            $g.DrawRectangle($pen, 12, 12, 11, 13)
+            $g.DrawLine($pen, 8, 20, 8, 7)
+            $g.DrawLine($pen, 8, 7, 19, 7)
+            $g.DrawLine($pen, 19, 7, 19, 9)
+            $g.DrawLine($pen, 8, 20, 10, 20)
+        } finally { $pen.Dispose() }
+    })
+    $copy.Add_Click({
+        $message = $this.FindForm().Controls['testResult']
+        $message.Tag = [DateTime]::UtcNow.AddSeconds(3)
+        $dark = $message.BackColor.GetBrightness() -lt 0.5
+        try {
+            [Windows.Forms.Clipboard]::SetText($this.Tag)
+            Set-BoothCheck $message passed ($this.AccessibleName -replace '^Copy ', 'Copied ') -Dark:$dark
+        } catch { Set-BoothCheck $message failed 'Copy failed. Try again.' -Dark:$dark }
+    })
+    $Panel.Controls.Add($copy)
+}
+
+function Update-PublicSitesCheck($Window) {
+    $test = $Window.Controls['testPublic']
+    $result = $Window.Controls['testResult']
+    $running = $ui.status.phase -eq 'running'
+    $actions = 'start','routes','retry_connector'
+    $checking = $ui.job.action -in $actions -or $ui.queued.action -in $actions
+    $test.Enabled = $running -and -not $checking -and -not (Get-PanelAction)
+    # A copy confirmation shares the same space, then yields to the live check.
+    if ($result.Tag -and $result.Tag -gt [DateTime]::UtcNow) { return }
+    $state = 'pending'
+    if (-not $running) { $text = 'Start Harmoni to test public links.' }
+    elseif ($checking) { $state = 'checking'; $text = 'Checking Viewer, Admin and Verifier...' }
+    elseif ($ui.routeVerdict -and -not $ui.routeVerdict.localOnly -and -not $ui.routeVerdict.passed) {
+        $state = 'failed'
+        $text = $ui.routeVerdict.message -replace '[\r\n]+', ' '
+    } else {
+        $routes = foreach ($role in 'Viewer','Admin','Verifier') {
+            Get-RouteDisplay $ui.status.routes.$role 'Public'
+        }
+        if ($routes.check -contains 'failed') {
+            $state = 'failed'
+            $text = 'Check public access in Diagnostics > Show component status.'
+        } elseif ($routes.check -contains 'pending') { $text = 'Test public links to check all three sites.' }
+        else {
+            $state = 'passed'
+            $text = "Viewer, Admin and Verifier are ready. $($routes[0].age)"
+        }
+    }
+    Set-BoothCheck $result $state $text -Dark:($Window.BackColor.GetBrightness() -lt 0.5)
+}
+
+function Show-PublicSites {
+    $window = New-BoothDialog 'Public links and tunnel settings' 475
+    $tips = [Windows.Forms.ToolTip]::new()
+    $refresh = [Windows.Forms.Timer]::new()
+    $bold = [Drawing.Font]::new($window.Typeface('Segoe UI', 12), [Drawing.FontStyle]::Bold)
+    try {
+        $palette = Get-Palette
+        $window.BackColor = $palette.canvas
+        $window.ForeColor = $palette.text
+        $hasAliases = Test-LocalhostPorts
+        $ports = @{ Viewer = 80; Admin = 8080; Verifier = 8090 }
+        $black = if ($palette.surface.GetBrightness() -lt 0.5 -or [Windows.Forms.SystemInformation]::HighContrast) {
+            $palette.text
+        } else { [Drawing.Color]::Black }
+        $intro = [Windows.Forms.Label]::new()
+        $intro.Text = if ($hasAliases) { 'Open a public link or copy either HTTP origin for Cloudflare.' }
+            else { 'Copy the HTTP origin for each tunnel. To use localhost ports 80, 8080 and 8090, enable them in Windows setup.' }
+        $intro.TextAlign = 'MiddleLeft'
+        Set-BoothBounds $intro 18 8 573 45
+        $window.Controls.Add($intro)
+
+        $y = 62
+        foreach ($role in 'Viewer','Admin','Verifier') {
+            $target = $site.hosts.$role
+            $panel = [Windows.Forms.Panel]::new()
+            $panel.BackColor = $palette.surface
+            $panel.AccessibleName = $role
+            Set-BoothBounds $panel 18 $y 573 80
+            $window.Controls.Add($panel)
+            $heading = [Windows.Forms.Label]::new()
+            $heading.Text = $role
+            $heading.Font = $bold
+            $heading.ForeColor = $black
+            $heading.TextAlign = 'MiddleLeft'
+            Set-BoothBounds $heading 12 7 84 32
+            $panel.Controls.Add($heading)
+            Add-PublicAddress $panel $role 'public link' "https://$($target.hostname)/" 100 7 460 $tips $palette
+            $origins = [Windows.Forms.Label]::new()
+            $origins.Text = if ($hasAliases) { 'Origins' } else { 'Origin' }
+            $origins.ForeColor = $palette.secondary
+            $origins.TextAlign = 'MiddleLeft'
+            Set-BoothBounds $origins 12 41 84 32
+            $panel.Controls.Add($origins)
+            $x = 100
+            if ($hasAliases) {
+                Add-PublicAddress $panel $role 'localhost origin' "http://localhost:$($ports[$role])" $x 41 225 $tips $palette
+                $x += 231
+            }
+            Add-PublicAddress $panel $role 'loopback origin' "http://127.0.0.1:$($target.port)" $x 41 229 $tips $palette
+            $y += 88
+        }
+        $result = [Windows.Forms.Label]::new()
+        $result.Name = 'testResult'
+        $result.AccessibleRole = 'StatusBar'
+        $result.AutoEllipsis = $true
+        $result.TextAlign = 'MiddleLeft'
+        Set-BoothBounds $result 18 323 573 53
+        $window.Controls.Add($result)
+        $test = Add-SetupButton $window 'Test public links' 18 381 178
+        $test.Name = 'testPublic'
+        $test.Add_Click({
+            $result.Tag = $null
+            Invoke-Controller 'routes'
+            Update-PublicSitesCheck $window
+        })
+        $configure = Add-SetupButton $window 'Cloudflare Tunnels' 206 381 190
+        $configure.Add_Click({ Start-Process (Get-CloudflareTunnelsUrl) })
+        $close = Add-SetupButton $window 'Close' 470 381 121
+        $close.DialogResult = 'Cancel'
+        $window.CancelButton = $close
+        foreach ($button in $test,$configure,$close) {
+            $button.FlatStyle = 'Flat'
+            $button.BackColor = $palette.surface
+        }
+        $test.BackColor = $palette.primary
+        $test.ForeColor = $palette.'on-primary'
+        $test.FlatAppearance.BorderSize = 0
+        Update-PublicSitesCheck $window
+        $refresh.Interval = 500
+        $refresh.Add_Tick({ Update-PublicSitesCheck $window })
+        $refresh.Start()
+        [void]$window.ShowDialog($form)
+    } finally { $refresh.Dispose(); $tips.Dispose(); $window.Dispose(); $bold.Dispose() }
 }
 
 function Get-CloudflareTunnelsUrl {

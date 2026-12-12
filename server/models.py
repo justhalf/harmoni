@@ -4,15 +4,18 @@ Key design decisions:
 - ActiveSession is a singleton holding all mutable server state (audio config,
   Soniox status, admin session tokens). It is NOT persisted; a server restart
   resets all state.
-- ConnectionManager tracks three independent WebSocket pools: public clients,
-  admin dashboards, and admin audio visualizers. Each pool has independent
-  lifecycle management with dead-connection cleanup on every broadcast.
+- ConnectionManager tracks waiting readers, caption sockets, admin dashboards,
+  and admin audio visualizers separately.
 """
 from pydantic import BaseModel, Field, PrivateAttr
 from typing import Literal, Optional, List, Set, Dict, Union
 from fastapi import WebSocket
 from dataclasses import dataclass
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
+from hashlib import sha256
+from threading import Lock
+from time import monotonic
 import asyncio
 import secrets
 import os
@@ -28,6 +31,9 @@ def get_jwt_secret() -> str:
 logger = logging.getLogger("harmoni")
 BROWSER_SEND_TIMEOUT_SECONDS = 0.5
 BROWSER_CLOSE_TIMEOUT_SECONDS = 0.2
+# A visible Viewer resolves every five seconds. Drop a silent waiting tab
+# after three missed polls without adding a second connection or heartbeat.
+WAITING_READER_TTL = 15
 
 class TranslationToken(BaseModel):
     """Represents a token mapped from Soniox output."""
@@ -201,9 +207,57 @@ class ConnectionManager:
         self.active_connections = set()
         self.admin_connections = set()
         self.admin_viz_connections = set()
+        # HTTP resolution and booth status run in worker threads, while live
+        # sockets join on the event loop. Never retain a raw reader cookie.
+        self._reader_lock = Lock()
+        self._waiting: OrderedDict[bytes, float] = OrderedDict()
+        self._reader_sockets: dict[WebSocket, bytes] = {}
         self._caption_stream_lock = asyncio.Lock()
         self._caption_history = CaptionHistory()
         self.caption_observer: Callable[[dict], Awaitable[None]] | None = None
+
+    def _expire_waiting(self, now: float) -> None:
+        while self._waiting and next(iter(self._waiting.values())) <= now:
+            self._waiting.popitem(last=False)
+
+    def reader_resolved(self, identity: str, phase: str) -> None:
+        # Retain a waiting reader through the brief handoff to the live socket.
+        if phase == "live":
+            return
+        key = sha256(identity.encode()).digest()
+        with self._reader_lock:
+            now = monotonic()
+            self._expire_waiting(now)
+            self._waiting.pop(key, None)
+            if phase == "waiting":
+                self._waiting[key] = now + WAITING_READER_TTL
+
+    def connect_reader(self, websocket: WebSocket, identity: str) -> None:
+        key = sha256(identity.encode()).digest()
+        with self._reader_lock:
+            self._waiting.pop(key, None)
+            self._reader_sockets[websocket] = key
+
+    def disconnect_reader(self, websocket: WebSocket) -> None:
+        with self._reader_lock:
+            self._reader_sockets.pop(websocket, None)
+
+    def revoke_readers(self) -> tuple[WebSocket, ...]:
+        with self._reader_lock:
+            sockets = tuple(self._reader_sockets)
+            self._reader_sockets.clear()
+            self._waiting.clear()
+            return sockets
+
+    def listener_counts(self) -> dict[str, int]:
+        with self._reader_lock:
+            self._expire_waiting(monotonic())
+            live = set(self._reader_sockets.values())
+            waiting = len(self._waiting.keys() - live)
+        return {
+            "active_clients": len(self.active_connections) + len(live) + waiting,
+            "waiting_clients": waiting,
+        }
 
     async def connect_caption_stream(
         self,
@@ -273,7 +327,7 @@ class ConnectionManager:
     async def _broadcast_health_to_admins(self):
         message = {
             "type": "health",
-            "active_clients": len(self.active_connections),
+            **self.listener_counts(),
             "active_admins": len(self.admin_connections)
         }
         await self._broadcast_to_browsers(self.admin_connections, message)

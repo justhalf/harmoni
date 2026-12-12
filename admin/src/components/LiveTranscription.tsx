@@ -15,6 +15,7 @@ export interface BroadcastEvent {
     session_started_at?: number | null;
     tokens?: CaptionToken[];
     active_clients?: number;
+    waiting_clients?: number;
     active_admins?: number;
     audio_device_index?: number | string | null;
     audio_device_channels?: number;
@@ -298,9 +299,14 @@ export default function LiveTranscription({
     const interim = captionState === 'reconnecting' || cacheCleared ? { id: '', en: '' }
         : snapshot?.degraded ? draft : snapshot?.interim ?? draft;
     const newest = rows[rows.length - 1]?.id;
+    // Keep the newest row in view beneath the service controls. On phones
+    // the audience panel sits above the preview, on larger screens beside it.
+    const previewHeight = isRehearsal
+        ? 'max-h-[min(62dvh,38rem)] min-h-[min(13rem,62dvh)]'
+        : 'min-h-[min(10rem,50dvh)] max-h-[clamp(10rem,100dvh_-_35rem,38rem)] min-[700px]:min-h-[13rem] min-[700px]:max-h-[clamp(13rem,100dvh_-_22rem,38rem)]';
     const headerStatus = error || (connection === 'connected'
         ? isRehearsal && captionState === 'ended' ? 'Rehearsal ended'
-            : isRehearsal && captionState === 'live' ? rehearsalSource?.type === 'mixer' ? 'Listening to booth mixer' : 'Playing sample'
+            : isRehearsal && captionState === 'live' ? rehearsalSource?.type === 'mixer' ? 'Using live audio input' : 'Playing sample'
                 : LABELS[captionState]
         : connection === 'reconnecting' ? 'Preview reconnecting'
             : isRehearsal && !rehearsalSource ? 'Ready to rehearse' : 'Opening preview');
@@ -369,9 +375,15 @@ export default function LiveTranscription({
                 <span>Capture</span><span>Indonesian · source</span><span>English · translation</span>
             </div>
             <div ref={scroll.scroller} role="region" aria-label="Bilingual transcript" tabIndex={0}
-                className={`relative max-h-[min(62dvh,38rem)] min-h-[min(13rem,62dvh)] overflow-y-auto overscroll-y-contain [overflow-anchor:none] ${FOCUS}`}
+                className={`relative overflow-y-auto overscroll-y-contain rounded-b-xl [overflow-anchor:none] ${previewHeight} ${FOCUS}`}
                 onScroll={scroll.onScroll} onWheel={scroll.onWheel} onTouchStart={scroll.onTouchStart} onTouchMove={scroll.onTouchMove} onKeyDown={scroll.onKeyDown}>
-                {!rows.length && !interim.id && !interim.en && <p className="p-4 text-sm text-harmoni-muted">{captionState === 'live' ? 'Waiting for speech.' : 'Indonesian and English captions will appear here.'}</p>}
+                {!rows.length && !interim.id && !interim.en && <div className="grid min-h-[inherit] place-content-center justify-items-center gap-3 p-4 text-center text-sm text-harmoni-muted">
+                    <svg aria-hidden="true" width="38" height="32" viewBox="0 0 38 32" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+                        <rect x="2" y="3" width="34" height="26" rx="5" />
+                        <path d="M8 15h5m5 0h12M8 21h12m5 0h5" />
+                    </svg>
+                    <p>{captionState === 'live' ? 'Waiting for speech.' : 'Indonesian and English captions will appear here.'}</p>
+                </div>}
                 {rows.map(row => <div key={row.id} data-caption-row={row.id}
                     className={`${PAIR} border-t border-harmoni-divider px-3 py-2.5 sm:px-4 ${row.id === newest ? 'border-l-2 border-l-harmoni-accent bg-harmoni-inset' : ''}`}>
                     <div className="flex items-center gap-2 text-xs text-harmoni-muted min-[700px]:flex-col min-[700px]:items-start min-[700px]:gap-1">

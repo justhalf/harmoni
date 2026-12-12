@@ -126,15 +126,9 @@ describe('AdminApp Login', () => {
         fireEvent.change(screen.getByLabelText('Admin password'), { target: { value: 'fixture' } });
         fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
         await screen.findByRole('button', { name: 'More' });
-        const openMenuItem = (name: string) => {
-            fireEvent.click(screen.getByRole('button', { name: 'More' }));
-            fireEvent.click(screen.getByRole('button', { name }));
-        };
-        openMenuItem('Client Dashboard');
         await screen.findByText('first-week');
-        openMenuItem('Live service');
         current = 'next-week';
-        openMenuItem('Client Dashboard');
+        fireEvent(document, new Event('visibilitychange'));
         await screen.findByText('next-week');
         fireEvent.click(screen.getByText('Change passphrase'));
         const draft = screen.getByLabelText('New passphrase');
@@ -192,15 +186,16 @@ describe('AdminApp Login', () => {
         expect(start).toBeEnabled();
     });
 
-    it('restores the Client Dashboard and rechecks before copying a passphrase', async () => {
+    it('opens old audience bookmarks on the live desk and rechecks before copying a passphrase', async () => {
         const write = vi.fn().mockResolvedValue(undefined);
         const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
         Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: write } });
         try {
-            const { menu } = await openWorkspace(false);
-            fireEvent.click(within(menu).getByRole('button', { name: 'Client Dashboard' }));
+            window.history.replaceState(null, '', '/?desk=audience&other=1');
+            const { more } = await openWorkspace(false);
+            fireEvent.click(more);
             expect(await screen.findByText('blue-ocean-42')).toBeVisible();
-            expect(window.location.search).toBe('?desk=audience');
+            expect(window.location.search).toBe('?other=1');
             expect(window.location.href).not.toContain('blue-ocean-42');
             const copy = () => fireEvent.click(screen.getByRole('button', { name: 'Copy passphrase' }));
             copy();
@@ -225,7 +220,7 @@ describe('AdminApp Login', () => {
 
             cleanup();
             render(<AdminApp />);
-            expect(await screen.findByRole('heading', { name: 'Client Dashboard' })).toBeVisible();
+            expect(await screen.findByRole('heading', { name: 'Audience passphrase' })).toBeVisible();
             expect(await screen.findByText(active)).toBeVisible();
             expect(mockFetch.mock.calls.some(([url]) => url === '/api/admin/session/toggle')).toBe(false);
         } finally {
@@ -264,7 +259,7 @@ describe('AdminApp Login', () => {
 
     it('keeps a missing KU1 visible while KU2 is recording and identifies silence independently', async () => {
         mockFetch.mockResolvedValue({ ok: true, json: async () => ({
-            access_token: 'access', refresh_token: 'refresh', run_id: 'run', sequence: 4,
+            access_token: 'access', refresh_token: 'refresh', active_token: 'current', run_id: 'run', sequence: 4,
             service: { name: 'KU2', service_id: 's2', state: 'live', day: '2026-12-12' },
             captions: { caption_state: 'live' }, audio_live: true, input: { signal: 'quiet' },
             recording_outcomes: [
@@ -323,9 +318,30 @@ describe('AdminApp Login', () => {
 
     it('closes More after focus moves to another control', async () => {
         const { menu, more } = await openWorkspace(false);
-        const item = within(menu).getByRole('button', { name: 'Client Dashboard' });
+        const item = within(menu).getByRole('button', { name: 'Verifiers Dashboard' });
         fireEvent.blur(item, { relatedTarget: screen.getByRole('button', { name: 'Start session' }) });
         expect(more).toHaveAttribute('aria-expanded', 'false');
+    });
+
+    it('includes waiting listeners in the displayed total once, and supports older hosts', async () => {
+        await openWorkspace(false, { active_clients: 5, waiting_clients: 2 });
+        const audience = screen.getByRole('region', { name: 'Audience passphrase' });
+        expect(within(audience).getByText('5 listeners (2 waiting)')).toBeVisible();
+        cleanup();
+        await openWorkspace(true, { active_clients: 1 });
+        expect(screen.getByText('1 listener')).toBeVisible();
+    });
+
+    it('suggests KU2 after a repeat KU1 but respects an explicitly closed day', async () => {
+        const service = { name: 'KU1', service_id: 'repeat', state: 'ended', day: '2026-12-12' };
+        const services = [{ ...service, service_id: 'prior', name: 'KU2' }, service];
+        await openWorkspace(false, { service, services, service_day: { closed_at: null } });
+        expect(screen.getByRole('combobox', { name: 'Service' })).toHaveValue('KU2');
+        expect(screen.getByText('KU1 ended. Waiting for KU2.')).toBeVisible();
+        cleanup();
+        await openWorkspace(false, { service, services, service_day: { closed_at: 1797000000 } });
+        expect(screen.getByRole('combobox', { name: 'Service' })).toHaveValue('KU1');
+        expect(screen.queryByText(/Waiting for KU2/)).toBeNull();
     });
 
     it('only suggests KU2 on the same day and keeps a manual selection across status polls', async () => {
@@ -352,17 +368,18 @@ describe('AdminApp Login', () => {
         }
     });
 
-    it('groups More and puts the public links inside their dashboard pages', async () => {
+    it('keeps audience controls in Live service and verifier tools separate', async () => {
         const { menu, more } = await openWorkspace(false);
         const service = within(menu).getByRole('group', { name: 'Service' });
         expect(within(service).getByRole('button', { name: 'Live service' })).toHaveAttribute('aria-current', 'page');
         expect(within(service).getByRole('button', { name: 'Private rehearsal' })).toBeInTheDocument();
         const dashboards = within(menu).getByRole('group', { name: 'Dashboards' });
-        expect(within(dashboards).getByRole('button', { name: 'Client Dashboard' })).toBeInTheDocument();
+        expect(within(menu).queryByRole('button', { name: 'Client Dashboard' })).not.toBeInTheDocument();
         expect(within(within(menu).getByRole('group', { name: 'Account' })).getByRole('button', { name: 'Log out' })).toBeInTheDocument();
         expect(within(menu).queryByRole('link')).not.toBeInTheDocument();
 
         fireEvent.click(within(dashboards).getByRole('button', { name: 'Verifiers Dashboard' }));
+        expect(screen.queryByText('blue-ocean-42')).toBeNull();
         expect(screen.getByRole('region', { name: 'Verifiers' })).toContainElement(
             screen.getByRole('link', { name: 'Open verifier view' }),
         );
@@ -375,8 +392,9 @@ describe('AdminApp Login', () => {
         expect(live.querySelector('svg')).toBeInTheDocument();
         expect(live).not.toHaveAttribute('aria-current');
         expect(live).not.toHaveClass('bg-harmoni-primary');
-        fireEvent.click(screen.getByRole('button', { name: 'Client Dashboard' }));
-        expect(screen.getByRole('region', { name: 'Client Dashboard' })).toContainElement(
+        fireEvent.click(live);
+        expect(await screen.findByText('blue-ocean-42')).toBeVisible();
+        expect(screen.getByRole('region', { name: 'Live service' })).toContainElement(
             screen.getByRole('link', { name: 'Open audience view' }),
         );
         expect(screen.queryByRole('link', { name: 'Open verifier view' })).not.toBeInTheDocument();

@@ -162,7 +162,6 @@ invitation_authority = HostedInvitationAuthority(
 )
 verifier_origin = configured_origin(os.getenv("HARMONI_VERIFIER_ORIGIN", DEFAULT_VERIFIER_ORIGIN))
 live_passages = LivePassages()
-durable_sockets: set[WebSocket] = set()
 admin_sessions: dict[str, tuple[int, str]] = {}
 admin_sockets: dict[WebSocket, str] = {}
 passage_backlog: dict[str, dict] = {}
@@ -264,7 +263,7 @@ async def get_health():
         "run_id": RUN_ID,
         "audio_live": audio_is_live,
         **session_state.caption_status().model_dump(),
-        "active_clients": len(manager.active_connections) + len(durable_sockets),
+        **manager.listener_counts(),
         "active_admins": len(manager.admin_connections),
         "audio_device_index": session_state.audio_device_index,
         "audio_device_channels": session_state.audio_device_channels
@@ -555,8 +554,9 @@ async def update_token(req: TokenUpdateReq):
         except (OSError, sqlite3.Error) as error:
             raise HTTPException(503, "Could not save audience access. The prior passphrase still works.") from error
         session_state.admin_token = new_passphrase
+        readers = manager.revoke_readers()
         await manager.kick_unauthorized()
-        for websocket in tuple(durable_sockets):
+        for websocket in readers:
             await close_socket(websocket, 1008, "Audience passphrase changed.")
     
     return {"status": "success", "active_token": session_state.admin_token}
@@ -878,18 +878,19 @@ def _read_delivery(identity: str | None, service_id: str, cursor: int | None) ->
 async def durable_listener(websocket: WebSocket, auth: dict) -> None:
     service_id = auth.get("service_id")
     cursor = auth.get("after")
-    if (not same_origin(websocket) or not isinstance(service_id, str) or not service_id or len(service_id) > 128
+    identity = viewer_identity(websocket)
+    if (not identity or not same_origin(websocket)
+            or not isinstance(service_id, str) or not service_id or len(service_id) > 128
             or (cursor is not None and (not isinstance(cursor, int) or cursor < 0))):
         await close_socket(websocket, 1008, "Service access unavailable.")
         return
-    identity = viewer_identity(websocket)
     last_runtime = None
     live_ready = False
     disconnected = asyncio.create_task(websocket.receive())
     authorized_at = 0.0
     try:
         await asyncio.to_thread(store.authorize_reader, identity, service_id)
-        durable_sockets.add(websocket)
+        manager.connect_reader(websocket, identity)
         while not disconnected.done():
             try:
                 snapshot, events = await asyncio.to_thread(_read_delivery, identity, service_id, cursor)
@@ -931,7 +932,7 @@ async def durable_listener(websocket: WebSocket, auth: dict) -> None:
     except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
-        durable_sockets.discard(websocket)
+        manager.disconnect_reader(websocket)
         disconnected.cancel()
         await asyncio.gather(disconnected, return_exceptions=True)
 
@@ -1075,7 +1076,7 @@ def _booth_snapshot(include_passages: bool) -> dict:
             "sample_rate": session_state.audio_device_framerate, "last_frame_at": session_state.audio_last_received_ts,
             "signal": session_state.audio_signal if now - session_state.audio_last_received_ts < 5 else "unavailable",
         },
-        "active_clients": len(manager.active_connections) + len(durable_sockets),
+        **manager.listener_counts(),
         "active_admins": len(manager.admin_connections),
     }
 
@@ -1196,6 +1197,7 @@ app.include_router(make_service_router(
     store, verify_admin, None, lambda: RUN_ID,
     clip_provider=lookup_clip, email_delivery=hosted_store.email_delivery, resolve_suggestion=hosted_store.resolve_live_suggestion,
     invitation_authority=invitation_authority.request, verifier_base_url=verifier_origin,
+    on_reader_resolved=lambda identity, phase: manager.reader_resolved(identity, phase),
 ))
 app.include_router(make_hosted_router(hosted_store, producer_grants=load_producer_grants()))
 

@@ -12,6 +12,7 @@ const captions = (count: number): Passage[] => Array.from({ length: count }, (_,
 
 function geometry(pane: HTMLElement) {
     let top = 0;
+    let viewport = 160;
     const rowHeight = (element: Element) => (element.textContent?.includes('Long correction') ? 140 : 80) + (element.querySelector('[id$="-original"]') ? 96 : 0);
     const height = () => Array.from(pane.children).reduce((sum, row) => sum + rowHeight(row), 0);
     const offset = (element: Element) => {
@@ -23,7 +24,7 @@ function geometry(pane: HTMLElement) {
         return y;
     };
     Object.defineProperties(pane, {
-        clientHeight: { get: () => 160 },
+        clientHeight: { get: () => viewport },
         scrollHeight: { get: height },
         scrollTop: {
             get: () => top,
@@ -32,13 +33,18 @@ function geometry(pane: HTMLElement) {
     });
     const nativeBounds = HTMLElement.prototype.getBoundingClientRect;
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
-        if (this === pane) return new DOMRect(0, 0, 320, 160);
+        if (this === pane) return new DOMRect(0, 0, 320, viewport);
         if (this.dataset.captionRow) return new DOMRect(0, offset(this), 320, rowHeight(this));
         if (this.id.endsWith('-original') && this.closest('[data-caption-row]')) {
             return new DOMRect(0, offset(this.closest('[data-caption-row]')!) + 80, 320, 88);
         }
         return nativeBounds.call(this);
     });
+    return (height: number) => {
+        viewport = height;
+        pane.scrollTop = pane.scrollTop;
+        fireEvent.scroll(pane);
+    };
 }
 
 afterEach(() => vi.restoreAllMocks());
@@ -75,6 +81,18 @@ describe('caption preview scroll', () => {
         fireEvent.click(options);
         expect(screen.getByRole('button', { name: /small/i })).toHaveAttribute('aria-pressed', 'true');
         localStorage.removeItem('adminFontSize');
+    });
+
+    it('continues following when a resize moves the bottom edge upwards', () => {
+        const snapshot = (count: number) => <LiveTranscription snapshot={{ serviceId: 'KU1', passages: captions(count) }} />;
+        const { rerender } = render(snapshot(12));
+        const pane = screen.getByRole('region', { name: 'Bilingual transcript' });
+        const resize = geometry(pane);
+        rerender(snapshot(13));
+        resize(360);
+        rerender(snapshot(14));
+        expect(pane.scrollTop).toBe(pane.scrollHeight - pane.clientHeight);
+        expect(screen.queryByRole('button', { name: 'Jump to live' })).toBeNull();
     });
 
     it.each([60, 2, 1, 0.5])('preserves a 60 px scroll in %s px steps through new captions and corrections', step => {

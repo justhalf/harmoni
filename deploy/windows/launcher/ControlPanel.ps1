@@ -116,15 +116,13 @@ $content.Controls.Add($summary)
 $primary = [Windows.Forms.Button]::new()
 $secondary = [Windows.Forms.Button]::new()
 $alternate = [Windows.Forms.Button]::new()
-$testPublic = [Windows.Forms.Button]::new()
 $publicLinks = [Windows.Forms.Button]::new()
 $openLocal = [Windows.Forms.Button]::new()
-foreach ($button in @($primary, $secondary, $alternate, $testPublic, $publicLinks, $openLocal)) {
+foreach ($button in @($primary, $secondary, $alternate, $publicLinks, $openLocal)) {
     $button.FlatStyle = 'Flat'
+    Add-DisabledButtonStyle $button
     $content.Controls.Add($button)
 }
-$testPublic.Text = 'Test public sites'
-$testPublic.Add_Click({ Invoke-Controller 'routes' })
 $publicLinks.Text = 'Public links'
 $publicLinks.Add_Click({ Show-PublicSites })
 $stageList = [Collections.Generic.List[object]]::new()
@@ -193,7 +191,7 @@ function Set-PanelDisplay {
     $script:resultFont = $form.Typeface('Segoe UI Semibold', 13)
     $script:stageStatusFont = $form.Typeface('Segoe UI', 9)
     foreach ($button in @($primary, $secondary, $alternate, $openLocal)) { $button.Font = $form.Typeface('Segoe UI Semibold', 16) }
-    foreach ($button in @($testPublic, $publicLinks)) { $button.Font = $form.Typeface('Segoe UI Semibold', 11) }
+    $publicLinks.Font = $form.Typeface('Segoe UI Semibold', 12)
     foreach ($stage in $stageList) { $stage.Font = $form.Typeface('Segoe UI Semibold', 11) }
     foreach ($row in $summaryRows) {
         $row.value.Font = $resultFont
@@ -363,6 +361,11 @@ function Get-RouteTime($Time) {
     return "Checked $label SGT"
 }
 
+function Format-PanelStatus([string]$Value) {
+    if (-not $Value) { return '' }
+    return $Value.Substring(0, 1).ToUpperInvariant() + $Value.Substring(1).Replace('_', ' ')
+}
+
 function Get-RouteDisplay($Route, [string]$Scope) {
     $value = $Route.$Scope
     $stamp = Get-RouteTime $Route.($Scope + '_checked_at')
@@ -375,7 +378,7 @@ function Get-RouteDisplay($Route, [string]$Scope) {
     } elseif ($value -ne 'ready') { $state = 'failed' }
     elseif ($stamp -notlike 'Checked*') { $state = 'pending'; $value = 'Ready at last check' }
     else { $state = 'passed'; $value = 'Ready' }
-    return @{ check = $state; result = $value; age = $stamp }
+    return @{ check = $state; result = (Format-PanelStatus $value); age = $stamp }
 }
 
 function Get-RecordingResult($Recording) {
@@ -458,6 +461,17 @@ function Get-CommandPayload {
         command_id = [Guid]::NewGuid().ToString('N')
     }
 }
+function Set-StopButtonStyle($Button, $Palette) {
+    if ([Windows.Forms.SystemInformation]::HighContrast) { return }
+    $fill, $ink, $border = if ($Palette.canvas.GetBrightness() -lt 0.5) {
+        '#482E33', '#F5BBB5', '#B37C7B'
+    } else { '#F2DEDB', '#803634', '#AF716C' }
+    $Button.FlatStyle = 'Flat'
+    $Button.BackColor = [Drawing.ColorTranslator]::FromHtml($fill)
+    $Button.ForeColor = [Drawing.ColorTranslator]::FromHtml($ink)
+    $Button.FlatAppearance.BorderColor = [Drawing.ColorTranslator]::FromHtml($border)
+}
+
 function Confirm-Action([string]$Action) {
     $state = $ui.status.snapshot
     if (-not $ui.status.fresh) {
@@ -527,67 +541,13 @@ function Confirm-Action([string]$Action) {
     $confirmation.Controls.Add($body)
     $cancel = Add-SetupButton $confirmation $continue 22 130 155
     $submit = Add-SetupButton $confirmation $apply 190 130 370
+    if ($Action -eq 'close_day') { Set-StopButtonStyle $submit (Get-Palette) }
     $confirmation.CancelButton = $cancel
     $cancel.Add_Click({ $confirmation.Close() })
     $submit.Add_Click({ $confirmation.DialogResult = 'OK' })
     $result = $confirmation.ShowDialog($form)
     $confirmation.Dispose()
     if ($result -eq 'OK') { Invoke-Controller $Action $payload }
-}
-
-function Show-PublicSites {
-    $window = New-BoothDialog 'Public links and tunnel settings' 511
-    try {
-        $hasAliases = Test-LocalhostPorts
-        $ports = @{ Viewer = 80; Admin = 8080; Verifier = 8090 }
-        $intro = [Windows.Forms.Label]::new()
-        $intro.Text = 'In Cloudflare Tunnels, match each public hostname to the HTTP service shown below. Open a link to check it in your browser.'
-        Set-BoothBounds $intro 22 14 565 48
-        $window.Controls.Add($intro)
-        $y = 67
-        foreach ($role in 'Viewer','Admin','Verifier') {
-            $target = $site.hosts.$role
-            $link = [Windows.Forms.LinkLabel]::new()
-            $link.Text = "$role   https://$($target.hostname)/"
-            $link.Tag = "https://$($target.hostname)/"
-            $link.Add_LinkClicked({ Start-Process $this.Tag })
-            Set-BoothBounds $link 22 $y 562 26
-            $window.Controls.Add($link)
-            $origin = [Windows.Forms.Label]::new()
-            $origin.Text = "http://127.0.0.1:$($target.port)"
-            if ($hasAliases) { $origin.Text += "   or   http://localhost:$($ports[$role])" }
-            Set-BoothBounds $origin 22 ($y + 29) 420 29
-            $window.Controls.Add($origin)
-            $copy = Add-SetupButton $window 'Copy origin' 450 ($y + 21) 134
-            $copy.Tag = "http://127.0.0.1:$($target.port)"
-            $copy.AccessibleName = "Copy $role origin"
-            $copy.Add_Click({
-                try { [Windows.Forms.Clipboard]::SetText($this.Tag); $this.Text = 'Copied' }
-                catch { $this.Text = 'Copy failed' }
-            })
-            $y += 67
-        }
-        $helpText = [Windows.Forms.Label]::new()
-        Set-BoothBounds $helpText 22 $y 563 75
-        if ($hasAliases) { Set-BoothCheck $helpText passed 'Cloudflare localhost ports enabled. Use Test public sites while hosting to check all three routes.' }
-        else { Set-BoothCheck $helpText pending 'Using localhost ports 80, 8080 and 8090 in Cloudflare? Enable the Cloudflare localhost option in Windows setup or use the origins above.' }
-        $window.Controls.Add($helpText)
-        $configure = Add-SetupButton $window 'Cloudflare Tunnels' 22 356 185
-        $configure.Add_Click({ Start-Process (Get-CloudflareTunnelsUrl) })
-        $test = Add-SetupButton $window 'Test public sites' 217 356 180
-        $test.Enabled = $ui.status.phase -eq 'running' -and -not (Get-PanelAction)
-        $test.Add_Click({ $window.Close(); Invoke-Controller 'routes' })
-        $close = Add-SetupButton $window 'Close' 451 356 132
-        $close.DialogResult = 'Cancel'
-        $window.CancelButton = $close
-        if ($ui.status.phase -ne 'running') {
-            $hint = [Windows.Forms.Label]::new()
-            $hint.Text = 'Start Harmoni to test public access.'
-            Set-BoothBounds $hint 22 411 560 30
-            $window.Controls.Add($hint)
-        }
-        [void]$window.ShowDialog($form)
-    } finally { $window.Dispose() }
 }
 
 function Show-ComponentStatus {
@@ -647,11 +607,11 @@ function Show-ComponentStatus {
                 default { 'pending' }
             }
             $hostText = if ($status.phase -eq 'running' -and -not $status.fresh) { 'Running (last confirmed)' }
-                        elseif ($status.phase) { $status.phase } else { 'Waiting for status' }
+                        elseif ($status.phase) { Format-PanelStatus $status.phase } else { 'Waiting for status' }
             Set-BoothCheck $hostResult $hostState $hostText -Dark:$dark
             $service.Text = if ($snapshot.service_name) {
-                "Last confirmed service    $($snapshot.service_name)    $($snapshot.state)"
-            } elseif ($snapshot.state) { "Service state    $($snapshot.state)" }
+                "Last confirmed service    $($snapshot.service_name)    $(Format-PanelStatus $snapshot.state)"
+            } elseif ($snapshot.state) { "Service state    $(Format-PanelStatus $snapshot.state)" }
               else { 'No service confirmed for this run.' }
             $run.Text = if ($snapshot.run_id) { "Run    $($snapshot.run_id)      Transition    $($snapshot.sequence)" } else { '' }
             foreach ($row in $rows) {
@@ -881,7 +841,6 @@ Add-MenuAction $maintenance 'Repair installation' {
     Start-Process -FilePath $PowerShellPath -ArgumentList ('-NoProfile -STA -ExecutionPolicy RemoteSigned -File "{0}" -InstallAction Repair' -f $installedSetup)
 } -Exclusive
 Add-MenuAction $maintenance 'Test locally' { Invoke-Controller 'local_routes' } -Exclusive
-Add-MenuAction $maintenance 'Test public sites' { Invoke-Controller 'routes' } -Exclusive
 Add-MenuAction $maintenance 'Public links and tunnel settings' { Show-PublicSites }
 Add-MenuAction $maintenance 'Retry public connector' { Invoke-Controller 'retry_connector' } -Exclusive
 Add-MenuAction $maintenance 'Open recording folder in File Explorer' {
@@ -959,6 +918,7 @@ function Set-PanelSummary($Rows, $Palette, [int]$X, [int]$Y, [int]$Width) {
             continue
         }
         $row = $Rows[$i]
+        $result = Format-PanelStatus $row.result
         $line.key.ForeColor = $Palette.secondary
         $line.dot.Visible = $true
         if ($row.check) {
@@ -975,12 +935,12 @@ function Set-PanelSummary($Rows, $Palette, [int]$X, [int]$Y, [int]$Width) {
             $offset += 7
             $offset += Set-PanelLabel $line.key $row.name 10 $offset ($Width - 20)
             Set-BoothBounds $line.dot 9 ($offset + 1) 19 22
-            $offset += Set-PanelLabel $line.value $row.result 30 $offset ($Width - 40)
+            $offset += Set-PanelLabel $line.value $result 30 $offset ($Width - 40)
         } else {
-            $split = [int]($Width * 0.45)
+            $split = [int]($Width * 0.5)
             $keyHeight = Set-PanelLabel $line.key $row.name 10 ($offset + 8) ($split - 17)
             Set-BoothBounds $line.dot ($split - 1) ($offset + 8) 19 22
-            $valueHeight = Set-PanelLabel $line.value $row.result ($split + 20) ($offset + 7) ($Width - $split - 30)
+            $valueHeight = Set-PanelLabel $line.value $result ($split + 20) ($offset + 7) ($Width - $split - 30)
             $offset += [Math]::Max($keyHeight, $valueHeight) + 8
         }
     }
@@ -1055,7 +1015,7 @@ function Update-PanelLayout {
     $phase = $ui.status.phase
     $name = if ($state.service_name) { $state.service_name } else { 'Service' }
     $workflow = if ($site.workflow -eq 'custom') { $site.custom_service } else { 'KU workflow' }
-    $stages = @('Start host', 'KU audio input', 'KU1', 'Between services', 'KU2', 'Finish')
+    $stages = @('Start host', 'Waiting for KU1', 'KU1', 'Waiting for KU2', 'KU2', 'Finish')
     if ($state.service_name -and $state.service_name -notin @('KU1', 'KU2')) { $workflow = $state.service_name }
     if ($workflow -ne 'KU workflow') { $stages = @('Start host', 'Audio input', $workflow, 'Finish') }
     $servicePosition = if ($name -eq 'KU2' -and $stages.Count -eq 6) { 4 } else { 2 }
@@ -1070,9 +1030,9 @@ function Update-PanelLayout {
     $thirdAction = ''
     if ($phase -eq 'checking') { $head = 'Connecting to Harmoni...'; $next = ''; $main = '' }
     if ($phase -eq 'running') {
-        $head = 'Check KU audio input'
-        $next = 'Open Admin. Ask someone to speak and confirm the audio input level before you start captions.'
-        $main = 'Open Harmoni admin dashboard'; $mainAction = 'admin'
+        $head = if ($stages.Count -eq 6) { $stages[1] } else { 'Check audio input' }
+        $next = 'Open Admin and ask someone to speak. Check the audio level before starting captions.'
+        $main = 'Open public Admin Dashboard'; $mainAction = 'admin'
         $second = 'Stop Harmoni'; $secondAction = 'close_day'
         $current = 1
         if ($state.state -in @('starting', 'live', 'reconnecting', 'ending')) {
@@ -1085,20 +1045,18 @@ function Update-PanelLayout {
             $head = "$name ended"
             $next = 'Stop Harmoni to finish the day and check recording and archive results.'
             $main = 'Stop Harmoni'; $mainAction = 'close_day'
-            $second = 'Open Harmoni admin dashboard'; $secondAction = 'admin'
+            $second = 'Open public Admin Dashboard'; $secondAction = 'admin'
             if ($name -eq 'KU1' -and $stages.Count -eq 6 -and -not $state.service_day.closed_at) {
                 $current = 3
-                $head = 'Between services'
-                $next = 'Start KU2 from Admin when it actually begins. If KU1 was the only service today, finish here.'
-                $main = 'Open Harmoni admin dashboard'; $mainAction = 'admin'
+                $head = $stages[3]
+                $next = 'KU1 has ended. Start KU2 in Admin when it begins, or finish here if KU1 was the only service today.'
+                $main = 'Open public Admin Dashboard'; $mainAction = 'admin'
                 $second = 'Finish after KU1'; $secondAction = 'skip_ku2'
             }
         } elseif ($state.state -eq 'interrupted') {
             $head = "$name was interrupted"
             $next = 'Check its recording and reconcile the service day with a maintainer.'
         }
-        if ($mainAction -eq 'admin') { $main = 'Open public Admin Dashboard' }
-        if ($secondAction -eq 'admin') { $second = 'Open public Admin Dashboard' }
         if ($ui.status.error) {
             $third = 'Retry public connector'; $thirdAction = 'retry_connector'
         }
@@ -1119,12 +1077,13 @@ function Update-PanelLayout {
     if ($phase -eq 'complete') {
         $current = $stages.Count
         $head = 'Safe to shut down'
-        $next = 'The managed processes are stopped. Check the service recordings and archive status before leaving.'
+        $next = 'Harmoni has stopped. Check the recordings and archive status before leaving.'
         if ($ui.status.completed_command -eq 'emergency_end') {
             $next = "$name was interrupted and its recording was checked. Reconcile the service day separately."
         }
-        $main = 'Start Harmoni'; $mainAction = 'start'
-        $second = 'Open recordings'; $secondAction = 'recordings'
+        $main = 'Close Harmoni Control Panel'; $mainAction = 'close_panel'
+        $second = 'Start Harmoni again'; $secondAction = 'start'
+        $third = 'Open Recordings folder'; $thirdAction = 'recordings'
     }
     $outcomes = @($state.recording_outcomes | Where-Object { $_.service_id })
     $failed = $outcomes | Where-Object { $_.problem -in @('missing','incomplete') -or $_.state -eq 'failed' } | Select-Object -First 1
@@ -1230,6 +1189,15 @@ function Update-PanelLayout {
     $actionY += Set-PanelLabel $routeFeedback $routeFeedback.Text 16 $actionY $controlWidth
     if ($routeFeedback.Text) { $actionY += 10 }
     $localCaption = if ($phase -eq 'running' -and $ui.status.routes.admin.public -ne 'ready' -and $ui.status.routes.admin.local -eq 'ready') { 'Open local Admin Dashboard' }
+    $paired = $phase -eq 'complete'
+    $buttonPoints = if ($paired) { 13 } else { 16 }
+    $secondary.Font = $alternate.Font = $form.Typeface('Segoe UI Semibold', $buttonPoints)
+    if ($paired) {
+        $cellWidth = [int][Math]::Floor(($controlWidth - 8) / 2)
+        $leftHeight = Measure-PanelText $second $secondary.Font ($cellWidth - 20)
+        $rightHeight = Measure-PanelText $third $alternate.Font ($cellWidth - 20)
+        $rowHeight = [Math]::Max(55, [int][Math]::Max($leftHeight, $rightHeight) + 18)
+    }
     foreach ($entry in @(@($primary, $main, $mainAction), @($openLocal, $localCaption, 'local'),
                          @($secondary, $second, $secondAction), @($alternate, $third, $thirdAction))) {
         $button, $caption, $action = $entry
@@ -1237,7 +1205,12 @@ function Update-PanelLayout {
         $button.Text = $caption
         $button.Tag = $action
         $button.Enabled = (-not $busy -or $action -in @('admin','local','report','details','guide','recordings'))
-        if ($caption) {
+        if ($paired -and $button -eq $secondary) {
+            Set-BoothBounds $button 16 $actionY $cellWidth $rowHeight
+        } elseif ($paired -and $button -eq $alternate) {
+            Set-BoothBounds $button (16 + $cellWidth + 8) $actionY ($controlWidth - $cellWidth - 8) $rowHeight
+            $actionY += $rowHeight + 9
+        } elseif ($caption) {
             $height = [Math]::Max(55, [int](Measure-PanelText $caption $button.Font ($controlWidth - 20)) + 18)
             Set-BoothBounds $button 16 $actionY $controlWidth $height
             $actionY += $height + 9
@@ -1275,7 +1248,9 @@ function Update-PanelLayout {
             }
             foreach ($role in @('viewer', 'admin', 'verifier')) {
                 $display = Get-RouteDisplay $ui.status.routes.$role 'Public'
-                $rows += @{ name = "Public $role`r`n$($display.age)"; result = $display.result; check = $display.check; issue = ($display.check -ne 'passed') }
+                $label = "Public $(Format-PanelStatus $role)"
+                if ($display.check -ne 'passed') { $label += "`r`n$($display.age)" }
+                $rows += @{ name = $label; result = $display.result; check = $display.check; issue = ($display.check -ne 'passed') }
             }
         }
         if ($state.handoff.text) { $rows += @{ name = 'Hosted transcript'; result = $state.handoff.text; informational = $true } }
@@ -1283,22 +1258,10 @@ function Update-PanelLayout {
         if ($state.handoff.audio) { $rows += @{ name = 'Hosted verifier clips'; result = $state.handoff.audio; informational = $true } }
     }
     $summaryHeight = Set-PanelSummary $rows $palette $summaryX $summaryY $summaryWidth
-    $testPublic.Visible = $publicLinks.Visible = $phase -eq 'running'
+    $publicLinks.Visible = $phase -eq 'running'
     if ($phase -eq 'running') {
-        $testPublic.Enabled = -not $busy -and -not $routeCheck
-        $testPublic.Text = if ($routeCheck) { 'Testing...' } else { 'Test public sites' }
-        $summaryHeight += 9
-        if ($summaryWidth -ge 314) {
-            $first = [int]($summaryWidth * 0.55)
-            Set-BoothBounds $testPublic $summaryX ($summaryY + $summaryHeight) $first 43
-            Set-BoothBounds $publicLinks ($summaryX + $first + 8) ($summaryY + $summaryHeight) ($summaryWidth - $first - 8) 43
-            $summaryHeight += 43
-        } else {
-            foreach ($control in @($testPublic, $publicLinks)) {
-                Set-BoothBounds $control $summaryX ($summaryY + $summaryHeight) $summaryWidth 43
-                $summaryHeight += 50
-            }
-        }
+        Set-BoothBounds $publicLinks $summaryX ($summaryY + $summaryHeight + 9) $summaryWidth 43
+        $summaryHeight += 52
     }
     $timelineY = if ($narrow) { $summaryY + $summaryHeight + 17 } else { 12 }
     Set-BoothBounds $timeline 16 $timelineY $availableWidth $timelineHeight
@@ -1306,9 +1269,19 @@ function Update-PanelLayout {
     $content.Size = New-BoothSize ($availableWidth + 32) ($bottom + 20)
     $viewport.BackColor = $palette.canvas
     $viewport.ForeColor = $palette.text
-    $primary.BackColor = $palette.primary
-    $primary.ForeColor = $palette.'on-primary'
-    foreach ($button in @($secondary, $alternate, $openLocal, $testPublic, $publicLinks)) { $button.BackColor = $palette.surface; $button.ForeColor = $palette.text }
+    foreach ($button in @($primary, $secondary, $alternate, $openLocal, $publicLinks)) {
+        if ($button.Tag -eq 'close_day' -and -not [Windows.Forms.SystemInformation]::HighContrast) {
+            Set-StopButtonStyle $button $palette
+        } elseif ($button -eq $primary) {
+            $button.BackColor = $palette.primary
+            $button.ForeColor = $palette.'on-primary'
+            $button.FlatAppearance.BorderColor = $palette.primary
+        } else {
+            $button.BackColor = $palette.surface
+            $button.ForeColor = $palette.text
+            $button.FlatAppearance.BorderColor = if ($palette.boundary) { $palette.boundary } else { $palette.text }
+        }
+    }
 }
 
 function Get-PanelSetup {
@@ -1340,6 +1313,7 @@ foreach ($button in @($primary, $secondary, $alternate, $openLocal)) {
             'admin' { Open-Admin }
             'local' { Open-Admin -Local }
             'start' { Invoke-Controller 'start' }
+            'close_panel' { $form.Close(); return }
             'setup' { Show-BoothSetup; $ui.setup = $null }
             'details' { Show-RecordingDetails }
             'guide' { Open-Guide 'windows-setup' }
@@ -1377,8 +1351,13 @@ function Get-SiteVerdict($Routes, [switch]$LocalOnly) {
         $hint = if ($failed -match 'origin unavailable') { "`r`nCheck Maintenance > Public links and tunnel settings." }
         return @{ passed = $false; localOnly = [bool]$LocalOnly; message = "$title failed. $count of $total passed.`r`n$($failed -join "`r`n")$hint" }
     }
-    $where = if ($LocalOnly) { 'on this PC' } else { 'locally and publicly' }
-    return @{ passed = $true; localOnly = [bool]$LocalOnly; message = "$title passed. Viewer, Admin and Verifier all responded $where." }
+    $message = if ($LocalOnly) { 'Local check passed. All three sites are ready on this PC.' }
+               else { 'All three sites passed local and public checks.' }
+    if (-not $LocalOnly) {
+        $stamp = Get-RouteTime $Routes.viewer.public_checked_at
+        if ($stamp -like 'Checked *') { $message += " $stamp" }
+    }
+    return @{ passed = $true; localOnly = [bool]$LocalOnly; message = $message }
 }
 
 function Complete-PanelRequest {

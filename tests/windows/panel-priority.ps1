@@ -105,7 +105,7 @@ $start = $source.IndexOf('$previousDpi = [IntPtr]::Zero')
 $end = $source.IndexOf('function Get-Palette')
 if ($start -lt 0 -or $end -lt $start) { throw 'Could not identify panel control initialization.' }
 . ([scriptblock]::Create($source.Substring($start, ($end - $start))))
-$layoutNames = @('Get-Palette','Get-RouteDisplay','Add-HealthLogLine','Measure-PanelText','Set-PanelLabel','Set-PanelSummary','Set-Timeline','Update-PanelLayout','Show-Status')
+$layoutNames = @('Get-Palette','Format-PanelStatus','Set-StopButtonStyle','Get-RouteDisplay','Add-HealthLogLine','Measure-PanelText','Set-PanelLabel','Set-PanelSummary','Set-Timeline','Update-PanelLayout','Show-Status')
 foreach ($node in $ast.FindAll({
     param($item)
     $item -is [Management.Automation.Language.FunctionDefinitionAst] -and $item.Name -in $layoutNames
@@ -292,7 +292,7 @@ try {
         if ($summaryRows[0].dot.Right -gt $summaryRows[0].value.Left -or $summaryRows[0].dot.AccessibleName -ne 'Needs attention') {
             throw 'A fault indicator overlapped the status or lost its description.'
         }
-        if ($primary.Tag -ne 'admin' -or $openLocal.Tag -ne 'local' -or $testPublic.Text -ne 'Test public sites' -or
+        if ($primary.Tag -ne 'admin' -or $openLocal.Tag -ne 'local' -or $publicLinks.Width -ne $summary.Width -or
             $alternate.Tag -ne 'report' -or $summaryRows[0].value.Text -ne 'Missing') {
             throw 'A missing KU1 recording lost visibility during KU2.'
         }
@@ -309,6 +309,44 @@ try {
     $ui.queued = @{ action = 'retry_export' }
     Show-Status
     if ($alternate.Enabled -or $secondary.Enabled -or -not $primary.Enabled) { throw 'A pending command should block duplicates but allow Admin.' }
+    $ui.queued = $ui.error = $ui.routeVerdict = $null
+    foreach ($view in @('Day', 'Night')) {
+        $appearance = $view
+        foreach ($width in @(350, 1060)) {
+            $form.ClientSize = New-BoothSize $width 680
+            $form.PerformLayout()
+            $snapshot = @{ state = 'standby'; handoff = @{ text = 'unavailable' } }
+            $ui.status = @{ phase = 'running'; fresh = $true; snapshot = $snapshot; routes = @{} }
+            Show-Status
+            if ($stageList[1].Text -cne 'Waiting for KU1' -or $statusHeading.Text -cne 'Waiting for KU1' -or
+                $summaryRows[0].value.Text -cne 'Running' -or $summaryRows[4].value.Text -cne 'Unavailable') {
+                throw 'Standby lost the KU1 prompt or status capitalization.'
+            }
+            if (-not [Windows.Forms.SystemInformation]::HighContrast -and $secondary.BackColor.R -le $secondary.BackColor.B) {
+                throw 'Stop Harmoni lost its red tint.'
+            }
+            $snapshot.state = 'ended'
+            $snapshot.service_name = 'KU1'
+            $snapshot.service_day = @{ closed_at = $null }
+            Show-Status
+            if ($statusHeading.Text -cne 'Waiting for KU2' -or $stageList[3].Text -cne $statusHeading.Text -or
+                $stageList[3].Tag.flag -ne 'Now' -or $primary.Tag -ne 'admin' -or $secondary.Tag -ne 'skip_ku2') {
+                throw 'Ending KU1 must leave an explicit choice between KU2 and finishing the day.'
+            }
+            $snapshot.service_name = 'KU2'
+            Show-Status
+            if ($primary.Tag -ne 'close_day' -or $stageList[5].Tag.flag -ne 'Now') { throw 'Ending KU2 must offer shutdown.' }
+            $ui.status.phase = 'complete'
+            Show-Status
+            if ($primary.Text -cne 'Close Harmoni Control Panel' -or $primary.Tag -ne 'close_panel' -or
+                $secondary.Text -cne 'Start Harmoni again' -or $secondary.Tag -ne 'start' -or
+                $alternate.Text -cne 'Open Recordings folder' -or $alternate.Tag -ne 'recordings' -or
+                $primary.Bottom -ge $secondary.Top -or $secondary.Top -ne $alternate.Top -or
+                $secondary.Right -ge $alternate.Left -or $alternate.Right -ne $primary.Right) {
+                throw 'The final Close, Start and Recordings actions must fit two rows.'
+            }
+        }
+    }
 } finally {
     $form.Dispose()
     [Harmoni.DisplayForm]::RestoreDisplayScaling($previousDpi)

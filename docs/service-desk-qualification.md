@@ -5,7 +5,7 @@ The following paths exercise a service from booth setup to private review. Use s
 | Path to exercise | Expected result | Regression coverage |
 | --- | --- | --- |
 | Start a new booth twice concurrently, then restart next week | Both starts use one booth-specific passphrase. Another booth gets its own. | Backend audience access |
-| Upgrade a booth with a configured passphrase, rotate it in Client Dashboard, restart with the old configuration | The rotated value still admits readers. The old value and revoked reader session are rejected. | Backend audience access, three-role browser check |
+| Upgrade a booth with a configured passphrase, rotate it in Admin under Audience passphrase, restart with the old configuration | The rotated value still admits readers. The old value and revoked reader session are rejected. | Backend audience access, three-role browser check |
 | Change the passphrase from Windows settings, then from the dashboard | Both screens read the last saved value, including non-ASCII characters. | Windows helper and backend audience access |
 | Interrupt a passphrase save, or lose its HTTP response after it commits | A storage failure rolls back reader revocation. The dashboard rechecks the active value after a lost reply. | Backend audience access, Admin |
 | Open More on a narrow screen, then switch between dashboards | Service controls, dashboards and account controls form distinct groups. The public view links are inside the respective dashboards. | Admin, phone Chromium |

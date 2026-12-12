@@ -240,6 +240,7 @@ def make_service_router(
     resolve_suggestion: SuggestionResolver | None = None, verifier_base_url: str = VERIFIER_BASE_URL,
     invitation_authority: InvitationAuthority | None = None,
     email_delivery: Callable[[str], str] | None = None,
+    on_reader_resolved: Callable[[str, str], None] | None = None,
     variable_clip_context: bool = True,
 ) -> APIRouter:
     verifier_url = urlsplit(verifier_base_url)
@@ -418,6 +419,8 @@ def make_service_router(
             _set_cookie(request, response, READER_COOKIE, identity, store.reader_lifetime_seconds)
         try:
             resolution = _call(store.resolve_reader, identity, body.service_id, join=body.join)
+            if on_reader_resolved and identity:
+                on_reader_resolved(identity, resolution["phase"])
             if email_delivery:
                 statuses: dict[str, str] = {}
                 for service in [resolution["service"], resolution["current_service"], *resolution["services"]]:

@@ -103,7 +103,7 @@ export default function RehearsalDesk({
             <section className={`${PANEL} order-first min-[700px]:order-none`} aria-labelledby="rehearsal-source-heading">
                 <h2 id="rehearsal-source-heading" className="text-lg font-bold">Rehearsal source</h2>
                 <label className="mt-3 grid gap-1 text-sm font-semibold">Source<select className={FIELD} value={mode} onChange={event => setMode(event.target.value as typeof mode)} disabled={running || starting}>
-                    <option value="mixer">Booth mixer</option>
+                    <option value="mixer">Same as Live</option>
                     <option value="file">Prerecorded file</option>
                 </select></label>
                 {sampleMode ? <>

@@ -145,7 +145,9 @@ export default function useTranscriptScroll(service: string | number | undefined
             if (!delta || (autoFollow.current && Math.abs(delta) <= motionThreshold)) return;
             position.current = pane.scrollTop;
             anchor.current = firstVisibleRow(pane);
-            if (delta < 0) follow(false);
+            // A wider pane can wrap fewer lines and clamp scrollTop to a
+            // smaller bottom edge without the reader scrolling away.
+            if (delta < 0 && pane.scrollTop < bottom(pane) - motionThreshold) follow(false);
         },
         onWheel: (event: WheelEvent<HTMLDivElement>) => {
             if (event.deltaY < 0 && bottom(event.currentTarget) > 0) pause();
