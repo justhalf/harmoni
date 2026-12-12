@@ -152,6 +152,15 @@ internal static class SetupLauncher
         private bool retryFolder;
         public int ExitCode { get; private set; }
 
+        private static bool UseLocalhostPorts(string config, bool installing)
+        {
+            // On upgrades, an existing config without the aliases is a saved opt-out.
+            if (!File.Exists(config)) return installing;
+            try { return File.ReadAllText(config).Contains("listen [::1]:80;"); }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
         public SetupWizard(string action, string staging, Icon icon, Image artwork)
         {
             this.action = action;
@@ -210,9 +219,7 @@ internal static class SetupLauncher
             localhostPorts.Text = "Support Cloudflare routes to localhost ports 80, 8080 and 8090";
             var config = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
                 @"GPBB Harmoni\nginx\nginx.conf");
-            try { localhostPorts.Checked = File.Exists(config) && File.ReadAllText(config).Contains("listen [::1]:80;"); }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
+            localhostPorts.Checked = UseLocalhostPorts(config, action == "Install");
             Add(this, localhostPorts, 32, 278, 560, 31);
             openPanel.Text = "Open the Harmoni Control Panel when I finish";
             openPanel.Checked = true;
@@ -343,7 +350,8 @@ internal static class SetupLauncher
                           (String.Equals(program, initialFolder, StringComparison.OrdinalIgnoreCase)
                             ? "Setup will verify the files and configure services and shortcuts."
                             : "Services and shortcuts will use this folder. Any previous copy will stay on disk.") +
-                          (localhostPorts.Checked ? "\r\nCloudflare localhost ports 80, 8080 and 8090 enabled." : "") +
+                          (localhostPorts.Checked ? "\r\nCloudflare localhost ports 80, 8080 and 8090 enabled."
+                            : action == "Install" ? "\r\nDedicated tunnel ports only." : "") +
                           "\r\nWindows may ask for administrator approval.";
                     next.Text = action;
                     break;

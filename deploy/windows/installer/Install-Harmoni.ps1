@@ -950,15 +950,21 @@ Start menu: $($shortcuts[1].path)
     }
     Set-SetupStep "Checking the installation folder $program"
     Initialize-ProgramFolder $program -Create
-    $useLocalhost = if ($TunnelPorts -eq 'Keep') { Test-LocalhostPorts } else { $TunnelPorts -eq 'Localhost' }
+    $progressState.checkingFolder = $false
+    $useLocalhost = if ($TunnelPorts -eq 'Keep') {
+        Test-LocalhostPorts -DefaultIfMissing:($InstallAction -eq 'Install')
+    } else { $TunnelPorts -eq 'Localhost' }
     if ($useLocalhost) {
+        Set-SetupStep 'Checking Cloudflare localhost ports...'
         $listeners = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
         $busy = @($listeners.Port | Where-Object { $_ -in @(80,8080,8090) } | Sort-Object -Unique)
         if ($busy.Count) {
-            throw "Port $($busy -join ', ') is already in use. Close the other application or clear the Cloudflare localhost option and use the dedicated tunnel ports."
+            $hint = if ($WizardPipe -and $InstallAction -eq 'Install') {
+                'Close the other application and retry, or select Back and clear the Cloudflare localhost option to use the dedicated ports.'
+            } else { 'Close the other application and retry, or run Install with the dedicated ports only.' }
+            throw "Cloudflare localhost ports already in use ($($busy -join ', ')). $hint"
         }
     }
-    $progressState.checkingFolder = $false
     Save-ProgramInventory
     Set-SetupStep 'Checking access to the Harmoni data folders...'
     Set-FolderAccess $MachineRoot @("*$OperatorSid`:(OI)(CI)RX", '*S-1-5-19:(OI)(CI)RX')

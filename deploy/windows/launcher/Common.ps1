@@ -17,9 +17,10 @@ $script:PipeName = "$LegacyPipeName-v2"
 $script:ControllerMutexName = "Global\$PipeName"
 $script:PythonPath = Join-Path $InstallRoot 'runtime/python.exe'
 
-function Test-LocalhostPorts {
+function Test-LocalhostPorts([switch]$DefaultIfMissing) {
     $config = Join-Path $MachineRoot 'nginx/nginx.conf'
-    return [IO.File]::Exists($config) -and [IO.File]::ReadAllText($config).Contains('listen [::1]:80;')
+    if (-not [IO.File]::Exists($config)) { return $DefaultIfMissing.IsPresent }
+    return [IO.File]::ReadAllText($config).Contains('listen [::1]:80;')
 }
 
 function Read-JsonFile([string]$Path) {

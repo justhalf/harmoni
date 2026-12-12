@@ -25,6 +25,22 @@ function Assert-Set([string]$Name, $Actual, $Expected) {
 }
 
 try {
+    # Exercise the PowerShell installer without elevation or touching real listeners.
+    $errors = $null
+    $common = [Management.Automation.Language.Parser]::ParseFile((Join-Path $windows 'launcher/Common.ps1'), [ref]$null, [ref]$errors)
+    $installer = [Management.Automation.Language.Parser]::ParseFile((Join-Path $windows 'installer/Install-Harmoni.ps1'), [ref]$null, [ref]$errors)
+    $detect = $common.EndBlock.Statements | Where-Object Name -eq 'Test-LocalhostPorts'
+    $choose = $installer.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.TryStatementAst] } |
+        ForEach-Object { $_.Body.Statements } | Where-Object { $_.Extent.Text.StartsWith('$useLocalhost =') }
+    $resolvePorts = [scriptblock]::Create((@(
+        'param($MachineRoot, $InstallAction, $TunnelPorts)'
+        $detect.Extent.Text
+        $choose.Extent.Text
+        '$useLocalhost'
+    ) -join [Environment]::NewLine))
+    if (-not (& $resolvePorts $root Install Keep) -or (& $resolvePorts $root Repair Keep) -or
+        (& $resolvePorts $root Install Standard)) { throw 'Unexpected new install or repair port defaults.' }
+    [void][IO.Directory]::CreateDirectory((Join-Path $root 'nginx'))
     $site = $template | ConvertFrom-Json
     foreach ($role in $roles) {
         $spec = $site.hosts.$role
@@ -36,6 +52,12 @@ try {
     foreach ($aliasesEnabled in @($false, $true)) {
         if (@(Invoke-Render $site -LocalhostPorts:$aliasesEnabled).Count) { throw 'Unexpected pipeline output.' }
         $config = [IO.File]::ReadAllText($configPath)
+        [IO.File]::WriteAllText((Join-Path $root 'nginx/nginx.conf'), $config)
+        if ((& $resolvePorts $root Install Keep) -ne $aliasesEnabled -or
+            (& $resolvePorts $root Repair Keep) -ne $aliasesEnabled -or
+            (& $resolvePorts $root Install Standard) -or -not (& $resolvePorts $root Install Localhost)) {
+            throw 'An upgrade or repair lost the saved or explicit localhost selection.'
+        }
         $lines = @($config -split '\r?\n' | ForEach-Object { $_.Trim() })
         $blocks = @([regex]::Matches($config, '(?ms)^    server \{.*?^    \}'))
         if ($blocks.Count -ne 3 -or $lines -cnotcontains 'map "$server_port:$host" $harmoni_host_ok {' -or
