@@ -13,9 +13,9 @@ $encoding = [Text.UTF8Encoding]::new($false)
 $roles = @('viewer', 'admin', 'verifier')
 $aliases = @{ viewer = 80; admin = 8080; verifier = 8090 }
 
-function Invoke-Render($Site, [switch]$LocalhostPorts, [string]$WebRoot) {
+function Invoke-Render($Site, [string]$WebRoot, [hashtable]$LegacyArguments = @{}) {
     [IO.File]::WriteAllText($profilePath, ($Site | ConvertTo-Json -Depth 6), $encoding)
-    & $renderer -InstallRoot $root -RuntimeRoot $root -SiteProfile $profilePath -LocalhostPorts:$LocalhostPorts -WebRoot $WebRoot
+    & $renderer -InstallRoot $root -RuntimeRoot $root -SiteProfile $profilePath -WebRoot $WebRoot @LegacyArguments
 }
 
 function Assert-Set([string]$Name, $Actual, $Expected) {
@@ -25,22 +25,6 @@ function Assert-Set([string]$Name, $Actual, $Expected) {
 }
 
 try {
-    # Exercise the PowerShell installer without elevation or touching real listeners.
-    $errors = $null
-    $common = [Management.Automation.Language.Parser]::ParseFile((Join-Path $windows 'launcher/Common.ps1'), [ref]$null, [ref]$errors)
-    $installer = [Management.Automation.Language.Parser]::ParseFile((Join-Path $windows 'installer/Install-Harmoni.ps1'), [ref]$null, [ref]$errors)
-    $detect = $common.EndBlock.Statements | Where-Object Name -eq 'Test-LocalhostPorts'
-    $choose = $installer.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.TryStatementAst] } |
-        ForEach-Object { $_.Body.Statements } | Where-Object { $_.Extent.Text.StartsWith('$useLocalhost =') }
-    $resolvePorts = [scriptblock]::Create((@(
-        'param($MachineRoot, $InstallAction, $TunnelPorts)'
-        $detect.Extent.Text
-        $choose.Extent.Text
-        '$useLocalhost'
-    ) -join [Environment]::NewLine))
-    if (-not (& $resolvePorts $root Install Keep) -or (& $resolvePorts $root Repair Keep) -or
-        (& $resolvePorts $root Install Standard)) { throw 'Unexpected new install or repair port defaults.' }
-    [void][IO.Directory]::CreateDirectory((Join-Path $root 'nginx'))
     $site = $template | ConvertFrom-Json
     foreach ($role in $roles) {
         $spec = $site.hosts.$role
@@ -49,15 +33,11 @@ try {
         [void][IO.Directory]::CreateDirectory($folder)
         [IO.File]::WriteAllText((Join-Path $folder 'index.html'), $role)
     }
-    foreach ($aliasesEnabled in @($false, $true)) {
-        if (@(Invoke-Render $site -LocalhostPorts:$aliasesEnabled).Count) { throw 'Unexpected pipeline output.' }
+    # Older Control Panels run the new renderer with the previous setting.
+    # Every upgrade path must enable all three localhost destinations.
+    foreach ($options in @(@{}, @{LocalhostPorts=$false}, @{LocalhostPorts=$true})) {
+        if (@(Invoke-Render $site -LegacyArguments $options).Count) { throw 'Unexpected pipeline output.' }
         $config = [IO.File]::ReadAllText($configPath)
-        [IO.File]::WriteAllText((Join-Path $root 'nginx/nginx.conf'), $config)
-        if ((& $resolvePorts $root Install Keep) -ne $aliasesEnabled -or
-            (& $resolvePorts $root Repair Keep) -ne $aliasesEnabled -or
-            (& $resolvePorts $root Install Standard) -or -not (& $resolvePorts $root Install Localhost)) {
-            throw 'An upgrade or repair lost the saved or explicit localhost selection.'
-        }
         $lines = @($config -split '\r?\n' | ForEach-Object { $_.Trim() })
         $blocks = @([regex]::Matches($config, '(?ms)^    server \{.*?^    \}'))
         if ($blocks.Count -ne 3 -or $lines -cnotcontains 'map "$server_port:$host" $harmoni_host_ok {' -or
@@ -79,12 +59,10 @@ try {
             $origins += ('"{0}:localhost" 1;' -f $spec.local_port)
             $origins += ('"{0}:127.0.0.1" 1;' -f $spec.local_port)
             $schemes += "$($spec.port) https;"
-            if ($aliasesEnabled) {
-                $aliasPort = $aliases[$role]
-                $listeners += @("listen 127.0.0.1:$aliasPort;", "listen [::1]:$aliasPort;")
-                $origins += ('"{0}:{1}" 1;' -f $aliasPort, $spec.hostname)
-                $schemes += "$aliasPort https;"
-            }
+            $aliasPort = $aliases[$role]
+            $listeners += @("listen 127.0.0.1:$aliasPort;", "listen [::1]:$aliasPort;")
+            $origins += ('"{0}:{1}" 1;' -f $aliasPort, $spec.hostname)
+            $schemes += "$aliasPort https;"
             $actual = @($block[0].Value -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^listen\s' })
             Assert-Set "$role loopback listeners" $actual $listeners
         }
@@ -94,7 +72,7 @@ try {
 
     if ($config.Contains('harmoni_site')) { throw 'A legacy installation should use only its installed files.' }
     $web = (Join-Path $root 'web cache').Replace('\','/')
-    Invoke-Render $site -LocalhostPorts -WebRoot $web
+    Invoke-Render $site -WebRoot $web
     $config = [IO.File]::ReadAllText($configPath)
     foreach ($role in $roles) {
         $spec = $site.hosts.$role
@@ -121,7 +99,7 @@ try {
             'later-alias' { $invalid.hosts.viewer.port = 8090 }
             'backend-alias' { $invalid.backend_port = 8080 }
         }
-        try { Invoke-Render $invalid -LocalhostPorts; throw "Accepted $bad." }
+        try { Invoke-Render $invalid; throw "Accepted $bad." }
         catch { if ($_.Exception.Message -notmatch '^(Invalid (private runtime|or duplicate listener)|Duplicate Cloudflare) port') { throw } }
         if ([IO.File]::ReadAllText($configPath) -cne $config) { throw "Invalid $bad profile overwrote the working configuration." }
     }
@@ -133,4 +111,4 @@ try {
         Remove-Item -LiteralPath $created.FullName -Recurse -Force
     }
 }
-Write-Output 'Default and dual-loopback ports, host guards, web roots, slot priority and conflicting profiles passed.'
+Write-Output 'Automatic dual-loopback ports, legacy updates, host guards, web roots, slot priority and conflicting profiles passed.'

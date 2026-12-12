@@ -2,6 +2,7 @@
 $ErrorActionPreference = 'Stop'
 $launcher = Join-Path $PSScriptRoot '../../deploy/windows/launcher'
 $tested = @('Start-PublicConnector', 'Check-ExitedRuntime', 'Get-ControllerStatus', 'New-SupportReport', 'Confirm-Stop', 'Check-Routes', 'Save-LocalCheck', 'Write-HealthLog', 'Get-Palette', 'Test-IdleController')
+$tested += 'Write-ControllerStep', 'Stop-OwnedService'
 foreach ($file in @('Controller', 'ControlPanel')) {
     $scriptPath = (Resolve-Path (Join-Path $launcher "$file.ps1")).Path
     $ast = [Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$null, [ref]$null)
@@ -9,6 +10,36 @@ foreach ($file in @('Controller', 'ControlPanel')) {
         param($item)
         $item -is [Management.Automation.Language.FunctionDefinitionAst] -and $item.Name -in $tested
     }, $true)) { . ([scriptblock]::Create($node.Extent.Text)) }
+}
+
+# Check that progress precedes service waits and a closed panel cannot interrupt cleanup.
+& {
+    Add-Type -AssemblyName System.ServiceProcess
+    $instance = 'fixture'
+    $reply = @{ nonce = 'current' }
+    $profile = @{ nginx_service = 'fixture-web'; connector_service = 'fixture-tunnel' }
+    $script:progressWriter = [IO.StringWriter]::new()
+    $calls = [Collections.Generic.List[string]]::new()
+    function Get-Service($Name) {
+        $service = [pscustomobject]@{ Status = 'Running'; Name = $Name }
+        $service | Add-Member ScriptMethod Stop { $calls.Add($this.Name) }
+        $service | Add-Member ScriptMethod WaitForStatus {
+            if ($script:progressWriter) {
+                $frame = $script:progressWriter.ToString() | ConvertFrom-Json
+                if ($frame.step -cne 'Waiting for nginx to stop...' -or
+                    $frame.identity -ne 'fixture' -or $frame.nonce -ne 'current' -or $null -ne $frame.ok) {
+                    throw 'The nginx wait must have a progress message before it blocks.'
+                }
+            }
+        }
+        return $service
+    }
+    Stop-OwnedService $profile.nginx_service
+    $script:progressWriter.Dispose()
+    Stop-OwnedService $profile.connector_service
+    if ($script:progressWriter -or ($calls -join ',') -cne 'fixture-web,fixture-tunnel') {
+        throw 'A lost progress pipe disrupted service cleanup.'
+    }
 }
 
 # Windows PowerShell 5.1 can serialize an empty pipeline as a truthy JSON object.
@@ -169,3 +200,4 @@ if (-not [Windows.Forms.SystemInformation]::HighContrast) {
     }
 }
 Write-Output 'Windows controller recovery and Control Panel theme checks passed.'
+& (Join-Path $PSScriptRoot 'controller-progress.ps1')

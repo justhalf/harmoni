@@ -36,6 +36,17 @@ try {
     $backendBase = "http://127.0.0.1:$($profile.backend_port)"
     Write-JsonFile $IdentityPath @{ instance = $instance; process = (Current-ProcessIdentity) }
 
+    function Write-ControllerStep([string]$Step) {
+        # The panel can close while a shutdown is saving audio. Progress is
+        # optional and must never interrupt the command or its recovery path.
+        if (-not $script:progressWriter) { return }
+        try {
+            $update = @{ identity = $instance; nonce = $reply.nonce; step = $Step }
+            $script:progressWriter.WriteLine(($update | ConvertTo-Json -Compress))
+            $script:progressWriter.Flush()
+        } catch { $script:progressWriter = $null }
+    }
+
     function Write-HealthLog([string]$Event) {
         # Callers supply only controller states and probe outcomes.
         try {
@@ -94,8 +105,7 @@ try {
     }
 
     function Get-PortOwners {
-        $ports = @([int]$profile.backend_port)
-        if (Test-LocalhostPorts) { $ports += @(80,8080,8090) }
+        $ports = @([int]$profile.backend_port, 80, 8080, 8090)
         foreach ($role in @('viewer', 'admin', 'verifier')) {
             $ports += [int]$profile.hosts.$role.port
             $ports += [int]$profile.hosts.$role.local_port
@@ -188,17 +198,25 @@ try {
         $deadline = [DateTime]::UtcNow.AddSeconds(8)
         foreach ($role in @('admin', 'viewer', 'verifier')) {
             $site = $profile.hosts.$role
+            $label = $role.Substring(0,1).ToUpperInvariant() + $role.Substring(1)
             $localOrigin = "http://127.0.0.1:$($site.local_port)"
             $publicOrigin = "https://$($site.hostname)"
+            Write-ControllerStep "Checking local $label..."
             $local = Test-Route $localOrigin $role
             if ($role -eq 'admin' -and $local -eq 'ready') { $local = Test-AdminAuthentication $localOrigin }
             $localTime = [DateTime]::UtcNow.ToString('o')
             # A running connector service can still be registering its tunnel.
             # Share one bounded wait across sites. Never repeat a password POST.
             $public = if (-not $LocalOnly) {
+                    Write-ControllerStep "Checking public $label..."
                     $probe = Test-Route $publicOrigin $role
+                    $waiting = $false
                     while ($WaitForTunnel -and $probe -match '^(unavailable|origin unavailable|tunnel unavailable)' -and
                            [DateTime]::UtcNow -lt $deadline) {
+                        if (-not $waiting) {
+                            Write-ControllerStep "Waiting for the Cloudflare tunnel to reach $label..."
+                            $waiting = $true
+                        }
                         Start-Sleep -Milliseconds 750
                         $probe = Test-Route $publicOrigin $role
                     }
@@ -242,12 +260,15 @@ try {
     function Stop-OwnedService([string]$Name) {
         $service = Get-Service -Name $Name
         if ($service.Status -ne [ServiceProcess.ServiceControllerStatus]::Stopped) {
+            $label = if ($Name -eq $profile.nginx_service) { 'nginx' } else { 'the Cloudflare connector' }
+            Write-ControllerStep "Waiting for $label to stop..."
             $service.Stop()
             $service.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(20))
         }
     }
 
     function Start-PublicConnector {
+        Write-ControllerStep 'Waiting for the Cloudflare connector to start...'
         $service = Get-Service -Name $profile.connector_service -ErrorAction SilentlyContinue
         try {
             if (-not $service) { throw 'Dedicated connector is missing.' }
@@ -268,6 +289,7 @@ try {
 
     function Stop-OwnedRuntime {
         if ($backendProcess -and -not $backendProcess.HasExited) {
+            Write-ControllerStep 'Waiting for the audio server to stop...'
             # runtime.py treats EOF as a graceful shutdown. Windows PowerShell
             # 5.1 can prefix the first text command with a UTF-8 byte order mark.
             try { $backendProcess.StandardInput.Close() }
@@ -285,6 +307,7 @@ try {
         if ($previous -and (Test-ProcessIdentity $previous.backend)) {
             throw 'The previous runtime is still closing audio. Keep the PC on and retry after it exits.'
         }
+        Write-ControllerStep 'Checking for other programs using Harmoni ports...'
         $listener = @(Get-PortOwners)
         if ($listener.Count) {
             $ports = ($listener | ForEach-Object {
@@ -293,6 +316,7 @@ try {
             }) -join ', '
             throw "An existing listener owns $ports. Ask the maintainer to identify it. Harmoni left it running."
         }
+        Write-ControllerStep 'Checking Windows services...'
         foreach ($name in @($profile.nginx_service, $profile.connector_service)) {
             if ((Get-Service -Name $name).Status -ne 'Stopped') { throw "The dedicated $name service is already running." }
         }
@@ -305,6 +329,7 @@ try {
         catch [Threading.AbandonedMutexException] { $script:ownsCapture = $true }
         if (-not $ownsCapture) { throw 'Close booth settings or Configure audio input before starting.' }
         try {
+            Write-ControllerStep 'Checking booth settings and recording access...'
             $preferences = Read-JsonFile $PrivateSettings
             $recordings = $null
             if (-not $LocalOnly) {
@@ -329,6 +354,7 @@ try {
                 ($preferences.signing_secret -and -not $values.HARMONI_JWT_SECRET)) {
                 throw 'Open Maintenance and save the booth access settings for this Windows profile before starting.'
             }
+            if (-not $LocalOnly) { Write-ControllerStep 'Checking the audience passphrase...' }
             if (-not $LocalOnly -and (Read-BoothAudienceAccess $preferences).state -ne 'ready') {
                 throw 'Open Maintenance > Audience passphrase and save a replacement before starting.'
             }
@@ -372,6 +398,7 @@ try {
                 $values.HARMONI_ARCHIVE_MAINTENANCE_URL = ''
                 $values.HARMONI_LOCAL_PROBE = '1'
             }
+            Write-ControllerStep 'Starting the audio server...'
             Set-ResourceJournal 'starting'
             $server = Join-Path $InstallRoot 'server'
             $start = [Diagnostics.ProcessStartInfo]::new($PythonPath, ('"{0}" {1}' -f (Join-Path $server 'runtime.py'), $profile.backend_port))
@@ -386,6 +413,7 @@ try {
             $backendProcess.BeginOutputReadLine()
             $backendProcess.BeginErrorReadLine()
             Set-ResourceJournal 'starting'
+            Write-ControllerStep 'Waiting for the audio server to respond...'
             $deadline = [DateTime]::UtcNow.AddSeconds(30)
             while ([DateTime]::UtcNow -lt $deadline -and -not $backendProcess.HasExited) {
                 if (Read-Status) { break }
@@ -394,12 +422,14 @@ try {
             if ($backendProcess.HasExited) { throw 'The local runtime exited during startup. Check Diagnostics > View recent logs.' }
             if (-not $confirmed) { throw 'The local runtime did not respond within 30 seconds. Retry the local test.' }
             Write-HealthLog 'Runtime ready. Starting local sites'
+            Write-ControllerStep 'Waiting for nginx to start...'
             $webService = Get-Service -Name $profile.nginx_service
             try {
                 $webService.Start()
                 $webService.WaitForStatus('Running', [TimeSpan]::FromSeconds(10))
             } finally { $webService.Dispose() }
             # The service wrapper can report Running before nginx binds its ports.
+            Write-ControllerStep 'Waiting for nginx to accept local connections...'
             $deadline = [DateTime]::UtcNow.AddSeconds(5)
             do {
                 $ports = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port
@@ -490,6 +520,7 @@ try {
     }
 
     function Confirm-Stop($Payload, [string]$Command) {
+        Write-ControllerStep 'Checking the current service...'
         if (-not (Read-Status) -or $Payload.run_id -cne $runId -or
             [long]$Payload.expected_sequence -ne [long]$confirmed.sequence) {
             throw 'The host or service changed while this dialog was open. Review fresh status and try again.'
@@ -509,6 +540,7 @@ try {
         if ($Payload.command_id -notmatch '^[a-f0-9]{32}$') { throw 'This stop request has an invalid command ID.' }
 
         if ($resumeEmergency) {
+            Write-ControllerStep 'Checking the interrupted service...'
             $outcome = Read-Local ("commands/" + $pendingCommand.command_id)
         } else {
             $request = @{
@@ -524,6 +556,12 @@ try {
                 $script:pendingCommand = $request
             }
             Set-ResourceJournal 'running'
+            $step = switch ($Command) {
+                'emergency_end' { 'Ending the service and saving audio...' }
+                'drain' { 'Finishing the recording export...' }
+                default { 'Closing the service day and saving recordings...' }
+            }
+            Write-ControllerStep $step
             $outcome = Resolve-Command $request
         }
         if ($pendingCommand.command -eq 'emergency_end' -and (
@@ -532,6 +570,7 @@ try {
             $script:phase = 'recovery'
             Set-ResourceJournal 'recovery'
             Stop-OwnedService $profile.connector_service
+            Write-ControllerStep 'Checking the interrupted recording...'
             if (-not (Read-Status) -or $pendingCommand.service_id -cne $confirmed.service_id) {
                 throw 'The service needs a fresh local check before the interrupted recording can drain.'
             }
@@ -543,11 +582,13 @@ try {
                 command_id = [Guid]::NewGuid().ToString('N')
                 resume_command_id = $pendingCommand.command_id
             }
+            Write-ControllerStep 'Finishing the interrupted recording...'
             $outcome = Resolve-Command $drain
         }
         if ($outcome.status -cne 'acknowledged') { throw 'The stop command outcome is pending. Verify fresh status before retrying.' }
         $script:phase = 'saving'
         Stop-OwnedService $profile.connector_service
+        Write-ControllerStep 'Verifying saved recordings...'
         if (-not (Read-Status) -or -not $confirmed.local_safe) {
             $script:phase = 'recovery'
             Set-ResourceJournal 'recovery'
@@ -555,6 +596,7 @@ try {
         }
         Stop-OwnedRuntime
         Stop-OwnedService $profile.nginx_service
+        Write-ControllerStep 'Checking that all Harmoni connections have closed...'
         if (@(Get-PortOwners).Count -ne 0) { throw 'A port is still listening. Check component status before shutting down.' }
         $script:completedCommand = $pendingCommand.command
         $script:pendingCommand = $null
@@ -645,7 +687,7 @@ try {
     $security.AddAccessRule([IO.Pipes.PipeAccessRule]::new($Sid, 'FullControl', 'Allow'))
 
     while ($true) {
-        $pipe = [IO.Pipes.NamedPipeServerStream]::new($PipeName, 'InOut', 1, 'Byte', 'Asynchronous', 4096, 4096, $security)
+        $pipe = [IO.Pipes.NamedPipeServerStream]::new($PipeName, 'InOut', 1, 'Byte', 'Asynchronous', 4096, 16384, $security)
         try {
             $waiting = $pipe.BeginWaitForConnection($null, $null)
             while (-not $waiting.AsyncWaitHandle.WaitOne(750)) {
@@ -659,6 +701,9 @@ try {
             $request = $line.Result | ConvertFrom-Json
             if ($request.identity -cne $instance -or $request.nonce -notmatch '^[a-f0-9]{32}$') { continue }
             $reply = @{ identity = $instance; nonce = $request.nonce; ok = $true }
+            # Older clients consume exactly one line. Stream steps only to
+            # callers that explicitly opt in, on this request's existing pipe.
+            if ($request.progress -is [bool] -and $request.progress) { $progressWriter = $writer }
             $isCommand = $request.action -in @('retry_export', 'close_day', 'skip_ku2', 'drain', 'emergency_end')
             try {
                 if ($isCommand) {
@@ -677,7 +722,7 @@ try {
                         if ($request.payload.start) { $startRequest += 1 }
                         Get-ControllerStatus
                     }
-                    'start' { Start-Host; Get-ControllerStatus }
+                    'start' { Start-Host; Write-ControllerStep 'Confirming host status...'; Get-ControllerStatus }
                     'local_routes' {
                         # An aborted retest must not leave a green check from a prior run.
                         if ($phase -in @('complete','stopped','running')) { Save-LocalCheck -Clear }
@@ -738,7 +783,7 @@ try {
         }
         catch [IO.IOException] { }
         catch [ArgumentException] { }
-        finally { $pipe.Dispose() }
+        finally { $progressWriter = $null; $pipe.Dispose() }
     }
 }
 finally {

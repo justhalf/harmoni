@@ -311,7 +311,6 @@ foreach ($boothScale in @(1, 1.25, 1.5, 2)) {
     $theme = Get-Content -Raw -LiteralPath (Join-Path $launcher '../../../shared/theme.json') | ConvertFrom-Json
     $site = Get-Content -Raw -LiteralPath (Join-Path $launcher '../site-profile.example.json') | ConvertFrom-Json
     $expectedPorts = @{ Viewer = 80; Admin = 8080; Verifier = 8090 }
-    function Test-LocalhostPorts { return $aliases }
     function Get-Palette {
         $colors = @{}
         foreach ($token in $theme.$appearance.PSObject.Properties) {
@@ -335,8 +334,7 @@ foreach ($boothScale in @(1, 1.25, 1.5, 2)) {
                 if (-not $heading.Font.Bold -or $heading -is [Windows.Forms.LinkLabel]) { throw "Unexpected $role heading." }
                 if ($appearance -eq 'Day' -and -not [Windows.Forms.SystemInformation]::HighContrast -and
                     $heading.ForeColor -ne [Drawing.Color]::Black) { throw "$role should be black in the day theme." }
-                $urls = @("https://$($target.hostname)/", "http://127.0.0.1:$($target.port)")
-                if ($aliases) { $urls += "http://localhost:$($expectedPorts[$role])" }
+                $urls = @("https://$($target.hostname)/", "http://localhost:$($expectedPorts[$role])", "http://127.0.0.1:$($target.port)")
                 $copies = @($panel.Controls | Where-Object { $_ -is [Windows.Forms.Button] })
                 if ($copies.Count -ne $urls.Count) { throw "Incorrect number of $role copy actions." }
                 foreach ($url in $urls) {
@@ -409,13 +407,11 @@ foreach ($boothScale in @(1, 1.25, 1.5, 2)) {
     }
     try {
         foreach ($appearance in 'Day','Night') {
-            foreach ($aliases in $true,$false) {
-                $ui = @{ status = @{ phase = 'stopped' } }
-                if ($appearance -eq 'Night' -and -not $aliases) {
-                    $site.hosts.verifier.hostname = ('very-long.' * 12) + 'fixture.invalid'
-                }
-                Show-PublicSites
+            $ui = @{ status = @{ phase = 'stopped' } }
+            if ($appearance -eq 'Night') {
+                $site.hosts.verifier.hostname = ('very-long.' * 12) + 'fixture.invalid'
             }
+            Show-PublicSites
         }
     } finally { [Harmoni.DisplayForm]::RestoreDisplayScaling($prior) }
 }

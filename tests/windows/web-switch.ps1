@@ -98,6 +98,13 @@ try {
     Write-Fixture "$root/site.json" ($site | ConvertTo-Json -Depth 6)
     New-Sites base
     & (Join-Path $windows 'nginx/Render-Config.ps1') -InstallRoot $root -RuntimeRoot $root -SiteProfile "$root/site.json" -WebRoot $web
+    # The renderer always includes the production tunnel listeners. This
+    # switch test must bind only its own ephemeral ports. tunnel-ports.ps1
+    # checks the production listeners separately without starting nginx.
+    $config = [IO.File]::ReadAllLines("$root/nginx.conf")
+    $aliasListeners = '^\s*listen (127\.0\.0\.1|\[::1\]):(80|8080|8090);$'
+    if (@($config -match $aliasListeners).Count -ne 6) { throw 'Unexpected tunnel listeners.' }
+    [IO.File]::WriteAllLines("$root/nginx.conf", ($config -notmatch $aliasListeners), $encoding)
     $arguments = '-p "{0}/" -c "{0}/nginx.conf" -e "{0}/state/error.log"' -f $root
     foreach ($tcp in $reservations) { $tcp.Stop() }
     $process = Start-Process -FilePath $exe -WorkingDirectory $root -ArgumentList $arguments -WindowStyle Hidden -PassThru

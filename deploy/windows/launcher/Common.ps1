@@ -17,12 +17,6 @@ $script:PipeName = "$LegacyPipeName-v2"
 $script:ControllerMutexName = "Global\$PipeName"
 $script:PythonPath = Join-Path $InstallRoot 'runtime/python.exe'
 
-function Test-LocalhostPorts([switch]$DefaultIfMissing) {
-    $config = Join-Path $MachineRoot 'nginx/nginx.conf'
-    if (-not [IO.File]::Exists($config)) { return $DefaultIfMissing.IsPresent }
-    return [IO.File]::ReadAllText($config).Contains('listen [::1]:80;')
-}
-
 function Read-JsonFile([string]$Path) {
     if (Test-Path -LiteralPath $Path) { Get-Content -Raw -Encoding UTF8 -LiteralPath $Path | ConvertFrom-Json }
 }
@@ -157,7 +151,7 @@ function Open-RecordingDirectory([string]$Path) {
     [void][Diagnostics.Process]::Start($start)
 }
 
-function Send-ControlRequest([string]$Action, $Payload, [int]$TimeoutMilliseconds = 175000) {
+function Send-ControlRequest([string]$Action, $Payload, [int]$TimeoutMilliseconds = 175000, [hashtable]$Progress) {
     $identity = Read-JsonFile $IdentityPath
     if (-not $identity -or -not (Test-ProcessIdentity $identity.process)) { throw 'The controller is unavailable.' }
     $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', $PipeName, [IO.Pipes.PipeDirection]::InOut)
@@ -166,23 +160,35 @@ function Send-ControlRequest([string]$Action, $Payload, [int]$TimeoutMillisecond
         $writer = [IO.StreamWriter]::new($pipe, [Text.UTF8Encoding]::new($false), 1024, $true)
         $reader = [IO.StreamReader]::new($pipe, [Text.UTF8Encoding]::new($false), $false, 1024, $true)
         $nonce = [Guid]::NewGuid().ToString('N')
-        $writer.WriteLine((@{
+        $request = @{
             identity = $identity.instance
             nonce = $nonce
             action = $Action
             payload = $Payload
-        } | ConvertTo-Json -Depth 8 -Compress))
+        }
+        if ($null -ne $Progress) { $request.progress = $true }
+        $writer.WriteLine(($request | ConvertTo-Json -Depth 8 -Compress))
         $writer.Flush()
-        $read = $reader.ReadLineAsync()
-        if (-not $read.Wait($TimeoutMilliseconds) -or -not $read.Result) {
-            throw 'The controller reply was unavailable. Open fresh status before retrying.'
+        # All progress messages share the original deadline. Only the final
+        # reply can acknowledge a command, including with an older controller.
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        while ($true) {
+            $remaining = $TimeoutMilliseconds - $timer.ElapsedMilliseconds
+            $read = $reader.ReadLineAsync()
+            if ($remaining -le 0 -or -not $read.Wait([int]$remaining) -or -not $read.Result) {
+                throw 'The controller reply was unavailable. Open fresh status before retrying.'
+            }
+            $reply = $read.Result | ConvertFrom-Json
+            if ($reply.identity -cne $identity.instance -or $reply.nonce -cne $nonce) {
+                throw 'The controller identity changed. Try again.'
+            }
+            if ($null -ne $Progress -and $reply.step -is [string] -and $null -eq $reply.ok) {
+                $Progress.step = $reply.step
+                continue
+            }
+            if (-not $reply.ok) { throw $reply.message }
+            return $reply.data
         }
-        $reply = $read.Result | ConvertFrom-Json
-        if ($reply.identity -cne $identity.instance -or $reply.nonce -cne $nonce) {
-            throw 'The controller identity changed. Try again.'
-        }
-        if (-not $reply.ok) { throw $reply.message }
-        return $reply.data
     }
     finally { $pipe.Dispose() }
 }

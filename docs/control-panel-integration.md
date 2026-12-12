@@ -2,6 +2,8 @@
 
 The signed-in AV user's controller supervises one private Uvicorn worker, dedicated nginx and dedicated cloudflared. It uses a restricted per-user named pipe. Public nginx proxies three separately built origins and blocks the local operator endpoints. Session lock or a window close leaves the controller and worker running.
 
+During startup and shutdown the panel shows only the current operation and elapsed time. The controller reports steps over the command pipe as it checks the sites, waits for services and verifies recordings. Each step carries the same identity and nonce as the final reply. A step cannot confirm shutdown or extend the request deadline. Closing the panel does not cancel cleanup.
+
 | Contract | Scope and authority |
 | --- | --- |
 | `GET /health/probe` | Unauthenticated run identity and protocol probe. Fetch with an uncached query, then check the web build and versioned asset for the intended role. |

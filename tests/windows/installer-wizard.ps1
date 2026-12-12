@@ -27,10 +27,11 @@ $body = $main.Body.Statements
 $connect = $body | Where-Object { $_.Extent.Text.StartsWith('if ($WizardPipe)') }
 $folderSteps = $body | Where-Object {
     $_.Extent.Text.StartsWith('$progressState.checkingFolder =') -or
-        $_.Extent.Text.StartsWith('Initialize-ProgramFolder $program -Create') -or
-        $_.Extent.Text.StartsWith('if ($useLocalhost)')
+        $_.Extent.Text.StartsWith('Initialize-ProgramFolder $program -Create')
 }
-if ($folderSteps.Count -ne 6) { throw 'Could not isolate folder and port validation.' }
+if ($folderSteps.Count -ne 5 -or 'Assert-TunnelAvailability' -notin $body.Extent.Text) {
+    throw 'Could not isolate folder and tunnel validation.'
+}
 $operator = $body | Where-Object { $_.Extent.Text.StartsWith('if (-not $Elevated)') }
 $finish = $operator.Clauses[0].Item2.Statements | Where-Object {
     $_.Extent.Text.StartsWith('foreach ($entry in $shortcuts)') -or
@@ -40,7 +41,7 @@ if ($finish.Count -ne 2) { throw 'Could not isolate shortcut verification and co
 $workerCode = @(
     $header
     '$ErrorActionPreference = "Stop"'
-    ($statements | Where-Object Name -in 'Write-WizardLine','Set-SetupStep','Close-SetupProgress').Extent.Text
+    ($statements | Where-Object Name -in 'Write-WizardLine','Set-SetupStep','Close-SetupProgress','Assert-TunnelAvailability').Extent.Text
     {
         $progressState = @{}
         function Set-VerifiedShortcut($Shell, $Entry, $Launcher) {
@@ -52,8 +53,8 @@ $workerCode = @(
     }.ToString()
     'try {'
     $connect.Extent.Text
-    '$useLocalhost = $fixture -eq "ports"'
-    ($folderSteps.Extent.Text -replace '\[Net\.NetworkInformation\.IPGlobalProperties\]::GetIPGlobalProperties\(\).GetActiveTcpListeners\(\)', '@([pscustomobject]@{ Port = 8080 })')
+    $folderSteps.Extent.Text
+    'if ($fixture -eq "ports") { Assert-TunnelAvailability @([pscustomobject]@{ Port = 8080 }) }'
     'if ($Elevated) { Set-SetupStep "Checking services"; throw "Stop Harmoni first." }'
     $finish.Extent.Text
     '}'
@@ -85,8 +86,8 @@ foreach ($case in 'success', 'shortcut', 'admin', 'folder', 'ports') {
         $expected = switch ($case) {
             'folder' { 'FOLDER_ERROR That folder contains other files.' }
             'ports' {
-                'STEP Checking Cloudflare localhost ports...'
-                'ERROR Cloudflare localhost ports already in use (8080). Close the other application and retry, or select Back and clear the Cloudflare localhost option to use the dedicated ports.'
+                'STEP Checking local tunnel connections...'
+                'ERROR Another application is using a required localhost port (8080). Close that application and retry setup.'
             }
             'admin' { 'STEP Checking services'; 'ERROR Stop Harmoni first.' }
             default {
@@ -121,17 +122,7 @@ $showPage = $wizardType.GetMethod('ShowPage',[Reflection.BindingFlags]'NonPublic
 $prior = [Harmoni.DisplayForm]::EnableDisplayScaling()
 $icon = [Drawing.Icon]::new((Join-Path $repo 'shared/brand/assets/harmoni.ico'), 64, 64)
 $mark = [Drawing.Image]::FromFile((Join-Path $repo 'shared/brand/assets/harmoni-app-512.png'))
-$config = [IO.Path]::Combine([IO.Path]::GetTempPath(), "harmoni-ports-$id.conf")
 try {
-    $portDefault = $wizardType.GetMethod('UseLocalhostPorts',[Reflection.BindingFlags]'NonPublic,Static')
-    if (-not $portDefault.Invoke($null, @($config, $true)) -or $portDefault.Invoke($null, @($config, $false))) {
-        throw 'Only a new installation should default to localhost when the configuration is missing.'
-    }
-    foreach ($enabled in $false,$true) {
-        $contents = if ($enabled) { 'listen [::1]:80;' } else { 'listen 127.0.0.1:18191;' }
-        [IO.File]::WriteAllText($config, $contents)
-        if ($portDefault.Invoke($null, @($config, $true)) -ne $enabled) { throw 'The saved port choice was lost.' }
-    }
     if ($mark.Width -lt 512 -or $mark.Height -lt 512) { throw 'Wizard artwork is undersized.' }
     $wizard = [Activator]::CreateInstance($wizardType, @('Install',$repo,$icon,$mark))
     [void]$wizard.Handle
@@ -145,19 +136,16 @@ try {
     $current = $wizardType.GetField('page',$flags)
     $program = $wizardType.GetField('program',$flags)
     $message = $wizardType.GetField('body',$flags).GetValue($wizard)
-    $ports = $wizardType.GetField('localhostPorts',$flags).GetValue($wizard)
-    foreach ($choice in $false,$true) {
-        $ports.Checked = $choice
-        $showPage.Invoke($wizard, @([Enum]::Parse($pageType,'Review')))
-        if ($message.Text.Contains('80, 8080 and 8090 enabled') -ne $choice) { throw 'Review shows the wrong ports.' }
-        $showPage.Invoke($wizard, @([Enum]::Parse($pageType,'Options')))
-        if ($ports.Checked -ne $choice) { throw 'Back lost the Cloudflare setting.' }
+    $choices = @($wizard.Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] })
+    if ($choices.Count -ne 1 -or $choices[0] -ne $wizardType.GetField('openPanel',$flags).GetValue($wizard)) {
+        throw 'Setup should only ask whether to open the Control Panel.'
     }
     $typedPath = Join-Path $env:ProgramFiles 'Harmoni Custom Location'
     $folder.Text = $typedPath
     $showPage.Invoke($wizard, @([Enum]::Parse($pageType,'Options')))
     if ($ready.Invoke($wizard,@()) -or $current.GetValue($wizard) -ne 'Review' -or
-        $program.GetValue($wizard) -cne $typedPath -or -not $message.Text.Contains($typedPath)) {
+        $program.GetValue($wizard) -cne $typedPath -or -not $message.Text.Contains($typedPath) -or
+        $message.Text -notlike '*enable local connections for Cloudflare Tunnel*') {
         throw 'A typed destination did not reach the review screen.'
     }
     $handleLine.Invoke($wizard,@('ERROR Approval cancelled.',$false))
@@ -207,7 +195,6 @@ try {
         throw "The wizard retained a scroll offset or clipped the footer after returning to $desktop."
     }
 } finally {
-    [IO.File]::Delete($config)
     if ($wizard) { $wizard.Dispose() }
     $icon.Dispose()
     $mark.Dispose()

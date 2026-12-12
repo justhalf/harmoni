@@ -4,7 +4,6 @@ param(
     [string]$UpdateId,
     [string]$UpdateHash,
     [int]$PanelPid,
-    [ValidateSet('Keep','Standard','Localhost')][string]$TunnelPorts = 'Keep',
     [switch]$Elevated,
     [string]$OperatorSid,
     [int]$OperatorPid,
@@ -17,8 +16,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($InstallAction -eq 'Update' -and ($UpdateId -cnotmatch '\A[a-f0-9]{32}\z' -or
-    $UpdateHash -cnotmatch '\A[a-f0-9]{64}\z' -or $UpdateId -cne $UpdateHash.Substring(0,32) -or $Bundled -or $WizardPipe -or $VerifyPackage -or
-    $TunnelPorts -ne 'Keep')) { throw 'Start component updates from the installed Control Panel.' }
+    $UpdateHash -cnotmatch '\A[a-f0-9]{64}\z' -or $UpdateId -cne $UpdateHash.Substring(0,32) -or $Bundled -or $WizardPipe -or $VerifyPackage)) {
+    throw 'Start component updates from the installed Control Panel.'
+}
 if ($PSBoundParameters.ContainsKey('WizardPipe') -and
     ($WizardPipe -cnotmatch '\A[0-9a-f]{32}\z' -or -not $Bundled -or $VerifyPackage -or $InstallAction -eq 'Enroll')) {
     throw 'Invalid setup wizard request.'
@@ -463,6 +463,14 @@ function Assert-Stopped {
     $journal = Read-JsonFile $JournalPath
     if ($journal -and (Test-ProcessIdentity $journal.backend)) { throw 'Close the active Harmoni capture before continuing.' }
 }
+function Assert-TunnelAvailability($Listeners = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()) {
+    Set-SetupStep 'Checking local tunnel connections...'
+    $busy = @($Listeners.Port | Where-Object { $_ -in @(80,8080,8090) } | Sort-Object -Unique)
+    if ($busy.Count) {
+        throw "Another application is using a required localhost port ($($busy -join ', ')). Close that application and retry setup."
+    }
+}
+
 function Invoke-Checked([string]$Command, [string[]]$Arguments) {
     & $Command @Arguments | Out-Null
     if (($Command -eq 'robocopy.exe' -and $LASTEXITCODE -ge 8) -or ($Command -ne 'robocopy.exe' -and $LASTEXITCODE -ne 0)) {
@@ -747,7 +755,6 @@ try {
         $arguments = '-NoProfile -STA -ExecutionPolicy Bypass -File "{0}" -Elevated -InstallAction {1} -OperatorSid {2} -OperatorPid {3} -Started {4}' -f
             $installer, $InstallAction, $Sid.Value, $PID, $identity.started
         $arguments += ' -Destination "{0}"' -f $program
-        $arguments += " -TunnelPorts $TunnelPorts"
         if ($InstallAction -eq 'Update') { $arguments += " -UpdateId $UpdateId -UpdateHash $UpdateHash" }
         if ($Bundled) { $arguments += ' -Bundled' }
         if ($WizardPipe) { $arguments = "-NonInteractive $arguments -WizardPipe $WizardPipe" }
@@ -874,6 +881,7 @@ Start menu: $($shortcuts[1].path)
             Remove-HarmoniWorkFolder $MachineRoot $previousId
         }
         if ($InstallAction -eq 'Update') {
+            Assert-TunnelAvailability
             . (Join-Path $PSScriptRoot '../launcher/Updates.ps1')
             . (Join-Path $PSScriptRoot 'Stage-Components.ps1')
             Invoke-HarmoniComponentUpgrade $program $MachineRoot $UpdateId $UpdateHash
@@ -951,20 +959,7 @@ Start menu: $($shortcuts[1].path)
     Set-SetupStep "Checking the installation folder $program"
     Initialize-ProgramFolder $program -Create
     $progressState.checkingFolder = $false
-    $useLocalhost = if ($TunnelPorts -eq 'Keep') {
-        Test-LocalhostPorts -DefaultIfMissing:($InstallAction -eq 'Install')
-    } else { $TunnelPorts -eq 'Localhost' }
-    if ($useLocalhost) {
-        Set-SetupStep 'Checking Cloudflare localhost ports...'
-        $listeners = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
-        $busy = @($listeners.Port | Where-Object { $_ -in @(80,8080,8090) } | Sort-Object -Unique)
-        if ($busy.Count) {
-            $hint = if ($WizardPipe -and $InstallAction -eq 'Install') {
-                'Close the other application and retry, or select Back and clear the Cloudflare localhost option to use the dedicated ports.'
-            } else { 'Close the other application and retry, or run Install with the dedicated ports only.' }
-            throw "Cloudflare localhost ports already in use ($($busy -join ', ')). $hint"
-        }
-    }
+    Assert-TunnelAvailability
     Save-ProgramInventory
     Set-SetupStep 'Checking access to the Harmoni data folders...'
     Set-FolderAccess $MachineRoot @("*$OperatorSid`:(OI)(CI)RX", '*S-1-5-19:(OI)(CI)RX')
@@ -996,7 +991,7 @@ Start menu: $($shortcuts[1].path)
     Set-SetupStep 'Checking the Viewer, Admin and Verifier configuration...'
     $webOptions = @{}
     if ($webRoot) { $webOptions.WebRoot = $webRoot }
-    & (Join-Path $program 'deploy/windows/nginx/Render-Config.ps1') -InstallRoot $program -RuntimeRoot $runtime -SiteProfile $ProfilePath -LocalhostPorts:$useLocalhost @webOptions
+    & (Join-Path $program 'deploy/windows/nginx/Render-Config.ps1') -InstallRoot $program -RuntimeRoot $runtime -SiteProfile $ProfilePath @webOptions
     $prefix = Join-Path $program 'nginx'
     $config = Join-Path $runtime 'nginx.conf'
     $nginx = Join-Path $prefix 'nginx.exe'

@@ -77,6 +77,24 @@ $viewport.BringToFront()
 # Scroll a single child so repeated status refreshes preserve the scroll offset.
 $content = [Windows.Forms.Panel]::new()
 $viewport.Controls.Add($content)
+# During a host transition show just the operation in progress. The old
+# dashboard still describes the last confirmed state until the final reply.
+$operation = [Windows.Forms.Panel]::new()
+$operation.Visible = $false
+$viewport.Controls.Add($operation)
+$operationTitle = [Windows.Forms.Label]::new()
+$operationStep = [Windows.Forms.Label]::new()
+$operationStep.AccessibleRole = 'StatusBar'
+$operationTime = [Windows.Forms.Label]::new()
+foreach ($label in $operationTitle, $operationStep, $operationTime) {
+    $label.UseMnemonic = $false
+    $label.TextAlign = 'MiddleCenter'
+    $operation.Controls.Add($label)
+}
+$operationMeter = [Windows.Forms.ProgressBar]::new()
+$operationMeter.Style = 'Marquee'
+$operationMeter.AccessibleName = 'Harmoni is working'
+$operation.Controls.Add($operationMeter)
 $commandItems = [Collections.Generic.List[object]]::new()
 $ui = @{
     status = @{ phase = 'checking' }
@@ -188,6 +206,8 @@ function Set-PanelDisplay {
     $script:compactStatusFont = $form.Typeface('Segoe UI Semibold', 26)
     $script:wideStatusFont = $form.Typeface('Segoe UI Semibold', 32)
     $instruction.Font = $form.Typeface('Segoe UI', 17)
+    $operationStep.Font = $form.Typeface('Segoe UI Semibold', 16)
+    $operationTime.Font = $form.Typeface('Segoe UI', 11)
     $script:resultFont = $form.Typeface('Segoe UI Semibold', 13)
     $script:stageStatusFont = $form.Typeface('Segoe UI', 9)
     foreach ($button in @($primary, $secondary, $alternate, $openLocal)) { $button.Font = $form.Typeface('Segoe UI Semibold', 16) }
@@ -269,12 +289,13 @@ function Start-PanelRequest($Request) {
     $ps = [PowerShell]::Create()
     try {
         $command = {
-            param($ScriptPath, $Action, $Payload)
+            param($ScriptPath, $Action, $Payload, $State)
             $ErrorActionPreference = 'Stop'
             . $ScriptPath
-            Send-ControlRequest $Action $Payload
+            Send-ControlRequest $Action $Payload -Progress $State
         }
-        [void]$ps.AddScript($command).AddArgument((Join-Path $PSScriptRoot 'Common.ps1')).AddArgument($Request.action).AddArgument($Request.payload)
+        if (-not $Request.background) { $Request.progress = [hashtable]::Synchronized(@{ step = '' }) }
+        [void]$ps.AddScript($command).AddArgument((Join-Path $PSScriptRoot 'Common.ps1')).AddArgument($Request.action).AddArgument($Request.payload).AddArgument($Request.progress)
         $Request.worker = $ps
         $Request.timer = [Diagnostics.Stopwatch]::StartNew()
         $Request.result = $ps.BeginInvoke()
@@ -1009,10 +1030,63 @@ function Set-Timeline($Stages, $Workflow, $Current, $ServicePosition, $Palette, 
 }
 
 
+function Show-HostProgress($Action, $Palette) {
+    $step = $ui.job.progress.step
+    $ui.drawnStep = $step
+    $title = if ($Action -eq 'start') { 'Starting Harmoni' } else { 'Stopping Harmoni' }
+    if ($ui.queued) { $step = 'Waiting for the current check to finish...' }
+    elseif ($ui.status.phase -eq 'checking') { $step = 'Waiting for the local controller...' }
+    elseif (-not $step) { $step = 'Waiting for the controller to confirm the request...' }
+    $note = if ($ui.status.phase -eq 'checking') {
+        if ($ui.waitingSince -and ([DateTime]::UtcNow - $ui.waitingSince).TotalSeconds -ge 15) {
+            'If the controller does not respond, reopen the Control Panel.'
+        } else { 'Connecting to Harmoni on this PC.' }
+    } elseif ($ui.queued -or -not $ui.job.timer) { 'Please wait.' }
+    else {
+        $elapsed = 'Elapsed time ' + $ui.job.timer.Elapsed.ToString('m\:ss')
+        if ($Action -eq 'start') { $elapsed } else { "Keep this PC on.    $elapsed" }
+    }
+    $content.Visible = $false
+    foreach ($item in $commandItems) { $item.Enabled = $false }
+    $viewport.BackColor = $Palette.canvas
+    $operation.BackColor = $Palette.surface
+    $operation.ForeColor = $Palette.text
+    $operationStep.ForeColor = $Palette.link
+    $operationTime.ForeColor = $Palette.secondary
+    $areaWidth = [int]($viewport.ClientSize.Width / $boothScale)
+    $areaHeight = [int]($viewport.ClientSize.Height / $boothScale)
+    $width = [Math]::Min(710, [Math]::Max(240, $areaWidth - 32))
+    $inner = $width - 40
+    $operationTitle.Font = if ($width -lt 500) { $form.Typeface('Segoe UI Semibold', 21) } else { $compactStatusFont }
+    $top = 28
+    $top += Set-PanelLabel $operationTitle $title 20 $top $inner
+    $top += 14
+    $top += Set-PanelLabel $operationStep $step 20 $top $inner
+    $top += 20
+    Set-BoothBounds $operationMeter 20 $top $inner 8
+    $top += 24
+    $top += Set-PanelLabel $operationTime $note 20 $top $inner
+    $height = $top + 24
+    Set-BoothBounds $operation ([Math]::Max(0, [int](($areaWidth - $width) / 2))) ([Math]::Max(0, [int](($areaHeight - $height) / 2))) $width $height
+    $operation.Visible = $true
+}
+
 function Update-PanelLayout {
     $palette = Get-Palette
     $state = $ui.status.snapshot
     $phase = $ui.status.phase
+    $busy = Get-PanelAction
+    if ($busy -in @('start','close_day','skip_ku2','emergency_end','drain')) {
+        Show-HostProgress $busy $palette
+        return
+    }
+    if ($phase -eq 'checking' -and $ui.firstLaunch) {
+        Show-HostProgress 'start' $palette
+        return
+    }
+    $operation.Visible = $false
+    $content.Visible = $true
+    $ui.drawnStep = $ui.job.progress.step
     $name = if ($state.service_name) { $state.service_name } else { 'Service' }
     $workflow = if ($site.workflow -eq 'custom') { $site.custom_service } else { 'KU workflow' }
     $stages = @('Start host', 'Waiting for KU1', 'KU1', 'Waiting for KU2', 'KU2', 'Finish')
@@ -1136,13 +1210,12 @@ function Update-PanelLayout {
             $third = 'Windows setup guide'; $thirdAction = 'guide'
         }
     }
-    $busy = Get-PanelAction
     $routeCheck = $ui.job.action -in @('routes','local_routes','retry_connector')
     if ($busy) {
         $head = Get-ProgressText $busy
         $next = if ($ui.queued) { 'Your request is next. Waiting for the current check to finish.' }
+            elseif ($ui.drawnStep -and -not $ui.reconcile) { $ui.drawnStep }
             elseif ($busy -eq 'local_routes') { 'Testing Viewer, Admin and Verifier on this PC.' }
-            elseif ($busy -eq 'start') { 'Starting the local host and Cloudflare tunnel, then checking public access.' }
             elseif ($busy -in @('routes','retry_connector') -and $ui.status.routes.admin.local -eq 'ready') { 'Local Admin remains available during the check.' }
             else { 'Keep this PC on while the controller confirms the result.' }
     }
@@ -1475,9 +1548,10 @@ $poll.Add_Tick({
         if ([DateTime]::UtcNow -ge $updates.next -and -not $updates.worker -and $form.Enabled) {
             Start-UpdateTask
         }
-        if ($finished -or [DateTime]::UtcNow -ge $ui.nextDraw) {
+        if ($finished -or $ui.job.progress.step -cne $ui.drawnStep -or [DateTime]::UtcNow -ge $ui.nextDraw) {
             Show-Status
-            $ui.nextDraw = [DateTime]::UtcNow.AddSeconds(2)
+            $interval = if ($ui.job.progress) { 1 } else { 2 }
+            $ui.nextDraw = [DateTime]::UtcNow.AddSeconds($interval)
         }
     } finally { $ui.ticking = $false }
 })

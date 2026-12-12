@@ -1006,14 +1006,12 @@ function Show-PublicSites {
         $palette = Get-Palette
         $window.BackColor = $palette.canvas
         $window.ForeColor = $palette.text
-        $hasAliases = Test-LocalhostPorts
         $ports = @{ Viewer = 80; Admin = 8080; Verifier = 8090 }
         $black = if ($palette.surface.GetBrightness() -lt 0.5 -or [Windows.Forms.SystemInformation]::HighContrast) {
             $palette.text
         } else { [Drawing.Color]::Black }
         $intro = [Windows.Forms.Label]::new()
-        $intro.Text = if ($hasAliases) { 'Open a public link or copy either HTTP origin for Cloudflare.' }
-            else { 'Copy the HTTP origin for each tunnel. To use localhost ports 80, 8080 and 8090, enable them in Windows setup.' }
+        $intro.Text = 'Open a public link or copy either HTTP origin for Cloudflare.'
         $intro.TextAlign = 'MiddleLeft'
         Set-BoothBounds $intro 18 8 573 45
         $window.Controls.Add($intro)
@@ -1035,17 +1033,13 @@ function Show-PublicSites {
             $panel.Controls.Add($heading)
             Add-PublicAddress $panel $role 'public link' "https://$($target.hostname)/" 100 7 460 $tips $palette
             $origins = [Windows.Forms.Label]::new()
-            $origins.Text = if ($hasAliases) { 'Origins' } else { 'Origin' }
+            $origins.Text = 'Origins'
             $origins.ForeColor = $palette.secondary
             $origins.TextAlign = 'MiddleLeft'
             Set-BoothBounds $origins 12 41 84 32
             $panel.Controls.Add($origins)
-            $x = 100
-            if ($hasAliases) {
-                Add-PublicAddress $panel $role 'localhost origin' "http://localhost:$($ports[$role])" $x 41 225 $tips $palette
-                $x += 231
-            }
-            Add-PublicAddress $panel $role 'loopback origin' "http://127.0.0.1:$($target.port)" $x 41 229 $tips $palette
+            Add-PublicAddress $panel $role 'localhost origin' "http://localhost:$($ports[$role])" 100 41 225 $tips $palette
+            Add-PublicAddress $panel $role 'loopback origin' "http://127.0.0.1:$($target.port)" 331 41 229 $tips $palette
             $y += 88
         }
         $result = [Windows.Forms.Label]::new()

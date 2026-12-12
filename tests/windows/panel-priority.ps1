@@ -106,6 +106,7 @@ $end = $source.IndexOf('function Get-Palette')
 if ($start -lt 0 -or $end -lt $start) { throw 'Could not identify panel control initialization.' }
 . ([scriptblock]::Create($source.Substring($start, ($end - $start))))
 $layoutNames = @('Get-Palette','Format-PanelStatus','Set-StopButtonStyle','Get-RouteDisplay','Add-HealthLogLine','Measure-PanelText','Set-PanelLabel','Set-PanelSummary','Set-Timeline','Update-PanelLayout','Show-Status')
+$layoutNames += 'Show-HostProgress'
 foreach ($node in $ast.FindAll({
     param($item)
     $item -is [Management.Automation.Language.FunctionDefinitionAst] -and $item.Name -in $layoutNames
@@ -268,6 +269,26 @@ try {
             $primary.Bottom -gt $content.Height -or $summary.Bottom -gt $content.Height -or
             $instruction.Bottom -gt $primary.Top -or $summaryRows[0].dot.Right -gt $summaryRows[0].value.Left) {
             throw "Control Panel layout did not reflow at $dpi DPI."
+        }
+    }
+    foreach ($width in 350,1060) {
+        $form.ClientSize = New-BoothSize $width 600
+        $form.PerformLayout()
+        foreach ($action in 'start','close_day','skip_ku2','drain','emergency_end') {
+            $ui.job = @{ action = $action; timer = [Diagnostics.Stopwatch]::StartNew()
+                progress = [hashtable]::Synchronized(@{ step = 'Previous step' }) }
+            Show-Status
+            $step = if ($action -eq 'start') { 'Waiting for the Cloudflare connector to start...' } else { 'Waiting for nginx to stop...' }
+            $ui.job.progress.step = $step
+            Show-Status
+            if ($operationStep.Text -cne $step -or $ui.drawnStep -cne $step -or $operationTitle.Bottom -ge $operationStep.Top -or
+                $operationStep.Bottom -ge $operationMeter.Top -or $operationTime.Bottom -gt $operation.Height -or
+                $operation.Right -gt $viewport.ClientSize.Width -or $tunnelMenu.Enabled) {
+                throw "A host step was lost or overlapped another control during $action."
+            }
+            $ui.job = $null
+            Show-Status
+            if ($ui.drawnStep -or -not $tunnelMenu.Enabled) { throw 'A completed operation leaked into the dashboard.' }
         }
     }
     $recording = @{ service_id = 'one'; service_name = 'KU1'; state = 'failed'; problem = 'missing' }

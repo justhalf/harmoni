@@ -10,6 +10,7 @@ $stop = $ast.Find({
     $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Stop-OwnedRuntime'
 }, $true)
 . ([scriptblock]::Create($stop.Extent.Text))
+function Write-ControllerStep($Step) { $script:runtimeStep = $Step }
 $script:releasedAfterExit = $false
 function Release-Capture { $script:releasedAfterExit = $backendProcess.HasExited }
 
@@ -84,6 +85,7 @@ foreach ($mode in @('controller', 'legacy')) {
             if (-not $backendProcess.WaitForExit(6000)) { throw 'The legacy stop command timed out.' }
         } else {
             Stop-OwnedRuntime
+            if ($runtimeStep -ne 'Waiting for the audio server to stop...') { throw 'Missing audio shutdown step.' }
             if (-not $releasedAfterExit) { throw 'Capture must be released after the runtime exits.' }
         }
         if ($backendProcess.ExitCode -ne 0 -or $backendProcess.StandardOutput.ReadLine() -cne 'stopped') {

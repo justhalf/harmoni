@@ -99,7 +99,7 @@ internal static class SetupLauncher
         ZipFile.ExtractToDirectory(archive, package);
     }
 
-    private static Process StartSetup(string package, string action, string channel, string destination, bool localhostPorts = false)
+    private static Process StartSetup(string package, string action, string channel, string destination)
     {
         string powershell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
         string installer = Path.Combine(package, @"deploy\windows\installer\Install-Harmoni.ps1");
@@ -111,8 +111,7 @@ internal static class SetupLauncher
         {
             Arguments = "-NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File \"" + installer +
                         "\" -Bundled -InstallAction " + action + (verifying ? " -VerifyPackage" :
-                        " -WizardPipe " + channel + " -Destination \"" + destination + "\"" +
-                        (action == "Install" ? " -TunnelPorts " + (localhostPorts ? "Localhost" : "Standard") : "")),
+                        " -WizardPipe " + channel + " -Destination \"" + destination + "\""),
             CreateNoWindow = true,
             UseShellExecute = false,
             RedirectStandardError = verifying,
@@ -139,7 +138,6 @@ internal static class SetupLauncher
         private readonly Label step = new Label();
         private readonly Label status = new Label();
         private readonly CheckBox openPanel = new CheckBox();
-        private readonly CheckBox localhostPorts = new CheckBox();
         private readonly LinkLabel guide = new LinkLabel();
         private readonly ProgressBar progress = new ProgressBar();
         private readonly Button back = new Button();
@@ -151,15 +149,6 @@ internal static class SetupLauncher
         private string failure;
         private bool retryFolder;
         public int ExitCode { get; private set; }
-
-        private static bool UseLocalhostPorts(string config, bool installing)
-        {
-            // On upgrades, an existing config without the aliases is a saved opt-out.
-            if (!File.Exists(config)) return installing;
-            try { return File.ReadAllText(config).Contains("listen [::1]:80;"); }
-            catch (IOException) { return false; }
-            catch (UnauthorizedAccessException) { return false; }
-        }
 
         public SetupWizard(string action, string staging, Icon icon, Image artwork)
         {
@@ -216,14 +205,9 @@ internal static class SetupLauncher
                 ? @"Use a dedicated, protected folder on a local drive, such as D:\GPBB Harmoni."
                 : "Repair uses the current folder. To move Harmoni, run Install.";
             Add(this, folderHint, 30, 240, 564, 36);
-            localhostPorts.Text = "Support Cloudflare routes to localhost ports 80, 8080 and 8090";
-            var config = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-                @"GPBB Harmoni\nginx\nginx.conf");
-            localhostPorts.Checked = UseLocalhostPorts(config, action == "Install");
-            Add(this, localhostPorts, 32, 278, 560, 31);
             openPanel.Text = "Open the Harmoni Control Panel when I finish";
             openPanel.Checked = true;
-            Add(this, openPanel, 32, 310, 550, 32);
+            Add(this, openPanel, 32, 286, 550, 32);
             guide.Text = "Open the Windows setup guide";
             guide.LinkClicked += (s, e) => OpenInstalled(@"help\windows-setup.html");
             Add(this, guide, 30, 249, 500, 29);
@@ -322,7 +306,6 @@ internal static class SetupLauncher
             guide.Visible = finished && !removing;
             folder.Visible = folderHint.Visible = page == Page.Options;
             browse.Visible = page == Page.Options && action == "Install";
-            localhostPorts.Visible = page == Page.Options && action == "Install";
             openPanel.Visible = !removing && (page == Page.Options || finished);
             progress.Visible = working;
             status.Visible = working;
@@ -350,8 +333,7 @@ internal static class SetupLauncher
                           (String.Equals(program, initialFolder, StringComparison.OrdinalIgnoreCase)
                             ? "Setup will verify the files and configure services and shortcuts."
                             : "Services and shortcuts will use this folder. Any previous copy will stay on disk.") +
-                          (localhostPorts.Checked ? "\r\nCloudflare localhost ports 80, 8080 and 8090 enabled."
-                            : action == "Install" ? "\r\nDedicated tunnel ports only." : "") +
+                          "\r\nSetup will enable local connections for Cloudflare Tunnel." +
                           "\r\nWindows may ask for administrator approval.";
                     next.Text = action;
                     break;
@@ -432,7 +414,7 @@ internal static class SetupLauncher
                 using (var admin = CreateChannel(channel + "-admin"))
                 {
                     var messages = Task.WhenAll(ReadProgress(user, true), ReadProgress(admin, false));
-                    using (var worker = StartSetup(package, action, channel, program, localhostPorts.Checked))
+                    using (var worker = StartSetup(package, action, channel, program))
                     {
                         await Task.Run(() => worker.WaitForExit());
                         // UAC cancellation leaves the admin channel unconnected.

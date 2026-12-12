@@ -245,8 +245,7 @@ function Invoke-HarmoniComponentUpgrade([string]$ProgramPath, [string]$DataPath,
         $runtime = Join-Path $DataPath 'nginx'
         Assert-ProgramAccess ([IO.DirectoryInfo]::new($runtime))
         $candidate = Join-Path $work 'nginx.conf'
-        $ports = Test-LocalhostPorts
-        & (Join-Path $staged.package 'deploy/windows/nginx/Render-Config.ps1') -InstallRoot $ProgramPath -RuntimeRoot $runtime -SiteProfile $settings -LocalhostPorts:$ports -WebRoot $web -OutputFile $candidate
+        & (Join-Path $staged.package 'deploy/windows/nginx/Render-Config.ps1') -InstallRoot $ProgramPath -RuntimeRoot $runtime -SiteProfile $settings -WebRoot $web -OutputFile $candidate
         $entries += @{ machine = $true; path = 'nginx/nginx.conf'; source = $candidate }
         $entries += @{ path = 'release.json'; source = (Join-Path $staged.package 'release.json') }
 

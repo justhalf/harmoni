@@ -3,7 +3,9 @@ param(
     [Parameter(Mandatory)][string]$InstallRoot,
     [Parameter(Mandatory)][string]$RuntimeRoot,
     [Parameter(Mandatory)][string]$SiteProfile,
-    [switch]$LocalhostPorts,
+    # A prior installed updater can invoke this staged renderer with either
+    # value. Accept that legacy argument without disabling any listeners.
+    [Parameter(DontShow)][switch]$LocalhostPorts,
     [string]$WebRoot,
     [string]$OutputFile
 )
@@ -40,17 +42,14 @@ $blocks = foreach ($role in @('viewer', 'admin', 'verifier')) {
     $originRules += ('        "{0}:127.0.0.1" 1;' -f $localPort)
     $originRules += ('        "{0}:localhost" 1;' -f $localPort)
     $schemeRules += ('        {0} https;' -f $publicPort)
-    $extra = ''
-    if ($LocalhostPorts) {
-        # Some existing Cloudflare tunnels target localhost and resolve ::1
-        # first. Use the same public host and role checks on both loopbacks.
-        $aliasPort = $aliases[$role]
-        if ($assignedPorts.ContainsKey($aliasPort)) { throw "Duplicate Cloudflare port $aliasPort." }
-        $assignedPorts[$aliasPort] = $true
-        $originRules += ('        "{0}:{1}" 1;' -f $aliasPort, $hostName)
-        $schemeRules += ('        {0} https;' -f $aliasPort)
-        $extra = ("        listen 127.0.0.1:{0};" + [Environment]::NewLine + "        listen [::1]:{0};") -f $aliasPort
-    }
+    # Cloudflare may resolve localhost to ::1 first. Keep the same public
+    # hostname and role checks on both loopbacks and the dedicated origin.
+    $aliasPort = $aliases[$role]
+    if ($assignedPorts.ContainsKey($aliasPort)) { throw "Duplicate Cloudflare port $aliasPort." }
+    $assignedPorts[$aliasPort] = $true
+    $originRules += ('        "{0}:{1}" 1;' -f $aliasPort, $hostName)
+    $schemeRules += ('        {0} https;' -f $aliasPort)
+    $extra = ("        listen 127.0.0.1:{0};" + [Environment]::NewLine + "        listen [::1]:{0};") -f $aliasPort
     $root = NginxPath (Join-Path $InstallRoot "$expectedBuild/dist")
     if (-not (Test-Path -LiteralPath "$root/index.html")) { throw "The installed $role distribution is missing." }
     $roleRoutes = switch ($role) {

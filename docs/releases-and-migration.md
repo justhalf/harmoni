@@ -23,7 +23,7 @@ The panel downloads a small release record and the components that changed. A mi
 | Component | How Harmoni applies it |
 | --- | --- |
 | Server code | Replace the application modules, remove retired modules and test imports with the installed private Python. |
-| Site configuration | Add missing profile defaults, retain existing site values and tunnel port choices, regenerate nginx.conf and check it with nginx. |
+| Site configuration | Keep the configured site addresses, add missing defaults and enable all three localhost routes. Regenerate nginx.conf and check it with nginx. |
 | Python packages | Replace the packaged libraries from the verified wheel build and test imports. No online pip install runs at the booth. |
 | Python runtime | Update the embedded interpreter independently of the libraries. |
 | nginx or cloudflared | Update each tool independently while the dedicated services are stopped. Keep the connector token. |

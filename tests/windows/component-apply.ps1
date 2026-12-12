@@ -19,7 +19,6 @@ function Assert-ProgramAccess($Item) {
 }
 function Get-ExistingService($Name) { return @{State='Stopped'} }
 function Assert-Stopped { if ($script:live) { throw 'Fixture is live.' } }
-function Test-LocalhostPorts { return $true }
 function Get-RepairArchivePath($Hash) { Join-Path $av "repair-$Hash.zip" }
 function Initialize-WebFolder($Release) { return (Join-Path $av "web/$($Release.version)-$($Release.revision)") }
 function Invoke-Checked($Command,$Arguments) {
@@ -114,7 +113,12 @@ try {
     $config = [IO.File]::ReadAllText("$av/nginx/nginx.conf")
     if ($saved.hosts.viewer.hostname -ne 'my-custom.example.org' -or $saved.hosts.viewer.new_setting -ne 'new default' -or
         $saved.recordings_directory -ne 'D:\recordings' -or -not $config.Contains('my-custom.example.org') -or
-        -not $config.Contains('listen [::1]:80;') -or -not $config.Contains('web/v2.0.0-')) { throw 'Configuration migration failed.' }
+        -not $config.Contains('web/v2.0.0-')) { throw 'Configuration migration failed.' }
+    foreach ($port in 80,8080,8090) {
+        if (-not $config.Contains("listen [::1]:$port;") -or -not $config.Contains("listen 127.0.0.1:$port;")) {
+            throw "The upgrade failed to add both localhost listeners for $port."
+        }
+    }
     foreach ($name in 'runtime/python.exe','nginx/nginx.exe','tools/cloudflared.exe') {
         if ([IO.File]::ReadAllText("$booth/$name") -ne 'unchanged') { throw "Replaced unchanged $name." }
     }
