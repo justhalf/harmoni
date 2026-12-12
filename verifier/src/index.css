@@ -1,4 +1,5 @@
 @import '../../shared/theme.css';
+@import '../../shared/web-fields.css';
 
 @tailwind base;
 @tailwind components;
@@ -26,15 +27,6 @@
     color: var(--harmoni-on-primary);
     background-color: var(--harmoni-primary);
     border-color: var(--harmoni-boundary);
-}
-
-.verifier-switch[aria-pressed="true"]::before {
-    content: '';
-    width: .45rem;
-    height: .75rem;
-    border: solid currentColor;
-    border-width: 0 2px 2px 0;
-    transform: translateY(-.1rem) rotate(45deg);
 }
 
 @media (forced-colors: active) {

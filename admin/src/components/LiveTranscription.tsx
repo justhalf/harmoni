@@ -2,7 +2,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { generateSrt, readCaptionBatch, selectSrtSpans } from './captionStream';
 import type { CaptionSpan, CaptionToken } from './captionStream';
 import useTranscriptScroll from './useTranscriptScroll';
-import { ACTION, FOCUS, type Appearance } from '../serviceDesk';
+import { ACTION, FIELD, FOCUS, type Appearance } from '../serviceDesk';
 
 export type CaptionState = 'standby' | 'starting' | 'live' | 'reconnecting' | 'ended';
 export type RehearsalSource = { type: 'mixer' } | { type: 'file'; sample_id: string };
@@ -68,6 +68,11 @@ const PAIR = 'grid min-w-0 gap-x-4 gap-y-1.5 min-[700px]:grid-cols-[4.25rem_minm
 const fontClasses: Record<FontSize, string> = { small: 'text-sm', regular: 'text-base', large: 'text-xl' };
 const createId = () => Math.random().toString(36).slice(2);
 
+function savedFontSize(): FontSize {
+    const saved = localStorage.getItem('adminFontSize');
+    return saved === 'large' || saved === 'small' ? saved : 'regular';
+}
+
 function readCache(): CaptionSpan[] {
     try {
         const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? 'null');
@@ -107,10 +112,7 @@ export default function LiveTranscription({
     const [spans, setSpans] = useState<CaptionSpan[]>(() => isRehearsal ? [] : readCache());
     const [draft, setDraft] = useState({ id: '', en: '' });
     const [startedAt, setStartedAt] = useState<number>();
-    const [fontSize, setFontSize] = useState<FontSize>(() => {
-        const saved = localStorage.getItem('adminFontSize');
-        return saved === 'large' || saved === 'small' ? saved : 'regular';
-    });
+    const [fontSize, setFontSize] = useState(savedFontSize);
     const [options, setOptions] = useState(false);
     const [selected, setSelected] = useState<string | null>(null);
     const [cacheCleared, setCacheCleared] = useState(false);
@@ -124,6 +126,13 @@ export default function LiveTranscription({
     const scroll = useTranscriptScroll(transcriptService, visible);
 
     useEffect(() => setSelected(null), [transcriptService]);
+
+    // The live preview stays mounted during a private rehearsal. Pick up any
+    // size change made there when the operator comes back to the live view.
+    useEffect(() => {
+        if (visible) setFontSize(savedFontSize());
+        else setOptions(false);
+    }, [visible]);
 
     useEffect(() => {
         if (!snapshot?.passages) return;
@@ -142,12 +151,13 @@ export default function LiveTranscription({
 
     useEffect(() => {
         if (!options) return;
+        document.getElementById(`${headingId}-options`)?.scrollIntoView?.({ block: 'nearest' });
         const close = (event: PointerEvent) => {
             if (event.target instanceof Node && !displayMenu.current?.contains(event.target)) setOptions(false);
         };
         document.addEventListener('pointerdown', close);
         return () => document.removeEventListener('pointerdown', close);
-    }, [options]);
+    }, [headingId, options]);
 
     useEffect(() => {
         if (!signedIn && !(rehearsalToken && rehearsalSource)) return;
@@ -321,35 +331,37 @@ export default function LiveTranscription({
     };
 
     return (
-        <section aria-labelledby={headingId} className="min-w-0 rounded-xl border border-harmoni-border bg-harmoni-surface">
+        <section aria-labelledby={headingId} className="min-w-0 rounded-xl border border-harmoni-divider bg-harmoni-surface shadow-sm">
             <div className="flex items-center justify-between gap-2 border-b border-harmoni-divider px-3 py-2 sm:px-4">
                 <div className="min-w-0">
                     <h2 id={headingId} className="text-lg font-bold">{isRehearsal ? 'Rehearsal captions' : 'Caption preview'}</h2>
                     {(isRehearsal || error || connection !== 'connected') && <p role={error ? 'alert' : 'status'}
                         className="text-xs text-harmoni-muted">{headerStatus}</p>}
                 </div>
-                <div ref={displayMenu} className="relative shrink-0" onKeyDown={event => {
+                <div ref={displayMenu} className="relative shrink-0" onBlur={event => {
+                    if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) setOptions(false);
+                }} onKeyDown={event => {
                     if (event.key !== 'Escape' || !options) return;
                     event.stopPropagation();
                     setOptions(false);
                     menuTrigger.current?.focus();
                 }}>
                     <button ref={menuTrigger} type="button" className={ACTION} aria-expanded={options} aria-controls={options ? `${headingId}-options` : undefined} onClick={() => setOptions(!options)}>Options</button>
-                    {options && <div id={`${headingId}-options`} className="absolute right-0 top-full z-10 mt-2 grid max-h-[min(60dvh,24rem)] w-[min(18rem,calc(100vw_-_3rem))] gap-2 overflow-y-auto rounded-xl border border-harmoni-border bg-harmoni-inset p-3 shadow-lg">
+                    {options && <div id={`${headingId}-options`} className="absolute right-0 top-full z-10 mt-2 grid max-h-[min(48dvh,24rem)] w-[min(18rem,calc(100vw_-_4rem))] scroll-mb-2 gap-2 overflow-y-auto overscroll-contain rounded-xl border border-harmoni-border bg-harmoni-surface p-3 shadow-lg">
                         <p className="text-sm font-bold">Text size</p>
-                        <div role="group" aria-label="Text size" className="flex flex-wrap gap-1">
+                        <div role="group" aria-label="Text size" className="grid grid-cols-[1fr_1.2fr_1fr] gap-1.5">
                             {(['small', 'regular', 'large'] as const).map(size => <button key={size} type="button" aria-pressed={fontSize === size}
-                                className={`${FOCUS} inline-flex min-h-11 flex-auto items-center justify-center gap-1 rounded-lg border border-harmoni-border px-1 py-2 text-sm font-semibold capitalize hover:bg-harmoni-surface aria-pressed:bg-harmoni-primary aria-pressed:font-bold aria-pressed:text-harmoni-on-primary aria-pressed:hover:bg-harmoni-primary`} onClick={() => {
+                                className={`${FOCUS} min-h-11 rounded-lg border border-harmoni-border px-1 py-2 text-sm font-semibold capitalize hover:bg-harmoni-inset aria-pressed:bg-harmoni-primary aria-pressed:font-bold aria-pressed:text-harmoni-on-primary aria-pressed:hover:bg-harmoni-primary forced-colors:aria-pressed:border-[Highlight] forced-colors:aria-pressed:underline`} onClick={() => {
                                 setFontSize(size);
                                 localStorage.setItem('adminFontSize', size);
-                            }}><span aria-hidden="true" className={fontSize === size ? undefined : 'invisible'}>✓</span>{size}</button>)}
+                            }}>{size}</button>)}
                         </div>
-                        {onAppearanceChange && <label className="grid gap-1 text-sm font-bold">Appearance<select value={appearance} className={ACTION} onChange={event => onAppearanceChange(event.target.value as Appearance)}>
+                        {onAppearanceChange && <label className="grid gap-1 text-sm font-bold">Appearance<select value={appearance} className={FIELD} onChange={event => onAppearanceChange(event.target.value as Appearance)}>
                             <option value="system">System</option><option value="day">Day</option><option value="night">Night</option>
                         </select></label>}
                         <button type="button" className={ACTION} disabled={!rows.some(row => row.en.trim())} onClick={() => downloadSrt('en')}>Download English (.srt)</button>
                         <button type="button" className={ACTION} disabled={!rows.some(row => row.orig.trim())} onClick={() => downloadSrt('orig')}>Download Indonesian (.srt)</button>
-                        <button type="button" className={ACTION} onClick={clearPreview}>Clear saved preview</button>
+                        <button type="button" className={ACTION} disabled={!rows.length && !interim.id && !interim.en} onClick={clearPreview}>Clear saved preview</button>
                     </div>}
                 </div>
             </div>

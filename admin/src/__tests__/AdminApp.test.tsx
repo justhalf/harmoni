@@ -8,7 +8,7 @@
  * - Successful login clears raw password from state and transitions to dashboard
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { cleanup, render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { act, cleanup, render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import AdminApp from '../AdminApp';
 
 // Mock child components to isolate AdminApp behavior
@@ -31,6 +31,8 @@ describe('AdminApp Login', () => {
 
     it('renders login form when unauthenticated', () => {
         render(<AdminApp />);
+        expect(screen.getByRole('banner')).toHaveTextContent('Admin Dashboard');
+        expect(screen.getByRole('heading')).toHaveTextContent('Sign in to the Admin Dashboard');
         expect(screen.getByPlaceholderText(/admin password/i)).toBeInTheDocument();
     });
 
@@ -282,16 +284,18 @@ describe('AdminApp Login', () => {
         expect(screen.getByRole('button', { name: 'End session' })).toBeEnabled();
     });
 
-    const openWorkspace = async (live: boolean) => {
+    const openWorkspace = async (live: boolean, overrides = {}) => {
         const body = {
             access_token: 'test-access-token',
             refresh_token: 'test-refresh-token',
             active_token: 'blue-ocean-42',
             run_id: 'booth-run',
+            observed_at: Date.parse('2026-12-11T16:15:00Z') / 1000,
             sequence: live ? 1 : 0,
             service: live ? { name: 'KU1', service_id: 'ku1', state: 'live', day: '2026-12-11' } : null,
             captions: { caption_state: live ? 'live' : 'standby', soniox_activated: live },
-            verifiers: [],
+            verifiers: [], assignments: [], invitations: [], server_time: Date.now() / 1000, can_invite: true, issuing_available: true,
+            ...overrides,
         };
         mockFetch.mockResolvedValue({ ok: true, json: async () => body });
         render(<AdminApp />);
@@ -305,6 +309,49 @@ describe('AdminApp Login', () => {
         return { menu: screen.getByRole('navigation', { name: 'Admin workspace' }), more };
     };
 
+    it('puts the Singapore service date before the service field and retains the active day past midnight', async () => {
+        await openWorkspace(false);
+        const date = screen.getByRole('time');
+        expect(date).toHaveAttribute('datetime', '2026-12-12');
+        expect(date).toHaveTextContent('12 Dec 2026');
+        expect(date.compareDocumentPosition(screen.getByRole('combobox', { name: 'Service' })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+        cleanup();
+        await openWorkspace(true);
+        expect(screen.getByRole('time')).toHaveAttribute('datetime', '2026-12-11');
+        expect(screen.getByRole('time')).toHaveTextContent('11 Dec 2026');
+    });
+
+    it('closes More after focus moves to another control', async () => {
+        const { menu, more } = await openWorkspace(false);
+        const item = within(menu).getByRole('button', { name: 'Client Dashboard' });
+        fireEvent.blur(item, { relatedTarget: screen.getByRole('button', { name: 'Start session' }) });
+        expect(more).toHaveAttribute('aria-expanded', 'false');
+    });
+
+    it('only suggests KU2 on the same day and keeps a manual selection across status polls', async () => {
+        const service = { name: 'KU1', service_id: 'first', state: 'ended', day: '2026-12-12' };
+        const timers = vi.spyOn(window, 'setInterval');
+        try {
+            await openWorkspace(false, { service });
+            const field = screen.getByRole('combobox', { name: 'Service' });
+            expect(field).toHaveValue('KU2');
+            fireEvent.change(field, { target: { value: 'KU1' } });
+            const poll = timers.mock.calls.find(([, delay]) => delay === 2500)?.[0];
+            if (typeof poll !== 'function') throw new Error('Missing status poll');
+            const nextStatus = { run_id: 'booth-run', sequence: 1, service: { ...service }, observed_at: Date.parse('2026-12-12T12:00:00Z') / 1000 };
+            mockFetch.mockResolvedValueOnce({ ok: true, json: async () => nextStatus });
+            await act(async () => { poll(); });
+            expect(field).toHaveValue('KU1');
+            fireEvent.change(field, { target: { value: 'KU2' } });
+            mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ ...nextStatus, observed_at: nextStatus.observed_at + 86400 }) });
+            await act(async () => { poll(); });
+            expect(screen.getByRole('time')).toHaveAttribute('datetime', '2026-12-13');
+            expect(field).toHaveValue('KU1');
+        } finally {
+            timers.mockRestore();
+        }
+    });
+
     it('groups More and puts the public links inside their dashboard pages', async () => {
         const { menu, more } = await openWorkspace(false);
         const service = within(menu).getByRole('group', { name: 'Service' });
@@ -316,11 +363,18 @@ describe('AdminApp Login', () => {
         expect(within(menu).queryByRole('link')).not.toBeInTheDocument();
 
         fireEvent.click(within(dashboards).getByRole('button', { name: 'Verifiers Dashboard' }));
-        expect(screen.getByRole('region', { name: 'Verifiers Dashboard' })).toContainElement(
+        expect(screen.getByRole('region', { name: 'Verifiers' })).toContainElement(
             screen.getByRole('link', { name: 'Open verifier view' }),
         );
+        expect(mockFetch.mock.calls.some(([url]) => url === '/api/admin/services')).toBe(false);
         fireEvent.click(more);
-        expect(screen.getByRole('button', { name: 'Verifiers Dashboard' })).toHaveAttribute('aria-current', 'page');
+        const selected = screen.getByRole('button', { name: 'Verifiers Dashboard' });
+        expect(selected).toHaveAttribute('aria-current', 'page');
+        expect(selected).toHaveClass('bg-harmoni-primary');
+        const live = screen.getByRole('button', { name: 'Live service' });
+        expect(live.querySelector('svg')).toBeInTheDocument();
+        expect(live).not.toHaveAttribute('aria-current');
+        expect(live).not.toHaveClass('bg-harmoni-primary');
         fireEvent.click(screen.getByRole('button', { name: 'Client Dashboard' }));
         expect(screen.getByRole('region', { name: 'Client Dashboard' })).toContainElement(
             screen.getByRole('link', { name: 'Open audience view' }),

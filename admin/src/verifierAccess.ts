@@ -1,4 +1,4 @@
-import { type RequestAdmin, type Service } from './serviceDesk';
+import { type RequestAdmin } from './serviceDesk';
 
 export interface Verifier {
     verifier_id: string;
@@ -41,10 +41,11 @@ export interface AccessRecords {
     invitations: Invitation[];
     assignments: Assignment[];
     server_time: number;
-    dismissed_verifier_ids: string[];
+    legacy_verifier_ids?: string[];
     can_invite: boolean;
     verifier_base_url?: string;
     issuing_available?: boolean;
+    archive_sync_pending?: boolean;
     authority_pending?: boolean;
     authority_unavailable?: boolean;
     authority?: 'transfer_pending' | 'archive_unavailable' | 'archive';
@@ -88,11 +89,6 @@ export function inviteLink(origin: string, code: string) {
     return `${origin}/#invite=${encodeURIComponent(code)}`;
 }
 
-export function serviceLabel(service: Service) {
-    const phase = service.state.charAt(0).toUpperCase() + service.state.slice(1);
-    return `${service.name} · ${service.day} · ${phase}`;
-}
-
 export async function adminResult<T>(request: RequestAdmin, path: string, options?: RequestInit): Promise<T> {
     const response = await request(path, options);
     if (!response.ok) {
@@ -103,7 +99,7 @@ export async function adminResult<T>(request: RequestAdmin, path: string, option
     return response.status === 204 ? undefined as T : await response.json() as T;
 }
 
-export function groupAccess(records: AccessRecords, now: number): PersonAccess[] {
+export function groupAccess(records: AccessRecords, now: number, verifiers: Verifier[]): PersonAccess[] {
     const people = new Map<string, PersonAccess>();
     const row = (person: Verifier) => {
         let entry = people.get(person.verifier_id);
@@ -113,6 +109,7 @@ export function groupAccess(records: AccessRecords, now: number): PersonAccess[]
         }
         return entry;
     };
+    for (const verifier of verifiers) row(verifier);
     for (const invitation of records.invitations) {
         const entry = row(invitation);
         if (invitation.state === 'pending' && invitation.expires_at > now) {

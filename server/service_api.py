@@ -295,6 +295,40 @@ def make_service_router(
     def delete_verifier(verifier_id: str, expected_version: int = Query(ge=0)) -> None:
         _call(store.delete_verifier, verifier_id, expected_version)
 
+    # Roster access exists before a service is prepared. Use separate endpoints
+    # so a missing or stale service ID can never widen a legacy invitation.
+    @router.get("/api/admin/verifier-access", dependencies=admin_auth)
+    def roster_access() -> Record:
+        return {**_call(store.invitations, None), "verifier_base_url": verifier_base_url}
+
+    @router.post("/api/admin/verifier-access/invitations", status_code=201, dependencies=admin_auth)
+    def issue_roster_invitation(body: InviteIn, response: Response) -> Record:
+        result = _call(store.invite, None, body.verifier_id, purpose=body.purpose, action_id=body.action_id)
+        if not result["created"]:
+            response.status_code = 200
+        return result
+
+    @router.post("/api/admin/verifier-access/invitations/{invitation_id}/reveal", dependencies=admin_auth)
+    def reveal_roster_invitation(invitation_id: str) -> Record:
+        return _call(store.reveal_invitation, None, invitation_id)
+
+    @router.post("/api/admin/verifier-access/invitations/{invitation_id}/replace", dependencies=admin_auth)
+    def replace_roster_invitation(invitation_id: str, body: ReplaceInviteIn) -> Record:
+        return _call(store.replace_invitation, None, invitation_id, **body.model_dump())
+
+    @router.delete("/api/admin/verifier-access/invitations/{invitation_id}", status_code=204, dependencies=admin_auth)
+    def withdraw_roster_invitation(invitation_id: str, expected_version: int = Query(ge=0)) -> None:
+        _call(store.withdraw_invitation, None, invitation_id, expected_version=expected_version)
+
+    @router.delete("/api/admin/verifier-access/assignments/{assignment_id}", status_code=204, dependencies=admin_auth)
+    def end_roster_access(assignment_id: str) -> None:
+        _call(store.revoke_assignment, None, assignment_id)
+
+    @router.delete("/api/admin/verifier-access/assignments/{assignment_id}/sessions/{session_id}",
+                   status_code=204, dependencies=admin_auth)
+    def revoke_roster_device(assignment_id: str, session_id: str) -> None:
+        _call(store.revoke_device, None, assignment_id, session_id)
+
     @router.delete(
         "/api/admin/services/{service_id}/verifiers/{verifier_id}/list-entry", status_code=204, dependencies=admin_auth,
     )

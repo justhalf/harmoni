@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { ApiError, isUnauthorized, mutation, request, singaporeTime, type Assignment, type Invitation } from './api';
+import { ApiError, isUnauthorized, mutation, request, singaporeTime, type VerifierSession, type Invitation } from './api';
 import { useAppearance } from './appearance';
-import { AppearanceSelect, Brand } from './Identity';
+import { AppearanceSelect, Brand, UpdateNotice } from './Identity';
 import { card, field, primary, quiet } from './ui';
 import Workspace from './Workspace';
+import { clearVerifierDrafts } from './useVerifierWork';
 
 function invitationFromLocation(): string {
     const url = new URL(window.location.href);
@@ -45,11 +46,11 @@ function capturePreview(invitation: Invitation): InvitationPreview {
     };
 }
 
-async function currentSession(): Promise<Assignment> {
+async function currentSession(): Promise<VerifierSession> {
     const abort = new AbortController();
     const timeout = window.setTimeout(() => abort.abort(), 8_000);
     try {
-        return await request<Assignment>('/api/verifier/session', { signal: abort.signal });
+        return await request<VerifierSession>('/api/verifier/session', { signal: abort.signal });
     } finally {
         window.clearTimeout(timeout);
     }
@@ -60,8 +61,10 @@ export default function App() {
     const [code, setCode] = useState(invitationFromLocation);
     const [linkedCode] = useState(code);
     const [invitation, setInvitation] = useState<InvitationPreview | null>(null);
-    const [assignment, setAssignment] = useState<Assignment | null>(null);
+    const [assignment, setAssignment] = useState<VerifierSession | null>(null);
     const [message, setMessage] = useState('');
+    const [refresh, setRefresh] = useState(0);
+    const [refreshing, setRefreshing] = useState(false);
     const [isChecking, setIsChecking] = useState(true);
     const [pending, setPending] = useState(false);
     const [canReturn, setCanReturn] = useState(Boolean(linkedCode));
@@ -91,7 +94,7 @@ export default function App() {
                     });
                     if (!controller.signal.aborted) setInvitation(capturePreview(nextInvitation));
                 } else {
-                    const saved = await request<Assignment>('/api/verifier/session', { signal: controller.signal });
+                    const saved = await request<VerifierSession>('/api/verifier/session', { signal: controller.signal });
                     if (!controller.signal.aborted) setAssignment(saved);
                 }
             } catch (error) {
@@ -135,7 +138,7 @@ export default function App() {
         }
     }
 
-    function enter(accepted: Assignment) {
+    function enter(accepted: VerifierSession) {
         setAssignment(accepted);
         setInvitation(null);
         setCode('');
@@ -146,13 +149,14 @@ export default function App() {
         setPending(true);
         setMessage('');
         try {
-            enter(await mutation<Assignment>('/api/verifier/invitations/accept', { code: code.trim() }));
+            enter(await mutation<VerifierSession>('/api/verifier/invitations/accept', { code: code.trim() }));
         } catch (error) {
             if (!(error instanceof ApiError) || error.status >= 500) {
                 // A lost response may still have delivered the session cookie.
                 const active = await currentSession().catch(() => null);
                 if (invitation.verifier_id && active?.verifier_id === invitation.verifier_id
-                    && active.service.service_id === invitation.service.service_id) {
+                    && (invitation.all_services ? active.all_services
+                        : !active.all_services && active.service?.service_id === invitation.service?.service_id)) {
                     enter(active);
                     return;
                 }
@@ -182,16 +186,70 @@ export default function App() {
         }
     }
 
+    const assignmentId = assignment?.assignment_id;
     const leave = useCallback((reason: string) => {
+        if (assignmentId) clearVerifierDrafts(assignmentId);
         setCanReturn(false);
         setMessage(reason);
         setAssignment(null);
-    }, []);
+        setRefresh(0);
+        setRefreshing(false);
+    }, [assignmentId]);
 
-    if (assignment) {
+    // A roster invitation can be accepted before the first service is prepared.
+    // Keep the operator's selection stable even when a different service starts.
+    const allServices = assignment?.all_services;
+    useEffect(() => {
+        if (!allServices || pending) return;
+        let disposed = false;
+        let timer: number;
+        async function checkServices() {
+            try {
+                const next = await currentSession();
+                if (disposed) return;
+                if (!next.all_services || next.assignment_id !== assignmentId) {
+                    leave('This device changed sign-ins. Refresh to check your access.');
+                    return;
+                }
+                setMessage('');
+                setAssignment(previous => {
+                    if (!previous || previous.assignment_id !== next.assignment_id) return previous;
+                    const selected = next.services?.find(service => service.service_id === previous.service?.service_id);
+                    return { ...next, service: selected ?? next.service };
+                });
+            } catch (error) {
+                if (!disposed && isUnauthorized(error)) leave('Verifier access ended. Ask AV for a fresh code.');
+                else if (!disposed) setMessage('Unable to refresh services. Retrying automatically.');
+            } finally {
+                if (!disposed) {
+                    setRefreshing(false);
+                    timer = window.setTimeout(() => void checkServices(), 10_000);
+                }
+            }
+        }
+        if (refresh) void checkServices();
+        else timer = window.setTimeout(() => void checkServices(), 10_000);
+        return () => { disposed = true; window.clearTimeout(timer); };
+    }, [allServices, assignmentId, leave, pending, refresh]);
+
+    async function signOut() {
+        setPending(true);
+        try {
+            await mutation('/api/verifier/logout', {});
+            leave('Signed out.');
+        } catch {
+            setMessage('Sign-out could not be confirmed. Try again when connected.');
+        } finally {
+            setPending(false);
+        }
+    }
+
+    if (assignment?.service) {
         return <Workspace
-            key={assignment.assignment_id}
-            assignment={assignment}
+            key={`${assignment.assignment_id}:${assignment.service.service_id}`}
+            assignment={{ ...assignment, service: assignment.service }}
+            services={assignment.all_services ? assignment.services : undefined}
+            onSwitch={service => setAssignment({ ...assignment, service })}
             appearance={appearance}
             onAppearance={setAppearance}
             onLeave={leave}
@@ -204,26 +262,36 @@ export default function App() {
                 <Brand />
                 <span className="text-sm font-medium">Verifier</span>
             </div>
+            <UpdateNotice />
         </header>
         <main className="mx-auto grid max-w-xl gap-4 p-4 sm:p-8">
             <section className={`${card} grid gap-4 p-5 sm:p-6`} aria-labelledby="verifier-sign-in">
                 <h1 id="verifier-sign-in" className="text-xl font-semibold">
-                    {invitation ? 'Join as a named verifier' : 'Verifier sign-in'}
+                    {assignment ? `Signed in as ${assignment.name}` : invitation ? 'Join as a named verifier' : 'Verifier sign-in'}
                 </h1>
-                {isChecking ? <p role="status">Checking verifier access…</p> : invitation ? <>
+                {isChecking ? <p role="status">Checking verifier access…</p> : assignment ? <>
+                    <p role="status">Waiting for a service. This page opens automatically when AV prepares one.</p>
+                    <div className="flex flex-wrap gap-2">
+                        <button type="button" className={primary} disabled={pending || refreshing}
+                            onClick={() => { setRefreshing(true); setRefresh(value => value + 1); }}>
+                            {refreshing ? 'Checking services…' : 'Refresh services'}
+                        </button>
+                        <button type="button" className={quiet} disabled={pending} onClick={() => void signOut()}>Sign out</button>
+                    </div>
+                </> : invitation ? <>
                     <div>
-                        <p className="font-semibold">{invitation.name} · {invitation.service.name}</p>
-                        <p className="text-sm text-[var(--harmoni-secondary)]">{invitation.service.day}</p>
+                        <p className="font-semibold">{invitation.name} · {invitation.service?.name ?? 'All services'}</p>
+                        <p className="text-sm text-[var(--harmoni-secondary)]">{invitation.service?.day ?? 'Access includes current and future services.'}</p>
                     </div>
                     <p>Awaiting invitation acceptance</p>
-                    <p className="text-sm text-[var(--harmoni-secondary)]">Accept this unused invitation by {singaporeTime(invitation.expires_at)}. Your service assignment continues after acceptance.</p>
+                    <p className="text-sm text-[var(--harmoni-secondary)]">Accept this unused invitation by {singaporeTime(invitation.expires_at)}. Your sign-in on this device lasts up to 12 hours.</p>
                     <button className={primary} type="button" disabled={pending} onClick={() => void accept()}>
-                        {pending ? 'Accepting…' : `Accept as ${invitation.name} · ${invitation.service.name}`}
+                        {pending ? 'Accepting…' : `Accept as ${invitation.name} · ${invitation.service?.name ?? 'All services'}`}
                     </button>
                     <button className={`${quiet} justify-self-start`} type="button" disabled={pending} onClick={() => { setInvitation(null); setCode(''); setMessage(''); }}>Use a different invitation</button>
                 </> : <>
                     <form className="grid gap-3" onSubmit={(event) => void preview(event)}>
-                        <p>Use the invitation link or code issued by AV for your name and service.</p>
+                        <p>Use the personal invitation link or code from AV.</p>
                         <label htmlFor="verifier-code" className="font-semibold">Verifier invitation code</label>
                         <input id="verifier-code" className={field} value={code} type="password" autoComplete="off"
                             autoCapitalize="none" spellCheck={false} maxLength={100} required disabled={pending}

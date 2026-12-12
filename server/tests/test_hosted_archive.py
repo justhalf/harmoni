@@ -367,3 +367,31 @@ def test_day_closure_requires_a_new_eligibility_receipt(setup):
         sender.scan()
         transfer(sender, client, key)
         assert sender.status(service_id)["eligibility"]["state"] == "acknowledged"
+
+
+def test_roster_grant_and_revocation_sync_across_archived_services(setup):
+    booth, _, sender, app, key = setup
+    booth.archive_enabled = True
+    person = booth.add_verifier("Maya")["verifier_id"]
+    code = booth.invite(None, person)["verification_code"]
+    token, grant = booth.accept_invitation(code)
+    assert grant["services"] == []
+    archive = TestClient(app, base_url="https://archive.example.test")
+    services = []
+    for name in ("KU1", "KU2"):
+        service_id = start(booth, name)
+        services.append(service_id)
+        assert booth.verifier_assignment(token, service_id)["service_id"] == service_id
+        end(booth, service_id)
+        sender.queue_service(service_id)
+        transfer(sender, archive, key)
+        assert app.state.services.verifier_assignment(token, service_id)["all_services"]
+    assert {s["service_id"] for s in app.state.services.verifier_assignment(token)["services"]} == set(services)
+    booth.revoke_assignment(None, grant["assignment_id"])
+    assert booth.invitations(None)["archive_sync_pending"]
+    sender.scan()
+    transfer(sender, archive, key)
+    assert not booth.invitations(None)["archive_sync_pending"]
+    for service_id in services:
+        with pytest.raises(DomainError):
+            app.state.services.verifier_assignment(token, service_id)

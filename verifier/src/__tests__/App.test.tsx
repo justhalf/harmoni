@@ -57,6 +57,31 @@ beforeEach(() => {
 });
 
 describe('Verifier assignment', () => {
+    it('accepts a personal invite before the first service, then switches services on the same sign-in', async () => {
+        window.history.replaceState(null, '', '/#invite=private-link-code');
+        const ku2 = { ...service, name: 'KU2', service_id: 'ku2-service', state: 'prepared' };
+        const fetcher = mockServer(path => {
+            if (path === previewPath) return json({ ...invitation, all_services: true, service: null });
+            if (path === acceptPath) return json({ ...assignment, all_services: true, service: null, services: [] });
+            if (path === '/api/verifier/session') return json({ ...assignment, all_services: true, services: [service, ku2] });
+            if (path.endsWith('/ku2-service/snapshot')) return json({ service: ku2, cursor: 1, passages: [] });
+            if (path.includes('/ku2-service/events')) return json({ events: [] });
+            if (path === '/api/verifier/logout') return new Response(null, { status: 204 });
+        });
+        render(<App />);
+        fireEvent.click(await screen.findByRole('button', { name: 'Accept as Maya · All services' }));
+        await screen.findByRole('heading', { name: 'Signed in as Maya' });
+        fireEvent.click(screen.getByRole('button', { name: 'Refresh services' }));
+        await screen.findByRole('button', { name: /Paulus menulis/ });
+        fireEvent.change(screen.getByRole('combobox', { name: 'Switch service' }), { target: { value: ku2.service_id } });
+        await screen.findByText('Waiting for the assigned service to start.');
+        expect(screen.queryByRole('button', { name: /Paulus menulis/ })).not.toBeInTheDocument();
+        expect(fetcher.mock.calls.filter(([path]) => path === acceptPath)).toHaveLength(1);
+        fireEvent.click(screen.getByRole('button', { name: 'Workspace' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+        await screen.findByText('Signed out.');
+    });
+
     it('does not admit an audience passphrase and waits for explicit named confirmation', async () => {
         const fetcher = mockServer((path) => {
             if (path === '/api/verifier/session') return json({ detail: 'Sign in' }, 401);
@@ -152,11 +177,14 @@ describe('Verifier assignment', () => {
 
     it('removes previous service drafts if the assignment is revoked', async () => {
         const key = `harmoni-verifier-draft-v1:${service.service_id}:${assignment.assignment_id}`;
+        const previous = `harmoni-verifier-draft-v1:other-service:${assignment.assignment_id}`;
+        sessionStorage.setItem(previous, '{}');
         sessionStorage.setItem(key, JSON.stringify({ [passage.passage_id]: { base: passage, edited: passage } }));
         mockServer((path) => path === `${rootPath}/snapshot` ? json({}, 401) : undefined);
         render(<App />);
         expect(await screen.findByRole('alert')).toHaveTextContent('Verifier access ended');
         expect(sessionStorage.getItem(key)).toBeNull();
+        expect(sessionStorage.getItem(previous)).toBeNull();
         expect(screen.queryByText(passage.id)).not.toBeInTheDocument();
     });
 });

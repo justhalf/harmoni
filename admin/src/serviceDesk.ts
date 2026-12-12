@@ -1,8 +1,8 @@
 export const FOCUS = 'focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-harmoni-focus';
-export const PANEL = 'min-w-0 rounded-xl border border-harmoni-border bg-harmoni-surface p-3 sm:p-4';
-export const FIELD = `min-h-11 min-w-0 rounded-lg border border-harmoni-border bg-harmoni-inset px-3 py-2 text-base text-harmoni-ivory placeholder:text-harmoni-muted disabled:opacity-60 ${FOCUS}`;
-export const ACTION = `inline-flex min-h-11 items-center justify-center rounded-lg border border-harmoni-border px-3 py-2 text-sm font-semibold transition-colors hover:bg-harmoni-inset disabled:opacity-50 ${FOCUS}`;
-export const PRIMARY = `inline-flex min-h-11 items-center justify-center rounded-lg bg-harmoni-primary px-4 py-2 text-sm font-bold text-harmoni-on-primary disabled:opacity-50 ${FOCUS}`;
+export const PANEL = 'min-w-0 rounded-xl border border-harmoni-divider bg-harmoni-surface p-3 shadow-sm sm:p-4';
+export const FIELD = `harmoni-input min-h-11 min-w-0 rounded-lg border border-harmoni-border px-3 py-2 text-base disabled:opacity-60 ${FOCUS}`;
+export const ACTION = `inline-flex min-h-11 items-center justify-center rounded-lg border border-harmoni-border bg-harmoni-surface px-3 py-2 text-sm font-semibold transition-colors enabled:hover:bg-harmoni-inset disabled:opacity-50 ${FOCUS}`;
+export const PRIMARY = `inline-flex min-h-11 items-center justify-center rounded-lg bg-harmoni-primary px-4 py-2 text-sm font-bold text-harmoni-on-primary underline-offset-2 enabled:hover:underline disabled:opacity-50 ${FOCUS}`;
 export const SINGAPORE = 'Asia/Singapore';
 export type Appearance = 'system' | 'day' | 'night';
 

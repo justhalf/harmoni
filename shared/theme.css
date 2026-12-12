@@ -1,9 +1,9 @@
 /* Generated from theme.json by build-theme.mjs. */
 :root {
     color-scheme: light;
-    --harmoni-canvas: #E4E3DC;
-    --harmoni-surface: #EFEDE6;
-    --harmoni-field: #F5F2EA;
+    --harmoni-canvas: #DEDDD6;
+    --harmoni-surface: #F0EEE7;
+    --harmoni-field: #FFFFFF;
     --harmoni-text: #233044;
     --harmoni-secondary: #526071;
     --harmoni-primary: #294B73;
@@ -13,7 +13,7 @@
     --harmoni-gold: #E6B94F;
     --harmoni-gold-text: #714D0E;
     --harmoni-focus: #806013;
-    --harmoni-boundary: #727E87;
+    --harmoni-boundary: #647587;
     --harmoni-divider: #B8BDC0;
     --harmoni-live: #24634F;
     --harmoni-caution: #724D13;
@@ -23,20 +23,20 @@
 
 :root[data-harmoni-theme="night"] {
     color-scheme: dark;
-    --harmoni-canvas: #111C29;
-    --harmoni-surface: #172536;
-    --harmoni-field: #1D2E41;
+    --harmoni-canvas: #0E1824;
+    --harmoni-surface: #1B2A3D;
+    --harmoni-field: #0B1420;
     --harmoni-text: #E3E5E0;
     --harmoni-secondary: #ACBACA;
-    --harmoni-primary: #355776;
-    --harmoni-on-primary: #F4F0E7;
+    --harmoni-primary: #50779A;
+    --harmoni-on-primary: #FFFFFF;
     --harmoni-masthead: #172536;
     --harmoni-on-masthead: #ECEBE3;
     --harmoni-gold: #EDC463;
     --harmoni-gold-text: #E5BF70;
     --harmoni-focus: #EDC463;
-    --harmoni-boundary: #77899C;
-    --harmoni-divider: #394B5E;
+    --harmoni-boundary: #8FA5BA;
+    --harmoni-divider: #46576A;
     --harmoni-live: #A2D2BA;
     --harmoni-caution: #E4BF80;
     --harmoni-fault: #F4ACA6;
@@ -46,20 +46,20 @@
 @media (prefers-color-scheme: dark) {
     :root:not([data-harmoni-theme="day"]):not([data-harmoni-theme="night"]) {
         color-scheme: dark;
-        --harmoni-canvas: #111C29;
-        --harmoni-surface: #172536;
-        --harmoni-field: #1D2E41;
+        --harmoni-canvas: #0E1824;
+        --harmoni-surface: #1B2A3D;
+        --harmoni-field: #0B1420;
         --harmoni-text: #E3E5E0;
         --harmoni-secondary: #ACBACA;
-        --harmoni-primary: #355776;
-        --harmoni-on-primary: #F4F0E7;
+        --harmoni-primary: #50779A;
+        --harmoni-on-primary: #FFFFFF;
         --harmoni-masthead: #172536;
         --harmoni-on-masthead: #ECEBE3;
         --harmoni-gold: #EDC463;
         --harmoni-gold-text: #E5BF70;
         --harmoni-focus: #EDC463;
-        --harmoni-boundary: #77899C;
-        --harmoni-divider: #394B5E;
+        --harmoni-boundary: #8FA5BA;
+        --harmoni-divider: #46576A;
         --harmoni-live: #A2D2BA;
         --harmoni-caution: #E4BF80;
         --harmoni-fault: #F4ACA6;

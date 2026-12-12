@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from fastapi import HTTPException, Request
 from fastapi.staticfiles import StaticFiles
-from playwright.sync_api import Page, expect, sync_playwright
+from playwright.sync_api import Locator, Page, expect, sync_playwright
 import uvicorn
 
 
@@ -48,7 +48,7 @@ def booth() -> Iterator[tuple[int, str]]:
         main.session_state.soniox_activated = main.session_state.soniox_connected = True
         main.app.state.hosting_draining = False
         person = main.store.add_verifier("Browser Reviewer")
-        code = main.store.invite(sid, person["verifier_id"])["verification_code"]
+        code = main.store.invite(None, person["verifier_id"])["verification_code"]
         for i in range(1, 46):
             main.store.append_passage(sid, f"Kasih dan damai {i}.", f"Peace and love {i}.", start_ms=2000 * i)
 
@@ -80,6 +80,44 @@ def booth() -> Iterator[tuple[int, str]]:
                 thread.join(timeout=8)
 
 
+def check_field_fill(field: Locator) -> None:
+    """Check the fill against the surrounding panel independently of borders and shadows."""
+    expect(field).to_be_visible()
+    for scheme, expected_fill in (("dark", "rgb(64, 91, 114)"), ("light", "rgb(255, 255, 255)")):
+        field.page.emulate_media(color_scheme=scheme)
+        ratios = field.evaluate(r"""field => {
+            const style = getComputedStyle(field);
+            let panel = field.parentElement;
+            while (panel && getComputedStyle(panel).backgroundColor === 'rgba(0, 0, 0, 0)') {
+                panel = panel.parentElement;
+            }
+            if (!panel || !style.backgroundColor.startsWith('rgb(')) {
+                throw new Error('Expected an opaque field fill and a surrounding panel');
+            }
+            const luminance = color => {
+                const [r, g, b] = color.match(/\d+/g).map(n => n / 255)
+                    .map(c => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+                return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            };
+            const fill = luminance(style.backgroundColor);
+            const ratio = color => {
+                const other = luminance(color);
+                return (Math.max(fill, other) + 0.05) / (Math.min(fill, other) + 0.05);
+            };
+            return {
+                background: style.backgroundColor,
+                panel: ratio(getComputedStyle(panel).backgroundColor),
+                text: ratio(style.color),
+                hint: field.placeholder ? ratio(getComputedStyle(field, '::placeholder').color) : null
+            };
+        }""")
+        assert ratios["background"] == expected_fill, (field, scheme, ratios)
+        if scheme == "dark":
+            assert ratios["panel"] >= 1.5, (field, scheme, ratios)
+        assert ratios["text"] >= 4.5, (field, scheme, ratios)
+        assert ratios["hint"] is None or ratios["hint"] >= 4.5, (field, scheme, ratios)
+
+
 def exercise(admin: Page, reader: Page, verifier: Page) -> None:
     def button(page: Page, name: str):
         return page.get_by_role("button", name=name, exact=True)
@@ -88,9 +126,30 @@ def exercise(admin: Page, reader: Page, verifier: Page) -> None:
         reader.get_by_label("Session passphrase").fill(phrase)
         button(reader, "Open live captions").click()
 
+    check_field_fill(admin.get_by_label("Admin password"))
+    check_field_fill(reader.get_by_label("Session passphrase"))
     admin.get_by_label("Admin password").fill("browser-fixture")
     button(admin, "Sign in").click()
+    expect(admin.get_by_role("banner")).to_contain_text("Admin Dashboard")
+    service = admin.get_by_role("heading", name="KU Browser", exact=True)
+    expect(service).to_be_visible()
+    date_box = admin.locator("main time[datetime]").bounding_box()
+    service_box = service.bounding_box()
+    assert date_box and service_box and date_box["x"] + date_box["width"] <= service_box["x"]
+    assert abs(date_box["y"] - service_box["y"]) < 8
+    button(admin, "Options").click()
+    check_field_fill(admin.get_by_role("combobox", name="Appearance"))
+    sizes = admin.get_by_role("group", name="Text size")
+    expect(sizes).not_to_contain_text("✓")
+    large = sizes.get_by_role("button", name=re.compile("^large$", re.I))
+    large.click()
+    expect(large).to_have_attribute("aria-pressed", "true")
+    admin.keyboard.press("Escape")
+    expect(button(admin, "Options")).to_be_focused()
     button(admin, "More").click()
+    navigation = admin.get_by_role("navigation", name="Admin workspace")
+    live = navigation.get_by_role("button", name=re.compile("^Live service"))
+    expect(live).to_have_attribute("aria-current", "page")
     button(admin, "Client Dashboard").click()
     current = admin.locator("section:has(#audience-heading) code").last
     expect(current).to_have_text(re.compile(r"^[a-z2-9]{4}-[a-z2-9]{4}$"))
@@ -141,6 +200,7 @@ def exercise(admin: Page, reader: Page, verifier: Page) -> None:
     editor = verifier.get_by_role("article").filter(has=verifier.get_by_role("textbox"))
     expect(editor.get_by_role("textbox", name="Indonesian (ID)")).to_be_editable()
     expect(editor.get_by_role("textbox", name="English (EN)")).to_be_focused()
+    check_field_fill(editor.get_by_role("textbox", name="English (EN)"))
     expect(editor.get_by_role("checkbox", name="Resolve when published")).to_be_checked()
     editor.get_by_role("textbox", name="English (EN)").fill("Peace and love for all.")
     button(verifier, "Publish and resolve flag").click()
@@ -152,11 +212,19 @@ def exercise(admin: Page, reader: Page, verifier: Page) -> None:
     expect(current).to_have_text("next-service-browser-fixture")
     for name in ("Verifiers Dashboard", "Private rehearsal", "Live service"):
         button(admin, "More").click()
-        admin.get_by_role("navigation", name="Admin workspace").get_by_role(
-            "button", name=re.compile(f"^{name}"),
-        ).click()
-        view = admin.get_by_role("region" if name == "Live service" else "heading", name=name, exact=True)
+        expect(live).to_have_attribute("data-in-session", "true")
+        expect(live).not_to_have_attribute("aria-current", "page")
+        navigation.get_by_role("button", name=re.compile(f"^{name}")).click()
+        title = "Verifiers" if name == "Verifiers Dashboard" else name
+        view = admin.get_by_role("region" if name == "Live service" else "heading", name=title, exact=True)
         expect(view).to_be_visible()
+        if name == "Verifiers Dashboard":
+            expect(admin.get_by_role("table", name="Verifiers").get_by_text("Browser Reviewer")).to_be_visible()
+            button(admin, "Add verifier").click()
+            field = admin.get_by_role("textbox", name="Verifier name").bounding_box()
+            assert field and field["width"] >= 150
+            button(admin, "Cancel").click()
+            expect(admin.get_by_label("Verifier service")).to_have_count(0)
         admin.reload()
         expect(view).to_be_visible()
         if name == "Private rehearsal":
@@ -179,6 +247,6 @@ if __name__ == "__main__":
                 pages.append(page)
             exercise(*pages)
             assert not errors, errors
-            print("Passed the three-role service desk browser check.")
+            print("Passed the Admin Dashboard, Viewer and Verifier browser check.")
         finally:
             browser.close()

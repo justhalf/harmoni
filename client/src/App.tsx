@@ -23,7 +23,7 @@ import CaptionStream from './components/CaptionStream';
 import type { TextSpan } from './components/CaptionStream';
 import DisplaySettings from './components/DisplaySettings';
 import type { FontSize } from './components/DisplaySettings';
-import { focusRing, HarmoniBrand, Icon, LanguagePair, StatusBadge } from './components/HarmoniUi';
+import { focusRing, HarmoniBrand, Icon, LanguagePair, StatusBadge, UpdateNotice } from './components/HarmoniUi';
 import TokenPrompt from './components/TokenPrompt';
 import useWakeLock from './hooks/useWakeLock';
 
@@ -246,6 +246,7 @@ export default function App() {
 
     useEffect(() => {
         document.documentElement.classList.toggle('dark', isDarkMode);
+        document.documentElement.dataset.harmoniTheme = isDarkMode ? 'night' : 'day';
         localStorage.setItem('theme', isDarkMode ? 'dark' : 'light');
     }, [isDarkMode]);
 
@@ -730,6 +731,7 @@ export default function App() {
                     <HarmoniBrand />
                     <StatusBadge tone={status.tone}>{status.label}</StatusBadge>
                 </header>
+                <UpdateNotice />
 
                 <div className={`grid min-h-0 flex-1 gap-2 sm:gap-4 ${showOriginal ? 'grid-rows-[minmax(0,3fr)_minmax(0,2fr)] md:grid-cols-[minmax(0,7fr)_minmax(0,4fr)] md:grid-rows-1' : 'grid-cols-1'}`}>
                     <section aria-labelledby="english-captions" className="relative flex min-h-0 min-w-0 flex-col rounded-2xl border border-line-light bg-paper-raised shadow-sm dark:border-line dark:bg-surface sm:rounded-3xl">

@@ -1,3 +1,5 @@
+@import '../../shared/web-fields.css';
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;

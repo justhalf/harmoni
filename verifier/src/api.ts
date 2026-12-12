@@ -18,10 +18,17 @@ export interface Assignment {
     service: Service;
 }
 
+export interface VerifierSession extends Omit<Assignment, 'service'> {
+    service: Service | null;
+    all_services?: boolean;
+    services?: Service[];
+}
+
 export interface Invitation {
     verifier_id: string;
     name: string;
-    service: Service;
+    service: Service | null;
+    all_services?: boolean;
     expires_at: number;
     server_time?: number;
 }

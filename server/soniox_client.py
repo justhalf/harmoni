@@ -220,10 +220,16 @@ async def _stream_captions(
 
 
 def _make_soniox_client() -> AsyncSonioxClient:
+    # Share the exact regional endpoint pair across checks, rehearsals and live
+    # sessions. Never send a project key to an arbitrary URL from preferences.
+    region = os.getenv("SONIOX_REGION", "jp")
+    if region not in ("jp", "eu", "us", "in"):
+        raise ValueError("Choose a supported Soniox project region.")
+    domain = "soniox.com" if region == "us" else f"{region}.soniox.com"
     return AsyncSonioxClient(
         api_key=SONIOX_API_KEY,
-        api_base_url="https://api.jp.soniox.com/v1",
-        websocket_base_url="wss://stt-rt.jp.soniox.com/transcribe-websocket",
+        api_base_url=f"https://api.{domain}/v1",
+        websocket_base_url=f"wss://stt-rt.{domain}/transcribe-websocket",
     )
 
 

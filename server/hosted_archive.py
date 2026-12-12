@@ -140,7 +140,7 @@ class ArchiveTransfer:
             assignments = _rows(connection, "SELECT * FROM assignments WHERE service_id=? ORDER BY accepted_at", service_id)
             verifiers = _rows(connection, """SELECT DISTINCT v.verifier_id,v.name,v.version
                                             FROM verifiers v JOIN assignments a USING(verifier_id)
-                                            WHERE a.service_id=? ORDER BY v.verifier_id""", service_id)
+                                            WHERE a.service_id=? OR a.service_id IS NULL ORDER BY v.verifier_id""", service_id)
             sessions = _rows(connection, """SELECT s.* FROM verifier_sessions s JOIN assignments a USING(assignment_id)
                                             WHERE a.service_id=? ORDER BY s.digest""", service_id)
             flags = _rows(connection, "SELECT * FROM flag_cases WHERE service_id=? ORDER BY case_id", service_id)
@@ -151,6 +151,13 @@ class ArchiveTransfer:
             eligibility = {
                 "day": dict(day), "attendance": joins, "archive_grants": grants,
                 "readers": readers, "assignments": assignments, "verifiers": verifiers, "verifier_sessions": sessions,
+                "roster_grants": [dict(row) for row in connection.execute(
+                    "SELECT * FROM assignments WHERE service_id IS NULL ORDER BY accepted_at,assignment_id"
+                )],
+                "roster_sessions": [dict(row) for row in connection.execute(
+                    """SELECT s.* FROM verifier_sessions s JOIN assignments a USING(assignment_id)
+                       WHERE a.service_id IS NULL ORDER BY s.digest"""
+                )],
                 "flag_cases": flags, "flag_reports": reports, "flag_decisions": decisions,
                 "flag_actions": _rows(connection, "SELECT * FROM actions WHERE scope=? ORDER BY actor, action_id", f"{service_id}:flag"),
                 "suggestions": _rows(connection, """SELECT * FROM hosted_suggestions
@@ -346,6 +353,20 @@ class ArchiveTransfer:
             self.services._register_roster_name(
                 connection, row["verifier_id"], row["name"], version=row.get("version", 0),
             )
+        # All-service access is a distinct, explicit grant. A scoped transfer
+        # cannot promote an old device. Revocations always win stale replays.
+        grants = payload.get("roster_grants", [])
+        grant_ids = {row["assignment_id"] for row in grants}
+        for row in grants:
+            if row["service_id"] is not None:
+                raise HostedError(422, "A roster grant cannot name a service.")
+            _upsert(connection, "assignments", row, conflict="assignment_id",
+                    updates="revoked_at=COALESCE(revoked_at,excluded.revoked_at)")
+        for row in payload.get("roster_sessions", []):
+            if row["assignment_id"] not in grant_ids:
+                raise HostedError(422, "The verifier device has no roster grant.")
+            _upsert(connection, "verifier_sessions", row, conflict="digest",
+                    updates="revoked_at=COALESCE(revoked_at,excluded.revoked_at)")
         rules = (
             ("readers", "readers", "reader_id",
              """expires_at=CASE WHEN excluded.credential_version>credential_version THEN excluded.expires_at
@@ -377,7 +398,7 @@ class ArchiveTransfer:
         )
         for field, table, key, updates in rules:
             for row in payload[field]:
-                if row.get("service_id", service_id) != service_id:
+                if row.get("service_id", service_id) != service_id or (field == "assignments" and "service_id" not in row):
                     raise HostedError(422, "Archive record belongs to a different service.")
                 _upsert(connection, table, row, conflict=key, updates=updates)
         connection.execute(

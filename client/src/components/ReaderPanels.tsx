@@ -6,9 +6,9 @@ import { actionId, changedWords, flagLanguage, passageTime, readerPost, ReaderRe
 import type { FlagState, Receipt } from '../hooks/useReaderFlags';
 import type { FlagLanguage, Passage, Service } from '../readerProtocol';
 
-export const primaryButton = `min-h-11 rounded-lg bg-[var(--harmoni-primary)] px-4 py-2 text-sm font-semibold text-[var(--harmoni-on-primary)] enabled:hover:brightness-110 disabled:opacity-55 ${focusRing}`;
-export const secondaryButton = `min-h-11 rounded-lg border border-[var(--harmoni-boundary)] px-3 py-2 text-sm font-semibold enabled:hover:bg-[var(--harmoni-surface)] disabled:opacity-55 ${focusRing}`;
-export const readerField = `min-h-11 w-full rounded-lg border border-[var(--harmoni-boundary)] bg-[var(--harmoni-field)] px-3 py-2 text-base ${focusRing}`;
+export const primaryButton = `min-h-11 rounded-lg bg-[var(--harmoni-primary)] px-4 py-2 text-sm font-semibold text-[var(--harmoni-on-primary)] underline-offset-2 enabled:hover:underline disabled:opacity-55 ${focusRing}`;
+export const secondaryButton = `min-h-11 rounded-lg border border-[var(--harmoni-boundary)] bg-[var(--harmoni-surface)] px-3 py-2 text-sm font-semibold enabled:hover:bg-[var(--harmoni-field)] disabled:opacity-55 ${focusRing}`;
+export const readerField = `harmoni-input min-h-11 min-w-0 w-full rounded-lg border border-[var(--harmoni-boundary)] px-3 py-2 text-base ${focusRing}`;
 
 export function ReaderPanel({ id, title, titleAction, children, onClose, modal = false }: {
     id: string;
@@ -31,7 +31,7 @@ export function ReaderPanel({ id, title, titleAction, children, onClose, modal =
             role="dialog"
             aria-modal={modal || undefined}
             aria-labelledby={`${id}-heading`}
-            className="absolute inset-x-2 bottom-2 z-20 mx-auto max-h-[calc(100%-1rem)] max-w-xl overflow-auto overscroll-contain rounded-2xl border border-[var(--harmoni-boundary)] bg-[var(--harmoni-field)] p-4 shadow-xl sm:p-5"
+            className="absolute inset-x-2 bottom-2 z-20 mx-auto max-h-[calc(100%-1rem)] max-w-xl overflow-auto overscroll-contain rounded-2xl border border-[var(--harmoni-boundary)] bg-[var(--harmoni-surface)] p-4 shadow-xl sm:p-5"
             onKeyDown={event => {
                 if (event.key === 'Escape') {
                     event.stopPropagation();
@@ -85,16 +85,16 @@ function PreferenceOptions<T extends string>({ label, options, value, onChange }
     return (
         <fieldset>
             <legend className="mb-1 text-sm font-semibold">{label}</legend>
-            <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,5.25rem),1fr))] gap-1 rounded-xl border border-[var(--harmoni-divider)] p-1">
+            <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,4.65rem),1fr))] gap-1 rounded-xl border border-[var(--harmoni-boundary)] bg-[var(--harmoni-field)] p-1">
                 {options.map(option => (
                     <button
                         key={option.value}
                         type="button"
                         aria-pressed={value === option.value}
                         onClick={() => onChange(option.value)}
-                        className={`flex min-h-11 items-center justify-center gap-1 rounded-lg border-2 border-transparent px-1 text-sm aria-pressed:border-[var(--harmoni-boundary)] aria-pressed:bg-[var(--harmoni-primary)] aria-pressed:font-bold aria-pressed:text-[var(--harmoni-on-primary)] ${focusRing}`}
+                        className={`min-h-11 rounded-lg border-2 border-transparent px-1 text-sm font-medium aria-pressed:bg-[var(--harmoni-primary)] aria-pressed:font-bold aria-pressed:text-[var(--harmoni-on-primary)] forced-colors:aria-pressed:border-[Highlight] forced-colors:aria-pressed:underline ${focusRing}`}
                     >
-                        <span aria-hidden="true" className={value === option.value ? undefined : 'invisible'}>✓</span>{option.label}
+                        {option.label}
                     </button>
                 ))}
             </div>

@@ -111,6 +111,21 @@ describe('service-aware Viewer', () => {
         expect(history.state.harmoniService).toBe(service.service_id);
     });
 
+    it('exposes a selected reading size without a checkmark', async () => {
+        fixture({});
+        render(<Viewer />);
+        expect(await screen.findByRole('button', { name: passage.en })).toBeVisible();
+        fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+        const sizes = screen.getByRole('group', { name: 'Reading size' });
+        expect(sizes).not.toHaveTextContent('✓');
+        const regular = within(sizes).getByRole('button', { name: 'Regular' });
+        const larger = within(sizes).getByRole('button', { name: 'Larger' });
+        expect(regular).toHaveAttribute('aria-pressed', 'true');
+        fireEvent.click(larger);
+        expect(larger).toHaveAttribute('aria-pressed', 'true');
+        expect(regular).toHaveAttribute('aria-pressed', 'false');
+    });
+
     it('retains a KU1 tab while KU2 is available and joins KU2 only on explicit request', async () => {
         const fetcher = fixture({
             getResolution: body => body.join

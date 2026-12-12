@@ -7,6 +7,22 @@ export function verifierDraftKey(assignment: Assignment): string {
     return `harmoni-verifier-draft-v1:${assignment.service.service_id}:${assignment.assignment_id}`;
 }
 
+function draftKeys(assignmentId: string) {
+    try {
+        return Object.keys(sessionStorage).filter(key => key.startsWith('harmoni-verifier-draft-v1:') && key.endsWith(`:${assignmentId}`));
+    } catch { return []; }
+}
+
+export function clearVerifierDrafts(assignmentId: string) {
+    try {
+        for (const key of draftKeys(assignmentId)) sessionStorage.removeItem(key);
+    } catch { /* Storage may be disabled. */ }
+}
+
+export function hasOtherDrafts(assignment: Assignment) {
+    return draftKeys(assignment.assignment_id).some(key => key !== verifierDraftKey(assignment));
+}
+
 function readDrafts(key: string): Record<string, Draft> {
     try {
         const value: unknown = JSON.parse(sessionStorage.getItem(key) ?? '{}');

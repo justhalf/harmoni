@@ -304,7 +304,7 @@ export default function PassageEditor({ serviceId, inline, passage, liveText, dr
         : 'fixed inset-x-0 bottom-[var(--verifier-keyboard,0px)] z-20 max-h-[min(calc(var(--verifier-visible-height,100dvh)*.78),42rem)] rounded-t-xl shadow-xl lg:static lg:max-h-full lg:self-start lg:rounded-lg';
 
     return <aside ref={panel} id="verifier-passage-editor" tabIndex={-1} aria-labelledby={title}
-        className={`flex min-w-0 flex-col border border-[var(--harmoni-boundary)] bg-[var(--harmoni-field)] ${placement}`}>
+        className={`flex min-w-0 flex-col border border-[var(--harmoni-boundary)] bg-[var(--harmoni-surface)] ${placement}`}>
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--harmoni-divider)] px-3">
             <h2 className="font-semibold" id={title}>{titleText} <span className="text-sm font-normal text-[var(--harmoni-secondary)]">· {formatPosition(passage.start_ms)}</span></h2>
             <div className="flex flex-wrap justify-end">

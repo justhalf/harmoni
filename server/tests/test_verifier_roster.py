@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from service_api import make_service_router
-from service_store import SCHEMA, ServiceStore
+from service_store import SCHEMA, DomainError, ServiceStore
 
 
 @pytest.fixture
@@ -125,3 +125,91 @@ def test_private_reveal_requires_admin_and_the_right_service(admin, roster_store
     assert shown.status_code == 200
     assert shown.headers["Cache-Control"] == "no-store"
     assert shown.json()["verification_code"] == issued["verification_code"]
+
+
+def test_invite_once_before_first_service_and_manage_all_devices(admin, roster_store):
+    access = "/api/admin/verifier-access"
+    person = admin.post("/api/admin/verifiers", json={"name": "Maya"}).json()["verifier_id"]
+    invite = {"verifier_id": person, "purpose": "first_access", "action_id": "issue-roster"}
+    issued = admin.post(f"{access}/invitations", json=invite)
+    assert issued.status_code == 201, issued.text
+    code = issued.json()["verification_code"]
+    invite_id = issued.json()["invitation_id"]
+    listing = admin.get(access)
+    assert listing.headers["Cache-Control"] == "no-store"
+    assert code not in listing.text
+    assert [row["verifier_id"] for row in listing.json()["verifiers"]] == [person]
+    assert listing.json()["invitations"][0]["invitation_id"] == invite_id
+    preview = admin.post("/api/verifier/invitations/preview", json={"code": code}).json()
+    assert preview["all_services"] and preview["service"] is None
+    accept = "/api/verifier/invitations/accept"
+    session = admin.post(accept, json={"code": code}).json()
+    assert session["all_services"] and session["service"] is None and session["services"] == []
+    assert admin.post(accept, json={"code": code}).status_code == 404
+    assert not roster_store.verifier_usage(person)["can_archive"]
+
+    ids = [roster_store.prepare_service(name, run_id="run")["service_id"] for name in ("KU1", "KU2")]
+    assert {s["service_id"] for s in admin.get("/api/verifier/session").json()["services"]} == set(ids)
+    for service_id in ids:
+        assert admin.get(f"/api/verifier/services/{service_id}/snapshot").status_code == 200
+    grant = admin.get(access).json()["assignments"][0]
+    path = f"{access}/assignments/{grant['assignment_id']}"
+    device = grant["devices"][0]["session_id"]
+    assert admin.delete(f"{path}/sessions/{device}").status_code == 204
+    assert admin.get("/api/verifier/session").status_code == 401
+    signin = {**invite, "purpose": "device_sign_in", "action_id": "sign-in-again"}
+    new_code = admin.post(f"{access}/invitations", json=signin).json()["verification_code"]
+    assert admin.post(accept, json={"code": new_code}).json()["assignment_id"] == grant["assignment_id"]
+    assert admin.delete(path).status_code == 204
+    assert admin.get("/api/verifier/session").status_code == 401
+    assert roster_store.verifier_usage(person)["can_archive"]
+    assert not roster_store.verifier_usage(person)["can_delete"]
+
+
+def test_legacy_invites_cannot_cross_scope_and_new_grants_cover_existing_services(admin, roster_store):
+    access = "/api/admin/verifier-access"
+    person = roster_store.add_verifier("Maya")["verifier_id"]
+    ku1, ku2 = [roster_store.prepare_service(name, run_id="run")["service_id"] for name in ("KU1", "KU2")]
+    scoped = f"/api/admin/services/{ku1}"
+    original = roster_store.invite(ku1, person)
+    assert admin.post(f"{access}/invitations/{original['invitation_id']}/reveal").status_code == 404
+    assert admin.get(access).json()["legacy_verifier_ids"] == [person]
+    legacy_token, old = roster_store.accept_invitation(original["verification_code"])
+    new = roster_store.invite(None, person)
+    assert admin.post(f"{scoped}/invitations/{new['invitation_id']}/reveal").status_code == 404
+    assert admin.delete(f"{access}/assignments/{old['assignment_id']}").status_code == 404
+    token, grant = roster_store.accept_invitation(new["verification_code"])
+    assert grant["all_services"]
+    assert roster_store.verifier_assignment(token, ku2)["service_id"] == ku2
+    assert roster_store.verifier_assignment(legacy_token, ku1)["service_id"] == ku1
+    assert admin.delete(f"{scoped}/assignments/{grant['assignment_id']}").status_code == 404
+    roster_store.revoke_assignment(None, grant["assignment_id"])
+    assert roster_store.verifier_assignment(legacy_token, ku1)["service_id"] == ku1
+    with pytest.raises(DomainError):
+        roster_store.verifier_assignment(legacy_token, ku2)
+
+
+def test_scope_upgrade_preserves_earlier_assignment_and_its_device(tmp_path):
+    database = tmp_path / "previous.sqlite3"
+    schema = SCHEMA
+    for table_id in ("assignment_id", "invitation_id"):
+        prefix = f"{table_id} TEXT PRIMARY KEY, service_id TEXT"
+        schema = schema.replace(prefix + " REFERENCES", prefix + " NOT NULL REFERENCES")
+    with sqlite3.connect(database) as db:
+        db.executescript(schema)
+        db.execute("INSERT INTO verifiers(verifier_id,name) VALUES ('v','Maya')")
+        db.execute("INSERT INTO service_days(day) VALUES ('2026-12-13')")
+        db.execute("INSERT INTO booth_runs(run_id,day) VALUES ('run','2026-12-13')")
+        db.execute("""INSERT INTO services(service_id,day,run_id,name,state,edition_id,created_at)
+                      VALUES ('ku1','2026-12-13','run','KU1','ended','edition',0)""")
+        db.execute("INSERT INTO assignments VALUES ('past','ku1','v',1,NULL)")
+        db.execute("INSERT INTO verifier_sessions VALUES ('digest','past','session',1,2,NULL)")
+        db.execute("INSERT INTO invitations VALUES ('invite','ku1','v','digest',2,1,NULL)")
+    store = ServiceStore(database, invitation_keys={"test": b"i" * 32}, invitation_key_id="test")
+    code = store.invite(None, "v")["verification_code"]
+    store.accept_invitation(code)
+    with ServiceStore(database).connection() as db:
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+        assert db.execute("SELECT service_id FROM assignments WHERE assignment_id='past'").fetchone()[0] == "ku1"
+        assert db.execute("SELECT service_id FROM invitations WHERE invitation_id='invite'").fetchone()[0] == "ku1"
+        assert db.execute("SELECT assignment_id FROM verifier_sessions WHERE digest='digest'").fetchone()[0] == "past"

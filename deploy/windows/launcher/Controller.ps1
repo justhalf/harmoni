@@ -2,8 +2,9 @@
 param()
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Common.ps1')
+. (Join-Path $PSScriptRoot 'WebUpdates.ps1')
 
-$controllerMutex = [Threading.Mutex]::new($false, $MutexName)
+$controllerMutex = [Threading.Mutex]::new($false, $ControllerMutexName)
 try {
     try { $ownsMutex = $controllerMutex.WaitOne(0) }
     catch [Threading.AbandonedMutexException] { $ownsMutex = $true }
@@ -49,7 +50,7 @@ try {
     function Set-ResourceJournal([string]$State) {
         $backendIdentity = if ($backendProcess -and -not $backendProcess.HasExited) {
             Current-ProcessIdentity $backendProcess.Id
-        }
+        } else { $null }
         Write-JsonFile $JournalPath @{
             run_id = $runId
             state = $State
@@ -94,20 +95,23 @@ try {
 
     function Get-PortOwners {
         $ports = @([int]$profile.backend_port)
+        if (Test-LocalhostPorts) { $ports += @(80,8080,8090) }
         foreach ($role in @('viewer', 'admin', 'verifier')) {
             $ports += [int]$profile.hosts.$role.port
             $ports += [int]$profile.hosts.$role.local_port
         }
-        $owners = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
-            Where-Object { $_.LocalPort -in $ports })
         $listeners = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
-        foreach ($port in @($listeners.Port | Where-Object { $_ -in $ports } | Sort-Object -Unique)) {
+        $busy = @($listeners.Port | Where-Object { $_ -in $ports } | Sort-Object -Unique)
+        if (-not $busy.Count) { return }
+        $owners = @(Get-NetTCPConnection -State Listen -LocalPort $busy -ErrorAction SilentlyContinue)
+        foreach ($port in $busy) {
             $owner = $owners | Where-Object LocalPort -EQ $port | Select-Object -First 1
             [pscustomobject]@{ LocalPort = $port; OwningProcess = $owner.OwningProcess }
         }
     }
 
     function Test-Route([string]$Origin, [string]$Role) {
+        if (-not $runId) { return 'host stopped' }
         try {
             $client = [Net.Http.HttpClient]::new()
             try {
@@ -119,15 +123,21 @@ try {
                     [int]$op.StatusCode -in @(401, 403)) {
                     return 'awaiting verification'
                 }
+                if ([int]$op.StatusCode -eq 502) { return 'origin unavailable (502)' }
+                if ([int]$op.StatusCode -in @(503, 504, 530)) { return "tunnel unavailable ($([int]$op.StatusCode))" }
                 if (-not $op.IsSuccessStatusCode) { return 'unavailable' }
                 $raw = $op.Content.ReadAsStringAsync().GetAwaiter().GetResult()
                 try { $health = $raw | ConvertFrom-Json }
                 catch { return 'awaiting verification' }
                 if ($health.run_id -cne $runId) { return 'different host run' }
+                $release = Read-JsonFile (Join-Path $InstallRoot 'release.json')
+                $webRoot = Get-WebUpdateRoot $release $MachineRoot
+                $before = Get-ActiveWebRelease $release $webRoot
                 $asset = $client.GetStringAsync("$Origin/harmoni-build.json?probe=$probe").GetAwaiter().GetResult() | ConvertFrom-Json
                 if ($asset.role -cne $Role) { return 'incorrect web build' }
-                $release = Read-JsonFile (Join-Path $InstallRoot 'release.json')
-                if ($release -and $release.revision -cne $asset.revision) { return 'different web build version' }
+                # A check can span the switch. Both bundles are still usable.
+                if ($release -and -not (Test-WebBuild $asset $before) -and
+                    -not (Test-WebBuild $asset (Get-ActiveWebRelease $release $webRoot))) { return 'different web build version' }
                 if ($asset.asset -notmatch '^/assets/[A-Za-z0-9._-]+$') { return 'incorrect web asset' }
                 $web = $client.GetAsync("$Origin$($asset.asset)").GetAwaiter().GetResult()
                 if (-not $web.IsSuccessStatusCode -or $web.Content.Headers.ContentType.MediaType -notmatch 'javascript') {
@@ -173,8 +183,9 @@ try {
         finally { $client.Dispose() }
     }
 
-    function Check-Routes([switch]$LocalOnly) {
+    function Check-Routes([switch]$LocalOnly, [switch]$DeferHistory, [switch]$WaitForTunnel) {
         $result = [ordered]@{}
+        $deadline = [DateTime]::UtcNow.AddSeconds(8)
         foreach ($role in @('admin', 'viewer', 'verifier')) {
             $site = $profile.hosts.$role
             $localOrigin = "http://127.0.0.1:$($site.local_port)"
@@ -182,7 +193,17 @@ try {
             $local = Test-Route $localOrigin $role
             if ($role -eq 'admin' -and $local -eq 'ready') { $local = Test-AdminAuthentication $localOrigin }
             $localTime = [DateTime]::UtcNow.ToString('o')
-            $public = if (-not $LocalOnly) { Test-Route $publicOrigin $role }
+            # A running connector service can still be registering its tunnel.
+            # Share one bounded wait across sites. Never repeat a password POST.
+            $public = if (-not $LocalOnly) {
+                    $probe = Test-Route $publicOrigin $role
+                    while ($WaitForTunnel -and $probe -match '^(unavailable|origin unavailable|tunnel unavailable)' -and
+                           [DateTime]::UtcNow -lt $deadline) {
+                        Start-Sleep -Milliseconds 750
+                        $probe = Test-Route $publicOrigin $role
+                    }
+                    $probe
+                }
                 elseif ($routeResults) { $routeResults[$role].public }
                 else { 'not probed' }
             if ($role -eq 'admin') {
@@ -192,23 +213,30 @@ try {
             else { Write-HealthLog "$role local $local, public $public" }
             $publicTime = if (-not $LocalOnly) { [DateTime]::UtcNow.ToString('o') }
                 elseif ($routeResults) { $routeResults[$role].public_checked_at }
+                else { $null }
             $result[$role] = @{
                 local = $local; public = $public
                 local_checked_at = $localTime; public_checked_at = $publicTime
             }
         }
         $script:routeResults = $result
+        if (-not $DeferHistory) { Save-LocalCheck $result }
+        return $result
+    }
+
+    function Save-LocalCheck($Routes, [switch]$Clear) {
         if ($OperatorRoot) {
             $marker = Join-Path $OperatorRoot 'local-check.json'
             try {
-                if (@($result.Values | Where-Object { $_.local -ne 'ready' }).Count) {
+                if ($Clear) {
                     if ([IO.File]::Exists($marker)) { [IO.File]::Delete($marker) }
+                } elseif ($Routes.admin.local -ne 'ready' -or $Routes.viewer.local -ne 'ready' -or $Routes.verifier.local -ne 'ready') {
+                    Write-JsonFile $marker @{ failed_at = [DateTime]::UtcNow.ToString('o') }
                 } else {
                     Write-JsonFile $marker @{ checked_at = [DateTime]::UtcNow.ToString('o') }
                 }
             } catch { Write-HealthLog 'Local check history unavailable' }
         }
-        return $result
     }
 
     function Stop-OwnedService([string]$Name) {
@@ -223,7 +251,7 @@ try {
         $service = Get-Service -Name $profile.connector_service -ErrorAction SilentlyContinue
         try {
             if (-not $service) { throw 'Dedicated connector is missing.' }
-            if ($service.Status -eq 'Stopped') { Start-Service -Name $service.Name }
+            if ($service.Status -eq 'Stopped') { $service.Start() }
             $service.WaitForStatus('Running', [TimeSpan]::FromSeconds(10))
             $script:startError = $null
         } catch {
@@ -240,7 +268,9 @@ try {
 
     function Stop-OwnedRuntime {
         if ($backendProcess -and -not $backendProcess.HasExited) {
-            try { $backendProcess.StandardInput.WriteLine('stop'); $backendProcess.StandardInput.Flush() }
+            # runtime.py treats EOF as a graceful shutdown. Windows PowerShell
+            # 5.1 can prefix the first text command with a UTF-8 byte order mark.
+            try { $backendProcess.StandardInput.Close() }
             catch [IO.IOException] {
                 if (-not $backendProcess.HasExited) { throw 'The runtime has not acknowledged its exit.' }
             }
@@ -276,25 +306,31 @@ try {
         if (-not $ownsCapture) { throw 'Close booth settings or Configure audio input before starting.' }
         try {
             $preferences = Read-JsonFile $PrivateSettings
-            $recordings = Get-RecordingDirectory $profile $preferences
-            Assert-RecordingDirectory $recordings
+            $recordings = $null
+            if (-not $LocalOnly) {
+                $recordings = Get-RecordingDirectory $profile $preferences
+                Assert-RecordingDirectory $recordings
+            }
             $values = @{
                 ADMIN_PASSWORD = Read-ProfilePrivateValue $preferences.admin_password
                 HARMONI_JWT_SECRET = Read-ProfilePrivateValue $preferences.signing_secret
                 SONIOX_API_KEY = Read-ProfilePrivateValue $preferences.soniox_key
-                SONIOX_REGION = $profile.soniox_region
+                SONIOX_REGION = if ($preferences.soniox_region) { $preferences.soniox_region } else { $profile.soniox_region }
                 HARMONI_DATA_DIR = Join-Path $OperatorRoot 'data'
                 HARMONI_RECORDINGS_DIR = $recordings
                 HARMONI_AUDIO_DEVICE = ($preferences.audio_device | ConvertTo-Json -Compress)
                 PYTHONUTF8 = '1'
                 PATH = (Join-Path $InstallRoot 'tools') + ';' + $env:PATH
             }
+            if ($values.SONIOX_REGION -cnotin @('jp','eu','us','in')) {
+                throw 'Open Maintenance > Set access and select the Soniox region for your project key.'
+            }
             if (-not $values.ADMIN_PASSWORD -or -not $values.SONIOX_API_KEY -or
                 ($preferences.signing_secret -and -not $values.HARMONI_JWT_SECRET)) {
                 throw 'Open Maintenance and save the booth access settings for this Windows profile before starting.'
             }
-            if ((Read-BoothAudienceAccess $preferences).state -ne 'ready') {
-                throw 'Open Maintenance, enter a replacement audience passphrase and save the booth settings before starting.'
+            if (-not $LocalOnly -and (Read-BoothAudienceAccess $preferences).state -ne 'ready') {
+                throw 'Open Maintenance > Audience passphrase and save a replacement before starting.'
             }
             if (-not $env:HARMONI_INVITATION_KEYS) {
                 if (-not $preferences.invitation_key) {
@@ -324,10 +360,12 @@ try {
         $script:startError = $null
         $values.HARMONI_RUN_ID = $runId
         $values.HARMONI_LOCAL_TOKEN = $serviceToken
+        $probePath = $null
         try {
             if ($LocalOnly) {
                 # A first-run probe must not reconcile a real service day or contact the archive.
-                $probePath = Join-Path $OperatorRoot ("local-probe-" + $runId)
+                $probeRoot = [IO.Path]::GetFullPath($OperatorRoot).TrimEnd('\')
+                $probePath = Join-Path $probeRoot ("local-probe-" + $runId)
                 $values.HARMONI_DATA_DIR = Join-Path $probePath 'data'
                 $values.HARMONI_RECORDINGS_DIR = Join-Path $probePath 'recordings'
                 $values.HARMONI_ARCHIVE_URL = ''
@@ -348,18 +386,32 @@ try {
             $backendProcess.BeginOutputReadLine()
             $backendProcess.BeginErrorReadLine()
             Set-ResourceJournal 'starting'
-            $deadline = [DateTime]::UtcNow.AddSeconds(18)
+            $deadline = [DateTime]::UtcNow.AddSeconds(30)
             while ([DateTime]::UtcNow -lt $deadline -and -not $backendProcess.HasExited) {
                 if (Read-Status) { break }
                 Start-Sleep -Milliseconds 200
             }
-            if (-not $confirmed) { throw 'The private runtime did not confirm readiness.' }
-            Start-Service -Name $profile.nginx_service
-            (Get-Service -Name $profile.nginx_service).WaitForStatus('Running', [TimeSpan]::FromSeconds(10))
-            $localRoutes = Check-Routes -LocalOnly
-            if (@($localRoutes.Values | Where-Object { $_.local -ne 'ready' }).Count) {
-                throw 'A local web route failed the run identity or build check.'
+            if ($backendProcess.HasExited) { throw 'The local runtime exited during startup. Check Diagnostics > View recent logs.' }
+            if (-not $confirmed) { throw 'The local runtime did not respond within 30 seconds. Retry the local test.' }
+            Write-HealthLog 'Runtime ready. Starting local sites'
+            $webService = Get-Service -Name $profile.nginx_service
+            try {
+                $webService.Start()
+                $webService.WaitForStatus('Running', [TimeSpan]::FromSeconds(10))
+            } finally { $webService.Dispose() }
+            # The service wrapper can report Running before nginx binds its ports.
+            $deadline = [DateTime]::UtcNow.AddSeconds(5)
+            do {
+                $ports = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port
+                if ($profile.hosts.admin.local_port -in $ports -and $profile.hosts.viewer.local_port -in $ports -and
+                    $profile.hosts.verifier.local_port -in $ports) { break }
+                Start-Sleep -Milliseconds 100
+            } while ([DateTime]::UtcNow -lt $deadline)
+            $localRoutes = Check-Routes -LocalOnly -DeferHistory:$LocalOnly
+            $failedSites = foreach ($role in @('Viewer', 'Admin', 'Verifier')) {
+                if ($localRoutes[$role].local -ne 'ready') { "$role - $($localRoutes[$role].local)" }
             }
+            if ($failedSites) { throw "Local sites need attention. $($failedSites -join '. ')." }
             if ($LocalOnly) {
                 Stop-OwnedRuntime
                 Stop-OwnedService $profile.nginx_service
@@ -367,12 +419,14 @@ try {
                 $script:phase = 'stopped'
                 $script:runId = $null
                 $script:confirmed = $null
+                # A temporary run only passes once it has also shut down cleanly.
+                Save-LocalCheck $localRoutes
                 return
             }
             Set-ResourceJournal 'running'
             Start-PublicConnector
             $script:phase = 'running'
-            [void](Check-Routes)
+            [void](Check-Routes -WaitForTunnel:(-not $startError))
         }
         catch {
             $script:startError = $_.Exception.Message
@@ -391,7 +445,11 @@ try {
             throw $script:startError
         } finally {
             if ($LocalOnly -and $probePath -and $phase -eq 'stopped') {
-                Remove-Item -LiteralPath $probePath -Recurse -Force -ErrorAction SilentlyContinue
+                $probe = Get-Item -LiteralPath $probePath -Force -ErrorAction SilentlyContinue
+                if ($probe -and $probe.Parent.FullName -eq $probeRoot -and $probe.Name -cmatch '^local-probe-[a-f0-9]{32}$' -and
+                    -not ($probe.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    Remove-Item -LiteralPath $probe.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                }
                 $script:confirmed = $null
             }
         }
@@ -564,8 +622,18 @@ try {
             completed_command = $completedCommand
             last_command_id = $lastCommandId
             last_command_error = $lastCommandError
-            checking_command_id = if ($unconfirmed) { $lastCommandId }
+            # Windows PowerShell 5.1 serializes an empty pipeline as {}. Send
+            # JSON null explicitly when the panel has no receipt to wait for.
+            checking_command_id = if ($unconfirmed) { $lastCommandId } else { $null }
+            checking_command = if ($unconfirmed) { $unconfirmed.command } else { $null }
         }
+    }
+
+    function Test-IdleController {
+        return $phase -in @('stopped','complete') -and -not $ownsCapture -and
+            -not $unconfirmed -and -not $pendingCommand -and
+            (-not $backendProcess -or $backendProcess.HasExited) -and
+            -not (Test-ProcessIdentity $previous.backend)
     }
 
     Add-Type -AssemblyName System.Net.Http
@@ -600,6 +668,10 @@ try {
                 }
                 $reply.data = switch -Exact ($request.action) {
                     'status' { Get-ControllerStatus }
+                    'retire_if_idle' {
+                        if (-not (Test-IdleController)) { throw 'Finish the current run before updating Harmoni.' }
+                        @{ retiring = $true }
+                    }
                     'focus' {
                         $focusRequest += 1
                         if ($request.payload.start) { $startRequest += 1 }
@@ -607,6 +679,9 @@ try {
                     }
                     'start' { Start-Host; Get-ControllerStatus }
                     'local_routes' {
+                        # An aborted retest must not leave a green check from a prior run.
+                        if ($phase -in @('complete','stopped','running')) { Save-LocalCheck -Clear }
+                        if ($phase -in @('complete','stopped')) { $routeResults = $null }
                         if ($phase -eq 'complete') {
                             # The isolated test must preserve the previous production results.
                             $priorSnapshot = $confirmed
@@ -628,11 +703,17 @@ try {
                         Get-ControllerStatus
                     }
                     'retry_export' { Request-Export $request.payload; Get-ControllerStatus }
-                    'routes' { [void](Check-Routes); Get-ControllerStatus }
+                    'routes' {
+                        if ($phase -ne 'running' -or -not $runId) {
+                            throw 'Start Harmoni to check public sites, or choose Maintenance > Test locally.'
+                        }
+                        [void](Check-Routes)
+                        Get-ControllerStatus
+                    }
                     'retry_connector' {
                         if ($phase -ne 'running' -or -not (Read-Status)) { throw 'Check the current booth run before retrying the public connector.' }
                         Start-PublicConnector
-                        [void](Check-Routes)
+                        [void](Check-Routes -WaitForTunnel:(-not $startError))
                         Get-ControllerStatus
                     }
                     'close_day' { Confirm-Stop $request.payload 'close_day'; Get-ControllerStatus }
@@ -645,10 +726,15 @@ try {
             catch {
                 $reply.ok = $false
                 $reply.message = $_.Exception.Message
+                if ($request.action -eq 'local_routes') {
+                    Save-LocalCheck $null
+                    Write-HealthLog 'Local check failed'
+                }
                 if ($isCommand -and $request.payload.command_id -ceq $lastCommandId) { $lastCommandError = $reply.message }
             }
             $writer.WriteLine(($reply | ConvertTo-Json -Depth 12 -Compress))
             $writer.Flush()
+            if ($request.action -eq 'retire_if_idle' -and $reply.ok -and $reply.data.retiring) { break }
         }
         catch [IO.IOException] { }
         catch [ArgumentException] { }

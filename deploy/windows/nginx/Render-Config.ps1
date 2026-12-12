@@ -2,7 +2,10 @@
 param(
     [Parameter(Mandatory)][string]$InstallRoot,
     [Parameter(Mandatory)][string]$RuntimeRoot,
-    [Parameter(Mandatory)][string]$SiteProfile
+    [Parameter(Mandatory)][string]$SiteProfile,
+    [switch]$LocalhostPorts,
+    [string]$WebRoot,
+    [string]$OutputFile
 )
 $ErrorActionPreference = 'Stop'
 $profile = Get-Content -Raw -Encoding UTF8 -LiteralPath $SiteProfile | ConvertFrom-Json
@@ -13,9 +16,11 @@ function NginxPath([string]$Path) {
 }
 $directory = NginxPath $RuntimeRoot
 $mime = NginxPath (Join-Path $InstallRoot "nginx/mime.types")
+if ($WebRoot) { $web = NginxPath $WebRoot }
 $backend = [int]$profile.backend_port
 if ($backend -lt 1024 -or $backend -gt 65535) { throw 'Invalid private runtime port.' }
 $assignedPorts = @{$backend = $true}
+$aliases = @{ viewer = 80; admin = 8080; verifier = 8090 }
 $originRules = @()
 $schemeRules = @()
 $blocks = foreach ($role in @('viewer', 'admin', 'verifier')) {
@@ -35,6 +40,17 @@ $blocks = foreach ($role in @('viewer', 'admin', 'verifier')) {
     $originRules += ('        "{0}:127.0.0.1" 1;' -f $localPort)
     $originRules += ('        "{0}:localhost" 1;' -f $localPort)
     $schemeRules += ('        {0} https;' -f $publicPort)
+    $extra = ''
+    if ($LocalhostPorts) {
+        # Some existing Cloudflare tunnels target localhost and resolve ::1
+        # first. Use the same public host and role checks on both loopbacks.
+        $aliasPort = $aliases[$role]
+        if ($assignedPorts.ContainsKey($aliasPort)) { throw "Duplicate Cloudflare port $aliasPort." }
+        $assignedPorts[$aliasPort] = $true
+        $originRules += ('        "{0}:{1}" 1;' -f $aliasPort, $hostName)
+        $schemeRules += ('        {0} https;' -f $aliasPort)
+        $extra = ("        listen 127.0.0.1:{0};" + [Environment]::NewLine + "        listen [::1]:{0};") -f $aliasPort
+    }
     $root = NginxPath (Join-Path $InstallRoot "$expectedBuild/dist")
     if (-not (Test-Path -LiteralPath "$root/index.html")) { throw "The installed $role distribution is missing." }
     $roleRoutes = switch ($role) {
@@ -42,11 +58,36 @@ $blocks = foreach ($role in @('viewer', 'admin', 'verifier')) {
         'verifier' { 'location ~ ^/(api/admin|ws/admin)(/|$) { return 404; }' }
         'admin' { '' }
     }
+    # Only page requests and their manifests use the switchable site root.
+    # The same two markers select all three sites. Hashed assets remain
+    # available across changes for already-open tabs and lazy imports.
+    $selection = $pageRoot = $assetLocation = ''
+    $assetFallback = '=404'
+    if ($WebRoot) {
+        $selection = @"
+        set `$harmoni_site "$root";
+        if (-f "$web/a.json" ) { set `$harmoni_site "$web/a/$role"; }
+        if (-f "$web/b.json" ) { set `$harmoni_site "$web/b/$role"; }
+"@
+        $pageRoot = 'root $harmoni_site;'
+        $assetFallback = '@web_assets'
+        $assetLocation = @"
+        location @web_assets {
+            root "$web/files/$role";
+            add_header Cache-Control "public, max-age=31536000, immutable";
+            try_files `$uri =404;
+        }
+"@
+    }
     $directives = @"
         if (`$harmoni_host_ok = 0) { return 421; }
         root "$root";
+$selection
         location = /harmoni-build.json {
+            $pageRoot
             add_header Cache-Control "no-store" always;
+            etag off;
+            if_modified_since off;
             try_files `$uri =404;
         }
         location = /health {
@@ -82,10 +123,14 @@ $blocks = foreach ($role in @('viewer', 'admin', 'verifier')) {
         }
         location /assets/ {
             add_header Cache-Control "public, max-age=31536000, immutable";
-            try_files `$uri =404;
+            try_files `$uri $assetFallback;
         }
+$assetLocation
         location / {
-            add_header Cache-Control "no-store";
+            $pageRoot
+            add_header Cache-Control "no-store" always;
+            etag off;
+            if_modified_since off;
             try_files `$uri `$uri/ /index.html;
         }
 "@
@@ -93,6 +138,7 @@ $blocks = foreach ($role in @('viewer', 'admin', 'verifier')) {
     server {
         listen 127.0.0.1:$publicPort;
         listen 127.0.0.1:$localPort;
+$extra
         server_name $hostName localhost 127.0.0.1;
 $directives
     }
@@ -132,4 +178,5 @@ $($schemeRules -join [Environment]::NewLine)
 $($blocks -join [Environment]::NewLine)
 }
 "@
-[IO.File]::WriteAllText((Join-Path $RuntimeRoot 'nginx.conf'), $config, [Text.UTF8Encoding]::new($false))
+if (-not $OutputFile) { $OutputFile = Join-Path $RuntimeRoot 'nginx.conf' }
+[IO.File]::WriteAllText($OutputFile, $config, [Text.UTF8Encoding]::new($false))

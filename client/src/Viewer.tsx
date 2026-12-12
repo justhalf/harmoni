@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import type { UIEvent } from 'react';
 import LegacyViewer from './App';
 import type { FontSize } from './components/DisplaySettings';
-import { focusRing, HarmoniBrand, Icon } from './components/HarmoniUi';
+import { focusRing, HarmoniBrand, Icon, UpdateNotice } from './components/HarmoniUi';
 import { FlagComposer, FlagReceipt, PassageDetails, PassageText, ReaderPanel, ReaderServices, ReaderSettings, primaryButton, secondaryButton } from './components/ReaderPanels';
 import type { Appearance } from './components/ReaderPanels';
 import TokenPrompt from './components/TokenPrompt';
@@ -494,6 +494,7 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
                         {statusLabel}
                     </span>
                 </div>
+                <UpdateNotice />
             </header>
             <div className="relative min-h-0">
                 {resolution?.phase === 'auth' ? (

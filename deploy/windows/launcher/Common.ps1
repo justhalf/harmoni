@@ -3,14 +3,24 @@ $script:MachineRoot = Join-Path ([Environment]::GetFolderPath('CommonApplication
 $script:OperatorRoot = Join-Path $MachineRoot 'operator'
 $script:ProfilePath = Join-Path $MachineRoot 'site-profile.json'
 $script:PrivateSettings = Join-Path $OperatorRoot 'preferences.json'
-$script:IdentityPath = Join-Path $OperatorRoot 'controller.json'
+$script:LegacyIdentityPath = Join-Path $OperatorRoot 'controller.json'
+$script:IdentityPath = Join-Path $OperatorRoot 'controller-v2.json'
 $script:JournalPath = Join-Path $OperatorRoot 'resources.json'
 $script:HealthLogPath = Join-Path $OperatorRoot 'health.log'
 $script:PowerShellPath = Join-Path $PSHOME 'powershell.exe'
 $script:Sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-$script:PipeName = "GpbbHarmoni-$($Sid.Value)"
-$script:MutexName = "Global\$PipeName"
+# Keep the panel and capture locks shared with older installations. The new
+# controller can retire on update and must never connect to an old script.
+$script:LegacyPipeName = "GpbbHarmoni-$($Sid.Value)"
+$script:MutexName = "Global\$LegacyPipeName"
+$script:PipeName = "$LegacyPipeName-v2"
+$script:ControllerMutexName = "Global\$PipeName"
 $script:PythonPath = Join-Path $InstallRoot 'runtime/python.exe'
+
+function Test-LocalhostPorts {
+    $config = Join-Path $MachineRoot 'nginx/nginx.conf'
+    return [IO.File]::Exists($config) -and [IO.File]::ReadAllText($config).Contains('listen [::1]:80;')
+}
 
 function Read-JsonFile([string]$Path) {
     if (Test-Path -LiteralPath $Path) { Get-Content -Raw -Encoding UTF8 -LiteralPath $Path | ConvertFrom-Json }
@@ -29,7 +39,8 @@ function Current-ProcessIdentity([int]$ProcessId = $PID) {
 }
 
 function Test-ProcessIdentity($Identity) {
-    if ($null -eq $Identity) { return $false }
+    # Old Windows PowerShell journals can contain {} for an absent backend.
+    if (-not $Identity.started -or [int]$Identity.id -le 0) { return $false }
     $current = Current-ProcessIdentity ([int]$Identity.id)
     return $null -ne $current -and $current.started -ceq $Identity.started
 }
@@ -67,12 +78,23 @@ function Start-AudioHelper([string]$Action, $Body = $null) {
     $start.EnvironmentVariables['PYTHONPATH'] = $runtime
     $start.EnvironmentVariables['HARMONI_DATA_DIR'] = Join-Path $OperatorRoot 'data'
     $process = [Diagnostics.Process]::Start($start)
-    if ($null -ne $Body) {
-        $process.StandardInput.WriteLine(($Body | ConvertTo-Json -Depth 5 -Compress))
-        $process.StandardInput.Flush()
+    try {
+        if ($null -ne $Body) {
+            # .NET Framework's StandardInput inherits the console code page.
+            # Send device names and other JSON directly as UTF-8 on every PC.
+            $json = ($Body | ConvertTo-Json -Depth 5 -Compress) + "`n"
+            $bytes = [Text.Encoding]::UTF8.GetBytes($json)
+            $pipe = $process.StandardInput.BaseStream
+            $pipe.Write($bytes, 0, $bytes.Length)
+            $pipe.Flush()
+        }
+        if ($Action -ne 'monitor') { $process.StandardInput.Dispose() }
+        return $process
+    } catch {
+        try { $process.StandardInput.Dispose() }
+        finally { $process.Dispose() }
+        throw
     }
-    if ($Action -ne 'monitor') { $process.StandardInput.Dispose() }
-    return $process
 }
 
 function Invoke-BoothAudiencePassphrase([string]$Action, [string]$Value) {

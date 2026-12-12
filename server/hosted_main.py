@@ -78,6 +78,9 @@ class ArchiveServiceStore(ServiceStore):
                 return {"phase": "pending", "service": None, "services": result["services"], "current_service": None}
         return result
 
+    def _verifier_services(self, db: sqlite3.Connection) -> list[dict[str, Any]]:
+        return [service for service in super()._verifier_services(db) if self._ready(db, service["service_id"])]
+
     def verifier_assignment(
         self, token: str | None, service_id: str | None = None,
         connection: sqlite3.Connection | None = None,
@@ -86,7 +89,7 @@ class ArchiveServiceStore(ServiceStore):
             with self.transaction(write=False) as db:
                 return self.verifier_assignment(token, service_id, db)
         assignment = super().verifier_assignment(token, service_id, connection)
-        if not self._ready(connection, assignment["service_id"]):
+        if assignment["service_id"] and not self._ready(connection, assignment["service_id"]):
             raise DomainError(404, "The service transfer is pending.")
         return assignment
 

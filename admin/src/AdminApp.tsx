@@ -8,6 +8,7 @@ import VerifierAccess from './components/VerifierAccess';
 import { ACTION, FIELD, FOCUS, PANEL, PRIMARY, SINGAPORE, formatSingaporeTime, json, operationId, type Appearance, type RequestAdmin, type Service } from './serviceDesk';
 import { configuredVerifierUrl } from './verifierAccess';
 import brand from '../../shared/brand/assets/harmoni-lockup-night.svg';
+import { refreshCurrentTab, watchWebUpdate } from '../../shared/web-update';
 
 const AUDIENCE_URL = 'https://harmoni-gpbb.justhalf.page';
 const VERIFIER_URL = configuredVerifierUrl(import.meta.env.VITE_HARMONI_VERIFIER_URL) ?? 'https://harmoni-verifier-gpbb.justhalf.page';
@@ -82,32 +83,49 @@ type ConfirmationState = StartReview | { kind: 'end'; command: SessionCommand; n
 
 const isStatus = (value: unknown): value is HostStatus => typeof value === 'object' && value !== null
     && 'run_id' in value && typeof value.run_id === 'string' && 'sequence' in value && typeof value.sequence === 'number';
-const today = () => new Intl.DateTimeFormat('sv-SE', { timeZone: SINGAPORE }).format(new Date());
-const humanDay = (day: string) => new Intl.DateTimeFormat('en-SG', { timeZone: SINGAPORE, dateStyle: 'full' }).format(new Date(`${day}T00:00:00+08:00`));
+const singaporeDay = new Intl.DateTimeFormat('sv-SE', { timeZone: SINGAPORE });
+const serviceDate = new Intl.DateTimeFormat('en-SG', { timeZone: SINGAPORE, day: 'numeric', month: 'short', year: 'numeric' });
+const serviceWeekday = new Intl.DateTimeFormat('en-SG', { timeZone: SINGAPORE, weekday: 'short' });
 function initialDesk(): Desk {
     const desk = new URL(window.location.href).searchParams.get('desk');
     return desk === 'verifiers' || desk === 'audience' || desk === 'rehearsal' ? desk : 'live';
 }
 
-function Masthead() {
+function Masthead({ unsaved = false, busy = false }: { unsaved?: boolean; busy?: boolean }) {
+    const [updated, setUpdated] = useState(false);
+    useEffect(() => watchWebUpdate('admin', setUpdated), []);
     return <header className="bg-harmoni-masthead text-harmoni-on-masthead">
         <div className="mx-auto flex min-h-12 max-w-[90rem] items-center gap-2 px-3 sm:gap-3 sm:px-5 lg:px-6">
             <img src={brand} alt="Harmoni" width="107" height="24" className="h-6 w-auto shrink-0" />
-            <span className="shrink-0 border-l border-current/30 pl-2 text-xs font-semibold sm:pl-3 sm:text-sm">Service desk</span>
+            <span className="border-l border-current/30 pl-2 text-sm font-semibold sm:pl-3 sm:text-base">Admin Dashboard</span>
         </div>
+        {updated && <div className="mx-auto flex max-w-[90rem] items-center gap-3 border-t border-current/20 px-3 text-sm sm:px-5 lg:px-6">
+            <span role="status">Dashboard updated.</span>
+            <button type="button" className="min-h-11 shrink-0 font-semibold underline underline-offset-4 disabled:opacity-60"
+                disabled={busy} onClick={() => refreshCurrentTab(unsaved)}>Refresh now</button>
+            <button type="button" className="min-h-11 shrink-0 font-semibold underline underline-offset-4" onClick={() => setUpdated(false)}>Dismiss</button>
+        </div>}
     </header>;
 }
 
-function WorkspaceButton({ children, current, inSession = false, onClick }: {
-    children: ReactNode; current: boolean; inSession?: boolean; onClick: () => void;
+function WorkspaceButton({ children, current, inSession = false, live = false, onClick }: {
+    children: ReactNode; current: boolean; inSession?: boolean; live?: boolean; onClick: () => void;
 }) {
-    const style = inSession
-        ? 'border-harmoni-border bg-harmoni-primary text-harmoni-on-primary'
-        : current ? 'border-harmoni-border bg-harmoni-surface' : 'border-transparent hover:bg-harmoni-surface';
+    const style = current
+        ? 'border-transparent bg-harmoni-primary text-harmoni-on-primary'
+        : 'border-transparent hover:bg-harmoni-inset';
     return <button type="button" aria-current={current ? 'page' : undefined} data-in-session={inSession}
         className={`${WORKSPACE_ACTION} ${style}`} onClick={onClick}>
-        <span>{current && <span aria-hidden="true">✓ </span>}{children}</span>
-        {inSession && <span className="shrink-0 rounded border border-current px-1.5 py-0.5 text-xs">In session</span>}
+        <span className={live ? 'flex items-center gap-2 text-base font-bold' : ''}>
+            {live && <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" className="size-5 shrink-0">
+                <path d="M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4" />
+            </svg>}
+            {children}
+        </span>
+        <span className="flex shrink-0 items-center gap-2">
+            {inSession && <span className={`rounded-full border border-current px-2 py-0.5 text-xs ${current ? '' : 'text-harmoni-live'}`}>In session</span>}
+            {current && <span aria-hidden="true" className="text-base">✓</span>}
+        </span>
     </button>;
 }
 
@@ -166,7 +184,7 @@ export default function AdminApp() {
     const [reachable, setReachable] = useState<boolean | null>(null);
     const pollNumber = useRef(0);
     const [services, setServices] = useState<Service[]>([]);
-    const [sessionSelection, setSessionSelection] = useState('KU1');
+    const [serviceChoice, setServiceChoice] = useState<{ day: string; name: string }>();
     const [customName, setCustomName] = useState('');
     const [commandPending, setCommandPending] = useState(false);
     const [commandError, setCommandError] = useState('');
@@ -205,6 +223,8 @@ export default function AdminApp() {
         setHealth({});
         setReachable(null);
         setServices([]);
+        setServiceChoice(undefined);
+        setCustomName('');
         setDesk(initialDesk());
         setShowAudio(false);
         setRehearsalActive(false);
@@ -386,6 +406,7 @@ export default function AdminApp() {
 
     useEffect(() => {
         if (!more) return;
+        document.getElementById('admin-menu')?.scrollIntoView?.({ block: 'nearest' });
         const close = (event: PointerEvent) => {
             if (event.target instanceof Node && !morePanel.current?.contains(event.target)) setMore(false);
         };
@@ -419,21 +440,24 @@ export default function AdminApp() {
         };
     }, [signedIn, desk, sample, requestAdmin]);
 
-    useEffect(() => {
-        const day = status?.service?.day ?? today();
-        if (status?.service?.name === 'KU1' && status.service.state === 'ended'
-            && !services.some(service => service.day === day && service.name === 'KU2' && service.state === 'ended')) {
-            setSessionSelection(previous => previous === 'KU1' ? 'KU2' : previous);
-        }
-    }, [status?.service, services]);
-
     const captionState = status?.captions?.caption_state ?? health.caption_state ?? (health.soniox_activated ? health.soniox_connected ? 'live' : 'starting' : 'standby');
     const active = status ? Boolean(status.service?.state === 'live' || status.service?.state === 'ending' || status.captions?.soniox_activated) : Boolean(health.soniox_activated);
     const activeName = status?.service?.name ?? 'Current service';
-    const selectedName = sessionSelection === 'Custom' ? customName.trim() : sessionSelection;
-    const serviceDay = active ? status?.service?.day ?? today() : today();
+    // The booth prepares a service on its current Singapore date. A live
+    // service keeps its original date even if it crosses midnight.
+    const boothDay = singaporeDay.format(status?.observed_at ? status.observed_at * 1000 : Date.now());
+    const serviceDay = active && status?.service?.day ? status.service.day : boothDay;
     const latestServices = services.length ? services : status?.services ?? NO_SERVICE;
-    const preparedService = latestServices.find(service => service.name === selectedName && service.day === serviceDay && service.state === 'prepared');
+    const serviceDateValue = new Date(`${serviceDay}T00:00:00+08:00`);
+    // Suggest KU2 once KU1 finishes today, while respecting a manual choice
+    // across status polls until the service starts or the booth day changes.
+    const suggestKU2 = status?.service?.day === boothDay && status.service.name === 'KU1' && status.service.state === 'ended'
+        && !latestServices.some(service => service.day === boothDay && service.name === 'KU2' && service.state === 'ended');
+    const sessionSelection = serviceChoice?.day === boothDay ? serviceChoice.name : suggestKU2 ? 'KU2' : 'KU1';
+    const selectedName = sessionSelection === 'Custom' ? customName.trim() : sessionSelection;
+    useEffect(() => {
+        if (active) setServiceChoice(undefined);
+    }, [active]);
     const currentDeviceName = input === -1 ? 'Disabled' : sample || devices.find(device => device.index === input)?.name
         || status?.input?.name || (input === 'default' ? 'System default input' : 'Current input (unlisted)');
     const unlisted = typeof input === 'number' && input >= 0 && !devices.some(device => device.index === input);
@@ -444,10 +468,10 @@ export default function AdminApp() {
     };
     const arrived = status?.audio_live ?? (status?.input?.last_frame_at ? (age(status.input.last_frame_at) ?? Infinity) < 5 : health.audio_live ?? false);
     const signal = status?.input?.signal === 'moving' || status?.input?.signal === true;
-    const inputStatus = !reachable ? 'Audio status unavailable' : input === -1 ? 'Input disabled'
+    const inputStatus = reachable === null ? 'Checking audio input…' : !reachable ? 'Audio status unavailable' : input === -1 ? 'Input disabled'
         : signal ? 'Signal moving' : status?.input?.signal === 'quiet' ? 'No signal'
             : status?.input?.signal === 'unavailable' ? 'Input unavailable' : arrived ? 'Audio arriving' : 'No recent audio';
-    const inputColor = !reachable || input === -1 || status?.input?.signal === 'unavailable'
+    const inputColor = reachable === null ? 'text-harmoni-muted' : !reachable || input === -1 || status?.input?.signal === 'unavailable'
         ? 'text-harmoni-fault' : signal ? 'text-harmoni-live' : 'text-harmoni-caution';
     const outcomes = status?.recording_outcomes?.length ? status.recording_outcomes : status?.recording ? [status.recording] : [];
     const recordingName = (record: Recording) => record.service_name ??
@@ -494,7 +518,7 @@ export default function AdminApp() {
 
     const prepare = async (name = selectedName): Promise<Service | null> => {
         if (!name || !reachable) return null;
-        const prior = latestServices.find(service => service.name === name && service.day === today() && service.state === 'prepared');
+        const prior = latestServices.find(service => service.name === name && service.day === serviceDay && service.state === 'prepared');
         if (prior) return prior;
         const response = await requestAdmin('/api/admin/services', json({ name, expected_sequence: status?.sequence }));
         if (!response.ok) throw new Error();
@@ -663,12 +687,14 @@ export default function AdminApp() {
     };
 
     if (!signedIn) return <div className="min-h-[100dvh] bg-harmoni-shell text-harmoni-ivory">
-        <Masthead />
+        <Masthead busy={loginPending} unsaved={Boolean(password)} />
         <main className="mx-auto max-w-md px-4 py-10">
             <form onSubmit={signIn} className={`${PANEL} grid gap-4`}>
-                <h1 className="text-2xl font-bold">Sign in to the service desk</h1>
+                <h1 className="text-2xl font-bold">Sign in to the Admin Dashboard</h1>
                 <label className="grid gap-1 text-sm font-semibold">Admin password<input type="password" autoComplete="current-password" className={FIELD}
-                    value={password} onChange={event => setPassword(event.target.value)} placeholder="Enter Admin Password" required disabled={loginPending} /></label>
+                    value={password} onChange={event => { setPassword(event.target.value); setLoginError(''); }} placeholder="Enter admin password"
+                    aria-describedby="password-help" required disabled={loginPending} /></label>
+                <p id="password-help" className="text-sm text-harmoni-muted">Use the password from <strong>Maintenance → Set access</strong> in the Harmoni Control Panel.</p>
                 {loginError && <p className="text-sm text-harmoni-fault" role="alert">{loginError}</p>}
                 <button type="submit" disabled={loginPending} className={PRIMARY}>{loginPending ? 'Signing in…' : 'Sign in'}</button>
             </form>
@@ -676,31 +702,41 @@ export default function AdminApp() {
     </div>;
 
     return <div className="min-h-[100dvh] bg-harmoni-shell text-harmoni-ivory">
-        <Masthead />
+        <Masthead busy={saving || commandPending} unsaved={passphraseEdit !== null && passphraseEdit !== activePassphrase} />
         <main className="mx-auto max-w-[90rem] space-y-3 px-3 py-3 sm:px-5 lg:px-6">
-            <div className={`${PANEL} flex flex-wrap items-end justify-between gap-2 ${active ? 'active-service-controls' : ''}`}>
-                <div className={`flex min-w-0 gap-2 sm:gap-3 ${active ? 'flex-1 items-center justify-between' : 'flex-wrap items-end'}`}>
+            <div className={`${PANEL} grid grid-cols-[minmax(0,1fr)_auto] items-end gap-2 sm:grid-cols-[minmax(0,1fr)_auto_auto] sm:gap-x-3 ${active ? 'active-service-controls' : ''}`}>
+                <div className="col-span-full flex min-w-0 flex-wrap items-end gap-x-4 gap-y-2 sm:col-span-1">
+                    <div className="grid gap-1 text-xs font-semibold">
+                        <span>Date <span className="font-normal text-harmoni-muted">(SGT)</span></span>
+                        <time dateTime={serviceDay} className={`flex items-center text-base font-bold tabular-nums ${active ? 'min-h-7 sm:min-h-11' : 'min-h-11'}`}>
+                            <span className="mr-1 hidden min-[430px]:inline">{serviceWeekday.format(serviceDateValue)},</span>
+                            {serviceDate.format(serviceDateValue)}
+                        </time>
+                    </div>
                     {!active ? <>
-                        <label className="grid gap-1 text-xs font-semibold">Service<select aria-label="Service" value={sessionSelection} className={FIELD} onChange={event => setSessionSelection(event.target.value)} disabled={commandPending || !reachable}>
+                        <label className="grid min-w-0 flex-[1_1_7rem] gap-1 text-xs font-semibold sm:flex-none">Service<select aria-label="Service" value={sessionSelection} className={`${FIELD} w-full`} onChange={event => setServiceChoice({ day: boothDay, name: event.target.value })} disabled={commandPending || !reachable}>
                             <option value="KU1">KU 1</option><option value="KU2">KU 2</option><option value="Custom">Custom service</option>
                         </select></label>
-                        {sessionSelection === 'Custom' && <label className="grid min-w-0 gap-1 text-xs font-semibold">Service name<input value={customName} className={FIELD} onChange={event => setCustomName(event.target.value)} maxLength={100} disabled={commandPending || !reachable} /></label>}
-                    </> : <div className="min-w-0 py-1">
-                        <h1 title={activeName} className="line-clamp-2 break-words text-lg font-bold sm:text-xl">{activeName}</h1>
+                        {sessionSelection === 'Custom' && <label className="grid min-w-0 flex-[1_1_12rem] gap-1 text-xs font-semibold">Service name<input value={customName} className={FIELD} onChange={event => setCustomName(event.target.value)} maxLength={100} disabled={commandPending || !reachable} /></label>}
+                    </> : <div className="grid min-w-0 flex-1 gap-1 text-xs font-semibold">
+                        Service
+                        <h1 title={activeName} className="flex min-h-7 items-center text-lg font-bold sm:min-h-11 sm:text-xl"><span className="line-clamp-2 break-words [overflow-wrap:anywhere]">{activeName}</span></h1>
                     </div>}
-                    <button type="button" onClick={active ? requestEnd : () => void requestStart()} disabled={!reachable || commandPending || (status?.service?.state === 'ending' && !retryEnd) || (!active && Boolean(startProblem))}
-                        aria-describedby={!active && startProblem ? 'start-problem' : undefined} className={active ? `${ACTION} shrink-0 text-harmoni-fault` : PRIMARY}>
-                        {retryEnd && !commandPending ? 'Retry finalizing' : commandPending || status?.service?.state === 'ending' ? 'Confirming…' : active ? 'End session' : 'Start session'}
-                    </button>
                 </div>
-                <div ref={morePanel} className="relative ml-auto shrink-0" onKeyDown={event => {
+                <button type="button" onClick={active ? requestEnd : () => void requestStart()} disabled={!reachable || commandPending || (status?.service?.state === 'ending' && !retryEnd) || (!active && Boolean(startProblem))}
+                    aria-describedby={!active && startProblem ? 'start-problem' : undefined} className={active ? `${ACTION} text-harmoni-fault` : PRIMARY}>
+                    {retryEnd && !commandPending ? 'Retry finalizing' : commandPending || status?.service?.state === 'ending' ? 'Confirming…' : active ? 'End session' : 'Start session'}
+                </button>
+                <div ref={morePanel} className="relative ml-auto shrink-0" onBlur={event => {
+                    if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) setMore(false);
+                }} onKeyDown={event => {
                     if (event.key === 'Escape' && more) { setMore(false); moreTrigger.current?.focus(); }
                 }}>
                     <button ref={moreTrigger} type="button" className={ACTION} aria-expanded={more} aria-controls={more ? 'admin-menu' : undefined} onClick={() => setMore(!more)}>More</button>
-                    {more && <nav id="admin-menu" aria-label="Admin workspace" className="absolute right-0 top-full z-20 mt-2 grid max-h-[65dvh] w-64 max-w-[calc(100vw_-_2rem)] gap-2 overflow-y-auto rounded-lg border border-harmoni-border bg-harmoni-inset p-2 shadow-lg">
+                    {more && <nav id="admin-menu" aria-label="Admin workspace" className="absolute right-0 top-full z-20 mt-2 grid max-h-[min(65dvh,calc(100dvh_-_11rem))] w-72 max-w-[calc(100vw_-_3rem)] gap-2 overflow-y-auto overscroll-contain rounded-xl border border-harmoni-border bg-harmoni-surface p-2 shadow-lg">
                         <div role="group" aria-label="Service" className="grid gap-1">
                             <p aria-hidden="true" className="px-3 text-xs font-bold text-harmoni-muted">Service</p>
-                            <WorkspaceButton current={desk === 'live'} inSession={active} onClick={() => changeDesk('live')}>Live service</WorkspaceButton>
+                            <WorkspaceButton live current={desk === 'live'} inSession={active} onClick={() => changeDesk('live')}>Live service</WorkspaceButton>
                             <WorkspaceButton current={desk === 'rehearsal'} inSession={rehearsalActive} onClick={() => changeDesk('rehearsal')}>Private rehearsal</WorkspaceButton>
                         </div>
                         <div role="group" aria-label="Dashboards" className="grid gap-1 border-t border-harmoni-divider pt-2">
@@ -709,21 +745,20 @@ export default function AdminApp() {
                             <WorkspaceButton current={desk === 'verifiers'} onClick={() => changeDesk('verifiers')}>Verifiers Dashboard</WorkspaceButton>
                         </div>
                         <div role="group" aria-label="Account" className="border-t border-harmoni-divider pt-2">
-                            <button type="button" className={`${WORKSPACE_ACTION} border-transparent hover:bg-harmoni-surface`} onClick={signOut}>Log out</button>
+                            <button type="button" className={`${WORKSPACE_ACTION} border-transparent hover:bg-harmoni-inset`} onClick={signOut}>Log out</button>
                         </div>
                     </nav>}
                 </div>
-                <div className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                <div className="col-span-full flex w-full flex-wrap items-center gap-x-3 gap-y-1 text-xs">
                     <p role="status" className={`font-semibold ${statusColor}`}><span aria-hidden="true">{captionState === 'live' && reachable && !delayed ? '● ' : reachable === false || delayed ? '! ' : '○ '}</span>{statusLabel}</p>
                     {active && <p className={`font-semibold ${recordingTone(reachable ? record?.state : undefined)}`}>
                         <span aria-hidden="true">{!reachable || !record || record.state === 'pending' ? '○ ' : needsRecovery(record) ? '! ' : '● '}</span>
                         {!reachable ? 'Recording unknown' : record ? recordingLabel(record.state, record.problem) : 'Recording status pending'}
                     </p>}
-                    <p className={`text-harmoni-muted ${active ? 'hidden sm:block' : ''}`}>{humanDay(serviceDay)} · Singapore</p>
                     {!active && startProblem && <p id="start-problem" className="text-harmoni-caution">{startProblem}</p>}
                     {!active && status?.service?.state === 'ended' && <p className="text-harmoni-muted">{status.service.name} ended. Hosting continues. Finish or stop hosting from the booth Control Panel.</p>}
                 </div>
-                {active && <div className="flex w-full flex-wrap items-center gap-2 border-t border-harmoni-divider pt-1 text-xs">
+                {active && <div className="col-span-full flex w-full flex-wrap items-center gap-2 border-t border-harmoni-divider pt-1 text-xs">
                     <div className="min-w-0 flex-1">
                         <p className={`line-clamp-2 break-words font-semibold ${sample ? 'text-harmoni-caution' : inputColor}`}>
                             {sample ? `Test file · ${sample}` : 'Mixer input'} · {inputStatus}
@@ -737,7 +772,7 @@ export default function AdminApp() {
                             if (!showAudio) requestAnimationFrame(() => document.getElementById('audio-details')?.scrollIntoView?.({ block: 'start' }));
                         }}>{showAudio ? 'Hide details' : 'Audio details'}</button>}
                 </div>}
-                {commandError && <p role="alert" className="w-full text-sm text-harmoni-fault">{commandError}</p>}
+                {commandError && <p role="alert" className="col-span-full w-full text-sm text-harmoni-fault">{commandError}</p>}
             </div>
             {faults.length > 0 && <div role="alert" className={`${PANEL} space-y-1 text-sm`}>
                 {faults.map(fault => <p className="break-words" key={fault.service_id}>
@@ -823,8 +858,7 @@ export default function AdminApp() {
                         if (!credential) throw new Error();
                         return credential;
                     }} />}
-                {desk === 'verifiers' && <VerifierAccess selectedServiceId={active ? status?.service?.service_id : preparedService?.service_id}
-                    services={latestServices} verifierOrigin={VERIFIER_URL} request={requestAdmin} prepare={prepare} />}
+                {desk === 'verifiers' && <VerifierAccess verifierOrigin={VERIFIER_URL} request={requestAdmin} />}
                 {desk === 'audience' && <section aria-labelledby="audience-heading" className={`${PANEL} max-w-2xl`}>
                     <h2 id="audience-heading" className="text-xl font-bold">Client Dashboard</h2>
                     <div className="mt-3 flex flex-wrap gap-2">

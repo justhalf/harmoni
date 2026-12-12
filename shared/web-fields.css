@@ -1,0 +1,16 @@
+/* White fields in Day mode. Only editable controls get the lighter Night fill. */
+@layer components {
+    .harmoni-input {
+        @apply bg-white text-[var(--harmoni-text)] shadow-inner placeholder:text-[var(--harmoni-secondary)];
+    }
+
+    :root[data-harmoni-theme="night"] .harmoni-input {
+        @apply bg-[#405b72] text-white placeholder:text-[#d5e4f3];
+    }
+
+    @media (prefers-color-scheme: dark) {
+        :root:not([data-harmoni-theme="day"]):not([data-harmoni-theme="night"]) .harmoni-input {
+            @apply bg-[#405b72] text-white placeholder:text-[#d5e4f3];
+        }
+    }
+}

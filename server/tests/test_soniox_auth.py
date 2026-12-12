@@ -4,6 +4,7 @@ import json
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
+from unittest.mock import Mock
 
 import pytest
 from soniox import AsyncSonioxClient
@@ -18,6 +19,37 @@ import soniox_client
 
 
 TEST_API_KEY = "test-soniox-key"
+
+
+@pytest.mark.parametrize("region, domain", [
+    (None, "jp.soniox.com"), ("jp", "jp.soniox.com"), ("eu", "eu.soniox.com"),
+    ("us", "soniox.com"), ("in", "in.soniox.com"),
+])
+def test_region_uses_paired_soniox_endpoints(
+    monkeypatch: pytest.MonkeyPatch, region: str | None, domain: str,
+) -> None:
+    if region is None:
+        monkeypatch.delenv("SONIOX_REGION", raising=False)
+    else:
+        monkeypatch.setenv("SONIOX_REGION", region)
+    client = Mock()
+    monkeypatch.setattr(soniox_client, "AsyncSonioxClient", client)
+    monkeypatch.setattr(soniox_client, "SONIOX_API_KEY", TEST_API_KEY)
+    soniox_client._make_soniox_client()
+    client.assert_called_once_with(
+        api_key=TEST_API_KEY,
+        api_base_url=f"https://api.{domain}/v1",
+        websocket_base_url=f"wss://stt-rt.{domain}/transcribe-websocket",
+    )
+
+
+def test_unknown_region_fails_before_building_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = Mock()
+    monkeypatch.setattr(soniox_client, "AsyncSonioxClient", client)
+    monkeypatch.setenv("SONIOX_REGION", "jp.example.invalid")
+    with pytest.raises(ValueError, match="region"):
+        soniox_client._make_soniox_client()
+    client.assert_not_called()
 
 
 @asynccontextmanager

@@ -44,6 +44,39 @@ function geometry(pane: HTMLElement) {
 afterEach(() => vi.restoreAllMocks());
 
 describe('caption preview scroll', () => {
+    it('shows a pressed, centered size without checkmarks and closes Options from the keyboard', () => {
+        localStorage.removeItem('adminFontSize');
+        render(<LiveTranscription />);
+        const options = screen.getByRole('button', { name: 'Options' });
+        fireEvent.click(options);
+        const sizes = screen.getByRole('group', { name: 'Text size' });
+        expect(sizes).not.toHaveTextContent('✓');
+        const regular = within(sizes).getByRole('button', { name: /regular/i });
+        expect(regular).toHaveAttribute('aria-pressed', 'true');
+        const large = within(sizes).getByRole('button', { name: /large/i });
+        fireEvent.click(large);
+        expect(large).toHaveAttribute('aria-pressed', 'true');
+        expect(regular).toHaveAttribute('aria-pressed', 'false');
+        expect(localStorage.getItem('adminFontSize')).toBe('large');
+        fireEvent.keyDown(large, { key: 'Escape' });
+        expect(options).toHaveFocus();
+        expect(options).toHaveAttribute('aria-expanded', 'false');
+        localStorage.removeItem('adminFontSize');
+    });
+
+    it('picks up rehearsal text size changes when the live preview returns', () => {
+        const { rerender } = render(<LiveTranscription />);
+        const options = screen.getByRole('button', { name: 'Options' });
+        fireEvent.click(options);
+        rerender(<LiveTranscription visible={false} />);
+        localStorage.setItem('adminFontSize', 'small');
+        rerender(<LiveTranscription />);
+        expect(options).toHaveAttribute('aria-expanded', 'false');
+        fireEvent.click(options);
+        expect(screen.getByRole('button', { name: /small/i })).toHaveAttribute('aria-pressed', 'true');
+        localStorage.removeItem('adminFontSize');
+    });
+
     it.each([60, 2, 1, 0.5])('preserves a 60 px scroll in %s px steps through new captions and corrections', step => {
         const snapshot = (passages: Passage[]) => <LiveTranscription snapshot={{ serviceId: 'KU1', passages }} />;
         const { rerender } = render(snapshot(captions(12)));

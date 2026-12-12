@@ -4,11 +4,20 @@ import asyncio
 import base64
 import json
 import os
+import sys
 from array import array
 from pathlib import Path
-import sys
 from threading import Event, Thread
 from typing import Any
+
+
+def read_request() -> dict[str, Any]:
+    # Windows PowerShell 5.1 can prepend a UTF-8 BOM to redirected stdin.
+    # json.loads detects that marker on bytes but rejects it on decoded text.
+    request = json.loads(sys.stdin.buffer.readline())
+    if not isinstance(request, dict):
+        raise ValueError("Expected a JSON object.")
+    return request
 
 
 def emit(value: Any) -> None:
@@ -43,20 +52,27 @@ def monitor(pyaudio: Any, descriptor: dict[str, Any]) -> None:
     stop = Event()
 
     def watch_stdin() -> None:
-        sys.stdin.readline()
-        stop.set()
+        # A raw read cannot hold Python's buffered stdin lock at shutdown.
+        try:
+            os.read(sys.stdin.fileno(), 1)
+        finally:
+            stop.set()
 
     Thread(target=watch_stdin, daemon=True).start()
     while not stop.is_set():
-        interface = pyaudio.PyAudio()
         try:
-            candidates = match_device(descriptor, devices(interface))
-            if len(candidates) == 1:
-                monitor_frames(interface, candidates[0], pyaudio.paInt16, stop)
-            else:
-                emit({"state": "Disconnected" if not candidates else "Ambiguous input", "level": 0})
-        finally:
-            interface.terminate()
+            interface = pyaudio.PyAudio()
+            try:
+                candidates = match_device(descriptor, devices(interface))
+                if len(candidates) == 1 and not stop.is_set():
+                    monitor_frames(interface, candidates[0], pyaudio.paInt16, stop)
+                elif not stop.is_set():
+                    emit({"state": "Disconnected" if not candidates else "Ambiguous input", "level": 0})
+            finally:
+                interface.terminate()
+        except OSError:
+            # Devices can disappear during enumeration, reading or cleanup.
+            emit({"state": "Disconnected", "level": 0})
         stop.wait(0.8)
 
 
@@ -82,16 +98,14 @@ def monitor_frames(interface: Any, device: dict[str, Any], sample_format: int, s
             samples = array("h", stream.read(size, exception_on_overflow=False))
             peak = max((abs(sample) for sample in samples), default=0)
             emit({"state": "Listening" if peak > 250 else "No signal", "level": round(100 * peak / 32768)})
-    except OSError:
-        emit({"state": "Disconnected", "level": 0})
     finally:
-        stream.stop_stream()
-        stream.close()
+        try:
+            stream.stop_stream()
+        finally:
+            stream.close()
 
 
 async def check_key(key: str, region: str) -> None:
-    import os
-
     os.environ.update(SONIOX_API_KEY=key, SONIOX_REGION=region)
     from soniox_client import _make_soniox_client, _translation_config
 
@@ -106,14 +120,15 @@ async def check_key(key: str, region: str) -> None:
                             emit({"state": "Key or project permission rejected"})
                             return
                         if event.finished:
-                            emit({"state": "Real-time access verified", "verified": True})
+                            emit({"state": "Real-time access verified", "verified": True, "region": region})
                             return
         emit({"state": "Verification stream ended before confirmation"})
     except TimeoutError:
         emit({"state": "Soniox verification timed out"})
     except Exception as error:
-        status = getattr(error, "status_code", None)
-        emit({"state": "Key or project permission rejected" if status in (401, 403) else "Soniox transport or region unavailable"})
+        status = getattr(error, "status_code", None) or getattr(getattr(error, "response", None), "status_code", None)
+        emit({"state": "Key rejected. Check the project region and permissions." if status in (401, 403)
+              else "Soniox is unavailable. Check your connection and project region."})
 
 
 def main(action: str) -> None:
@@ -121,7 +136,7 @@ def main(action: str) -> None:
         from audience_access import AudiencePassphraseUnreadable
         from service_store import DomainError, ServiceStore
 
-        value = base64.b64decode(json.loads(sys.stdin.readline())["value"], validate=True).decode()
+        value = base64.b64decode(read_request()["value"], validate=True).decode()
         store = ServiceStore(Path(os.environ["HARMONI_DATA_DIR"]) / "harmoni.sqlite3")
         try:
             if action != "get-passphrase":
@@ -138,24 +153,33 @@ def main(action: str) -> None:
         import qrcode
         from urllib.parse import urlencode
 
-        payload = json.loads(sys.stdin.readline())
+        payload = read_request()
         qrcode.make("https://wa.me/?" + urlencode({"text": payload["message"]})).save(Path(payload["file"]))
         return
     if action == "check-key":
-        payload = json.loads(sys.stdin.readline())
+        payload = read_request()
         asyncio.run(check_key(payload["key"], payload["region"]))
         return
 
-    import pyaudio
+    try:
+        import pyaudio
 
-    if action == "monitor":
-        monitor(pyaudio, json.loads(sys.stdin.readline()))
-    elif action == "list":
-        audio = pyaudio.PyAudio()
-        try:
-            emit(devices(audio))
-        finally:
-            audio.terminate()
+        if action == "monitor":
+            monitor(pyaudio, read_request())
+        elif action == "list":
+            audio = pyaudio.PyAudio()
+            try:
+                emit(devices(audio))
+            finally:
+                audio.terminate()
+        return
+    except ImportError:
+        emit({"error": "Harmoni could not load its audio component. Repair the installation."})
+    except (KeyError, TypeError, ValueError):
+        emit({"error": "The input selection could not be read. Refresh devices and select the mixer again."})
+    except OSError:
+        emit({"error": "Windows could not list the inputs. Check the audio driver and refresh devices."})
+    raise SystemExit(1)
 
 
 if __name__ == "__main__":

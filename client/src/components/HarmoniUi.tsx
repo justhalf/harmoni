@@ -1,6 +1,18 @@
-import type { ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import brandDay from '../../../shared/brand/assets/harmoni-lockup-day.svg';
 import brandNight from '../../../shared/brand/assets/harmoni-lockup-night.svg';
+import { refreshCurrentTab, watchWebUpdate } from '../../../shared/web-update';
+
+export function UpdateNotice() {
+    const [updated, setUpdated] = useState(false);
+    useEffect(() => watchWebUpdate('viewer', setUpdated), []);
+    if (!updated) return null;
+    return <div className="mx-auto flex w-full max-w-6xl shrink-0 items-center gap-3 border-t border-current/20 text-xs sm:text-sm">
+        <span role="status">Viewer updated.</span>
+        <button type="button" className="min-h-11 shrink-0 font-semibold underline underline-offset-4" onClick={() => refreshCurrentTab()}>Refresh now</button>
+        <button type="button" className="min-h-11 shrink-0 font-semibold underline underline-offset-4" onClick={() => setUpdated(false)}>Dismiss</button>
+    </div>;
+}
 
 const icons = {
     wave: <path d="M3 12h2m2-4v8m5-12v16m5-12v8m2-4h2" />,

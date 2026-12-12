@@ -14,9 +14,11 @@ To send a private report, open a settled passage and select its flag. Turn **ID*
 
 ## Assigned verifier
 
-Open your private link, scan the QR, or enter the manual code on the Verifier page. Check the name, service and service date, then choose **Accept as** with your name and service. The invitation reads **Awaiting invitation acceptance** until you confirm. Accept by the deadline shown in Singapore time.
+Open your private link, scan the QR or enter the manual code on the Verifier page. Check your name and choose **Accept as** before the Singapore time shown. **All services** covers current and future services. An older invitation showing just one service still applies only to that service.
 
-If a link is expired, withdrawn or already used, ask AV for a fresh code. If you already signed in here, choose **Return to my existing session** to reopen that service. An accepted assignment persists after the invitation deadline. If the device sign-in expires or you need to use another device, ask AV for a new sign-in for the same assignment.
+If no service is ready, leave the page open. It checks every ten seconds. When multiple services are available, choose the name and date in the header to switch between them. Check the selected service before editing.
+
+An invitation is valid for 20 minutes and works once. If it has expired, was withdrawn or has already been used, ask AV for a fresh code. If you already signed in here, choose **Return to my existing session**. A device sign-in lasts up to 12 hours. Ask AV for a new sign-in code for another device or after expiry.
 
 1. Select a settled passage to pause following. Play its short source clip when useful. If no audio is available, flag uncertain wording for later.
 2. Change only the incorrect language. Correct *Jangan putus asaa* to *Jangan putus asa* for an Indonesian-only edit. Correct *Lose hope* to *Do not lose hope* for English only. Correct *Filipina / the Philippines* to *Filipi / Philippi* when both are wrong.

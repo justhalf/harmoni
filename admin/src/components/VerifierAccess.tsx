@@ -1,18 +1,15 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import Confirmation from './Confirmation';
 import VerifierHandoff from './VerifierHandoff';
-import { ACTION, FIELD, FOCUS, PANEL, PRIMARY, formatSingaporeTime, json, operationId, type RequestAdmin, type Service } from '../serviceDesk';
+import { ACTION, FIELD, FOCUS, PANEL, PRIMARY, formatSingaporeTime, json, operationId, type RequestAdmin } from '../serviceDesk';
 import {
-    adminResult, configuredVerifierUrl, groupAccess, inviteLink, rosterPath, serviceAccessPath, serviceLabel, verifierPath,
+    adminResult, configuredVerifierUrl, groupAccess, inviteLink, rosterPath, serviceAccessPath, verifierPath,
     type AccessRecords, type Handoff, type Invitation, type InvitePurpose, type PersonAccess, type Verifier, type VerifierUsage,
 } from '../verifierAccess';
 
 interface VerifierAccessProps {
-    services: Service[];
-    selectedServiceId?: string;
     verifierOrigin: string;
     request: RequestAdmin;
-    prepare: (name?: string) => Promise<Service | null>;
 }
 interface PendingAction {
     label: string;
@@ -20,152 +17,101 @@ interface PendingAction {
     run: () => Promise<void>;
 }
 interface Snapshot {
-    path: string;
     data: AccessRecords;
     observedAt: number;
 }
 const buttonRow = 'flex flex-wrap items-center gap-2';
-const rowStyle = 'min-w-0 space-y-2 rounded-lg border border-harmoni-border p-3';
+const path = '/api/admin/verifier-access';
+const invitationsPath = path + '/invitations';
+const states = {
+    eligible: 'No access', pending: 'Invited', active: 'Signed in', offline: 'Signed out',
+    legacy: 'Earlier access', conflict: 'Name conflict', archived: 'Archived',
+};
+const roleStatus = (row: PersonAccess, now: number, legacy: boolean): keyof typeof states => {
+    if (row.person.archived_at) return 'archived';
+    if (row.person.name_conflict) return 'conflict';
+    if (row.pending) return 'pending';
+    if (row.assignment) return row.assignment.devices?.some(d => !d.revoked_at && d.expires_at > now) ? 'active' : 'offline';
+    return legacy ? 'legacy' : 'eligible';
+};
 const inviteState = {
     expired: 'Invitation expired', withdrawn: 'Invitation withdrawn', replaced: 'Invitation replaced',
     closed: 'Invitation closed', accepted: 'Invitation accepted', pending: 'Awaiting invitation acceptance',
 };
 const errorMessage = (value: unknown) => value instanceof Error ? value.message : 'The request could not be confirmed.';
 
-export default function VerifierAccess({ services, selectedServiceId, verifierOrigin, request, prepare }: VerifierAccessProps) {
-    const [selectedService, setSelectedService] = useState(() => new URL(window.location.href).searchParams.get('verifier_service'));
-    const selection = selectedService ?? selectedServiceId;
-    const listedService = services.find(item => item.service_id === selection);
-    const [extraService, setExtraService] = useState<Service>();
-    const [serviceError, setServiceError] = useState<string>();
-    const service = listedService ?? (extraService?.service_id === selection ? extraService : undefined);
-    const serviceOptions = service && !listedService ? [...services, service] : services;
-    const missingService = selection && !service ? selection : '';
-    const serviceId = service?.service_id ?? '';
-    const path = serviceId ? serviceAccessPath(serviceId) : '';
-    const invitationsPath = `${path}/invitations`;
+export default function VerifierAccess({ verifierOrigin, request }: VerifierAccessProps) {
+    const [adding, setAdding] = useState(false);
+    const [filter, setFilter] = useState('');
     const [verifiers, setVerifiers] = useState<Verifier[]>([]);
-    const [rosterError, setRosterError] = useState('');
-    const [selectedVerifier, setSelectedVerifier] = useState('');
     const [search, setSearch] = useState('');
     const [verifierName, setVerifierName] = useState('');
-    const [prepareType, setPrepareType] = useState('KU1');
-    const [customName, setCustomName] = useState('');
     const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
     const [fetchError, setFetchError] = useState('');
     const [tick, setTick] = useState(() => performance.now());
     const [error, setError] = useState('');
-    const [notice, setNotice] = useState<{ text: string; historyId?: string }>();
-    const [pane, setPane] = useState<'current' | 'history' | 'roster'>('current');
+    const [notice, setNotice] = useState('');
     const [busy, setBusy] = useState(false);
-    const [handoff, setHandoff] = useState<{ path: string; data: Handoff }>();
+    const [handoff, setHandoff] = useState<Handoff>();
     const [handoffNotice, setHandoffNotice] = useState('');
     const [confirm, setConfirm] = useState<PendingAction | null>(null);
+    const [legacy, setLegacy] = useState<{ serviceId: string; data: AccessRecords }>();
     const [usage, setUsage] = useState<VerifierUsage>();
     const [rename, setRename] = useState('');
     const panel = useRef<HTMLDivElement>(null);
     const invocation = useRef<{ element: HTMLElement | null; verifierId: string } | null>(null);
     const shareAttempt = useRef(0);
     const loadSequence = useRef(0);
-    const loadInFlight = useRef<{ path: string; id: number } | null>(null);
+    const loadInFlight = useRef<number | null>(null);
     const writeLock = useRef(false);
     const operationIds = useRef(new Map<string, string>());
-    const currentPath = useRef(path);
+    const mounted = useRef(false);
     const requestRef = useRef(request);
     requestRef.current = request;
 
-    const data = snapshot?.path === path ? snapshot.data : null;
+    const data = snapshot?.data;
     const now = data && snapshot ? data.server_time + Math.max(0, tick - snapshot.observedAt) / 1000 : Date.now() / 1000;
     const origin = configuredVerifierUrl(data?.verifier_base_url) ?? verifierOrigin;
-    const authorityPending = data?.authority_pending || data?.authority === 'transfer_pending';
-    const authorityUnavailable = data?.authority_unavailable || data?.authority === 'archive_unavailable';
-    const authorityBlocked = authorityPending || authorityUnavailable;
-    const people = data ? groupAccess(data, now) : [];
-    const handoffRow = handoff ? people.find(row => row.person.verifier_id === handoff.data.verifier_id) : undefined;
-    const isSamePending = handoffRow?.pending?.invitation_id === handoff?.data.invitation_id;
-    const visibleHandoff = !fetchError && !authorityBlocked && handoff?.path === path && isSamePending
-        && handoffRow?.pending?.revealable
-        ? handoff.data : undefined;
+    const people = data ? groupAccess(data, now, verifiers) : [];
+    const handoffRow = handoff ? people.find(row => row.person.verifier_id === handoff.verifier_id) : undefined;
+    const isSamePending = handoffRow?.pending?.invitation_id === handoff?.invitation_id;
+    const visibleHandoff = !fetchError && isSamePending && handoffRow?.pending?.revealable ? handoff : undefined;
 
-    const changeService = (id: string) => {
-        setSelectedService(id);
-        setPane('current');
-        setUsage(undefined);
-        setConfirm(null);
-        setHandoff(undefined);
-        setError('');
-        setNotice(undefined);
-        setServiceError(undefined);
-    };
-
-    useEffect(() => {
-        if (!missingService) return;
-        let active = true;
-        void adminResult<Service>(requestRef.current, serviceAccessPath(missingService)).then(result => {
-            if (active) {
-                setExtraService(result);
-                setServiceError(undefined);
-            }
-        }).catch(() => {
-            if (active) setServiceError(missingService);
-        });
-        return () => { active = false; };
-    }, [missingService]);
-
-    useEffect(() => {
-        const id = selectedService ?? serviceId;
-        if (!id && selectedService !== '') return;
-        const url = new URL(window.location.href);
-        if (id) url.searchParams.set('verifier_service', id);
-        else url.searchParams.delete('verifier_service');
-        window.history.replaceState(window.history.state, '', url);
-    }, [selectedService, serviceId]);
-
+    const invalidateShare = useCallback(() => { shareAttempt.current++; }, []);
     useLayoutEffect(() => {
-        currentPath.current = path;
-        return () => { currentPath.current = ''; };
-    }, [path]);
+        mounted.current = true;
+        return () => { mounted.current = false; invalidateShare(); };
+    }, [invalidateShare]);
 
-    const loadRoster = useCallback(async () => {
-        try {
-            const result = await adminResult<{ verifiers: Verifier[] }>(requestRef.current, rosterPath);
-            setVerifiers(result.verifiers);
-            setRosterError('');
-        } catch {
-            setRosterError('The verifier roster could not be loaded.');
-        }
-    }, []);
-    useEffect(() => { void loadRoster(); }, [loadRoster]);
-
-    const loadAccess = useCallback(async (scope: string, background = false) => {
-        if (background && loadInFlight.current?.path === scope) return;
+    const loadAccess = useCallback(async (background = false) => {
+        if (background && loadInFlight.current) return;
         const id = ++loadSequence.current;
-        loadInFlight.current = { id, path: scope };
+        loadInFlight.current = id;
         try {
-            const result = await adminResult<AccessRecords>(requestRef.current, `${scope}/invitations`);
-            if (id !== loadSequence.current || currentPath.current !== scope) return;
+            const result = await adminResult<AccessRecords & { verifiers: Verifier[] }>(requestRef.current, path);
+            if (id !== loadSequence.current || !mounted.current) return;
+            setVerifiers(result.verifiers);
             const observedAt = performance.now();
-            setSnapshot({ path: scope, data: result, observedAt });
+            setSnapshot({ data: result, observedAt });
             setTick(observedAt);
             setFetchError('');
             return result;
         } catch {
-            if (id !== loadSequence.current || currentPath.current !== scope) return;
+            if (id !== loadSequence.current || !mounted.current) return;
             setFetchError('Verifier access could not be refreshed. Check the connection and try again.');
         } finally {
-            if (loadInFlight.current?.id === id) loadInFlight.current = null;
+            if (loadInFlight.current === id) loadInFlight.current = null;
         }
     }, []);
 
     useEffect(() => {
-        if (!path) return;
-        void loadAccess(path);
-        const timer = window.setInterval(() => void loadAccess(path, true), 5000);
+        void loadAccess();
+        const timer = window.setInterval(() => void loadAccess(true), 5000);
         const clock = window.setInterval(() => setTick(performance.now()), 1000);
         const refresh = () => {
             if (document.visibilityState === 'visible') {
                 setTick(performance.now());
-                void loadAccess(path, true);
+                void loadAccess(true);
             } else {
                 setHandoff(undefined);
             }
@@ -178,58 +124,54 @@ export default function VerifierAccess({ services, selectedServiceId, verifierOr
             window.removeEventListener('focus', refresh);
             document.removeEventListener('visibilitychange', refresh);
         };
-    }, [loadAccess, path]);
+    }, [loadAccess]);
 
     const focusRow = useCallback((id: string) => {
         requestAnimationFrame(() => {
             (document.getElementById(`verifier-row-${id}`) ?? panel.current)?.focus();
         });
     }, []);
-    const closeHandoff = useCallback((resolved?: { next: 'history' | 'current'; text: string }) => {
-        shareAttempt.current++;
+    const closeHandoff = useCallback((resolved?: string) => {
+        invalidateShare();
         const origin = invocation.current;
         setHandoff(undefined);
         setHandoffNotice('');
         if (!origin) return;
         invocation.current = null;
         if (resolved) {
-            setPane(resolved.next);
             focusRow(origin.verifierId);
-            setNotice({ text: resolved.text, historyId: resolved.next === 'history' ? origin.verifierId : undefined });
+            setNotice(resolved);
         } else {
             requestAnimationFrame(() => {
                 if (origin.element?.isConnected && !origin.element.hasAttribute('disabled')) origin.element.focus();
                 else focusRow(origin.verifierId);
             });
         }
-    }, [focusRow]);
+    }, [focusRow, invalidateShare]);
 
     useEffect(() => {
         if (handoff && !visibleHandoff) {
-            if (handoff.path !== path || fetchError || authorityBlocked) {
+            if (fetchError) {
                 closeHandoff();
                 return;
             }
-            const accepted = data?.invitations.some(invite => invite.invitation_id === handoff.data.invitation_id && invite.state === 'accepted');
-            closeHandoff({
-                next: handoffRow?.assignment || handoffRow?.pending ? 'current' : 'history',
-                text: accepted ? `${handoff.data.name} accepted the invitation.` : isSamePending
-                    ? 'The original invitation can no longer be displayed.' : 'The displayed invitation is no longer pending.',
-            });
+            const accepted = data?.invitations.some(invite => invite.invitation_id === handoff.invitation_id && invite.state === 'accepted');
+            closeHandoff(accepted ? `${handoff.name} accepted the invitation.` : isSamePending
+                ? 'The original invitation can no longer be displayed.' : 'The displayed invitation is no longer pending.');
         }
-    }, [authorityBlocked, closeHandoff, data, fetchError, handoff, handoffRow, isSamePending, path, visibleHandoff]);
+    }, [closeHandoff, data, fetchError, handoff, isSamePending, visibleHandoff]);
 
     const write = async (run: () => Promise<void>) => {
         if (writeLock.current) return;
         writeLock.current = true;
         setBusy(true);
         setError('');
-        setNotice(undefined);
+        setNotice('');
         try {
             await run();
         } catch (cause) {
-            const reconciled = path ? await loadAccess(path) : undefined;
-            setError(`${errorMessage(cause)}${path && !reconciled ? ' Reopen this service to confirm its latest state.' : ''}`);
+            const reconciled = await loadAccess();
+            setError(`${errorMessage(cause)}${!reconciled ? ' Reload the verifier list to confirm its latest state.' : ''}`);
         } finally {
             writeLock.current = false;
             setBusy(false);
@@ -243,6 +185,7 @@ export default function VerifierAccess({ services, selectedServiceId, verifierOr
     const openUsage = async (id: string) => {
         const result = await adminResult<VerifierUsage>(request, `${verifierPath(id)}/usage`);
         setUsage(result);
+        setLegacy(undefined);
         setRename(result.name);
         requestAnimationFrame(() => document.getElementById('verifier-roster-inspection')?.focus());
     };
@@ -253,25 +196,28 @@ export default function VerifierAccess({ services, selectedServiceId, verifierOr
         void write(async () => {
             const person = await adminResult<Verifier & { created: boolean }>(request, rosterPath, json({ name: verifierName }));
             updatePerson(person);
+            await loadAccess();
             setVerifierName('');
             setSearch('');
+            setFilter('');
+            setAdding(false);
             if (person.archived_at || person.name_conflict) {
-                setPane('roster');
                 await openUsage(person.verifier_id);
             } else {
-                setSelectedVerifier(person.verifier_id);
+                setUsage(undefined);
+                focusRow(person.verifier_id);
             }
-            setNotice({ text: person.created ? `${person.name} added to the roster.`
+            setNotice(person.created ? `${person.name} added to the roster.`
                 : person.archived_at ? `${person.name} is archived. Restore this verifier to invite them again.`
-                : `${person.name} is already on the roster.` });
+                : `${person.name} is already on the roster.`);
         });
     };
 
     const reveal = (id: string) => adminResult<Handoff>(request, `${invitationsPath}/${encodeURIComponent(id)}/reveal`, { method: 'POST' });
     const openHandoff = (record: Handoff) => {
-        if (currentPath.current !== path || !record.verification_code) return;
+        if (!mounted.current || !record.verification_code) return;
         setHandoffNotice('');
-        setHandoff({ path, data: record });
+        setHandoff(record);
     };
     const rememberedId = (key: string) => {
         const id = operationIds.current.get(key) ?? operationId();
@@ -279,14 +225,14 @@ export default function VerifierAccess({ services, selectedServiceId, verifierOr
         return id;
     };
     const issue = (id: string, purpose: InvitePurpose = 'first_access') => {
-        if (!path || !id) return;
+        if (!id) return;
         const old = people.find(row => row.person.verifier_id === id)?.pending;
         invocation.current = { element: document.activeElement as HTMLElement | null, verifierId: id };
         void write(async () => {
             if (old) {
                 if (old.revealable) openHandoff(await reveal(old.invitation_id));
                 else {
-                    setNotice({ text: 'An earlier invitation is still pending. Use Replace invitation for a shareable link.' });
+                    setNotice('An earlier invitation is still pending. Use Replace invitation for a shareable link.');
                     focusRow(id);
                 }
                 return;
@@ -295,16 +241,15 @@ export default function VerifierAccess({ services, selectedServiceId, verifierOr
             const issued = await adminResult<Omit<Invitation, 'state'> & { verification_code?: string; state: Invitation['state'] | 'assigned' }>(
                 request, invitationsPath, json({ verifier_id: id, purpose, action_id: rememberedId(key) }));
             operationIds.current.delete(key);
-            await loadAccess(path);
-            if (currentPath.current !== path) return;
-            setPane('current');
+            await loadAccess();
+            if (!mounted.current) return;
             if (issued.verification_code) openHandoff(issued as Handoff);
             else if (issued.invitation_id && issued.revealable) openHandoff(await reveal(issued.invitation_id));
             else if (issued.state === 'assigned') {
                 const name = verifiers.find(person => person.verifier_id === id)?.name ?? 'This verifier';
-                setNotice({ text: `${name} is already assigned to this service.` });
+                setNotice(`${name} already has access to all services.`);
             }
-            else setNotice({ text: 'This invitation is no longer current or was issued by an earlier version.' });
+            else setNotice('This invitation is no longer current or was issued by an earlier version.');
         });
     };
 
@@ -320,7 +265,7 @@ export default function VerifierAccess({ services, selectedServiceId, verifierOr
         void (async () => {
             try {
                 const fresh = await reveal(invite.invitation_id);
-                if (attempt !== shareAttempt.current || currentPath.current !== path) return;
+                if (attempt !== shareAttempt.current || !mounted.current) return;
                 if (!field) {
                     openHandoff(fresh);
                     return;
@@ -329,19 +274,19 @@ export default function VerifierAccess({ services, selectedServiceId, verifierOr
                 try {
                     await navigator.clipboard.writeText(field === 'link'
                         ? inviteLink(origin, fresh.verification_code) : fresh.verification_code);
-                    if (attempt !== shareAttempt.current || currentPath.current !== path) return;
+                    if (attempt !== shareAttempt.current || !mounted.current) return;
                     setHandoffNotice(`${name} copied.`);
-                    setNotice({ text: `${name} copied.` });
+                    setNotice(`${name} copied.`);
                 } catch {
-                    if (attempt !== shareAttempt.current || currentPath.current !== path) return;
+                    if (attempt !== shareAttempt.current || !mounted.current) return;
                     openHandoff(fresh);
                     setHandoffNotice(`${name} could not be copied. Select it to copy manually.`);
                 }
             } catch (cause) {
-                if (attempt !== shareAttempt.current || currentPath.current !== path) return;
+                if (attempt !== shareAttempt.current || !mounted.current) return;
                 setHandoff(undefined);
                 setError(errorMessage(cause));
-                await loadAccess(path);
+                await loadAccess();
                 invocation.current = null;
                 focusRow(invite.verifier_id);
             } finally {
@@ -363,9 +308,8 @@ export default function VerifierAccess({ services, selectedServiceId, verifierOr
                 const replacement = await adminResult<Invitation>(request, key,
                     json({ action_id: rememberedId(key), expected_version: invite.version, all_pending: all }));
                 operationIds.current.delete(key);
-                await loadAccess(path);
-                if (currentPath.current !== path) return;
-                setPane('current');
+                await loadAccess();
+                if (!mounted.current) return;
                 openHandoff(await reveal(replacement.invitation_id));
             },
         });
@@ -379,8 +323,9 @@ export default function VerifierAccess({ services, selectedServiceId, verifierOr
             description: `${invite.name} will lose access to ${all ? `all ${invite.pending_count} pending codes, links and QR codes` : 'this invitation’s code, link and QR'}.`,
             run: async () => {
                 await adminResult<void>(request, `${invitationsPath}/${invite.invitation_id}?expected_version=${invite.version}&all_pending=${all}`, { method: 'DELETE' });
-                setNotice({ text: `${label === 'Withdraw invitation' ? 'Invitation withdrawn' : 'Invitations withdrawn'} for ${invite.name}.`, historyId: invite.verifier_id });
-                await loadAccess(path);
+                setNotice(`${label === 'Withdraw invitation' ? 'Invitation withdrawn' : 'Invitations withdrawn'} for ${invite.name}.`);
+                await loadAccess();
+                await openUsage(invite.verifier_id);
             },
         });
     };
@@ -389,15 +334,14 @@ export default function VerifierAccess({ services, selectedServiceId, verifierOr
         const label = action === 'delete' ? 'Delete verifier' : action === 'archive' ? 'Archive verifier' : 'Restore verifier';
         const description = action === 'delete'
             ? `${person.name} will be permanently removed from the roster and the obsolete invitation records for all services.`
-            : action === 'archive' ? `${person.name} will be removed from the invite picker. Assignments and correction history will retain their attribution.`
-                : `${person.name} will be selectable in the roster again. A new invitation is required for service access.`;
+            : action === 'archive' ? `${person.name} will be archived. Past corrections will still show their name.`
+                : `${person.name} will appear on the active roster again. To grant access, send a new invitation.`;
         setConfirm({
             label, description, run: async () => {
                 const url = verifierPath(person.verifier_id);
                 if (action === 'delete') {
                     await adminResult<void>(request, `${url}?expected_version=${person.version}`, { method: 'DELETE' });
                     setVerifiers(previous => previous.filter(item => item.verifier_id !== person.verifier_id));
-                    if (selectedVerifier === person.verifier_id) setSelectedVerifier('');
                     setUsage(undefined);
                 } else {
                     const result = await adminResult<Verifier>(request, url,
@@ -405,266 +349,227 @@ export default function VerifierAccess({ services, selectedServiceId, verifierOr
                     updatePerson(result);
                     setUsage(undefined);
                 }
-                setNotice({ text: `${person.name} ${action === 'delete' ? 'deleted' : action === 'archive' ? 'archived' : 'restored'}.` });
-                if (path) await loadAccess(path);
-                requestAnimationFrame(() => (document.getElementById(`verifier-roster-${person.verifier_id}`) ?? panel.current)?.focus());
+                setNotice(`${person.name} ${action === 'delete' ? 'deleted' : action === 'archive' ? 'archived' : 'restored'}.`);
+                await loadAccess();
+                requestAnimationFrame(() => (document.getElementById(`verifier-row-${person.verifier_id}`) ?? panel.current)?.focus());
             },
         });
     };
 
-    const canManageService = Boolean(data && !fetchError && !authorityUnavailable);
-    const canIssue = canManageService && !authorityBlocked && data?.issuing_available !== false;
-    const canInvite = canIssue && Boolean(data?.can_invite);
-    const choices = verifiers.filter(person => !person.archived_at && !person.name_conflict &&
-        (person.verifier_id === selectedVerifier || person.name.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())));
-    const selectedRow = people.find(row => row.person.verifier_id === selectedVerifier);
-    const current = people.filter(row => row.pending || row.assignment);
-    const history = people.filter(row => !data?.dismissed_verifier_ids.includes(row.person.verifier_id)
-        && (row.earlierInvites.length || row.earlierAssignments.length));
-    const actionDisabled = busy || !canManageService;
+    const blocked = busy || !data || Boolean(fetchError);
+    const canIssue = !blocked && data?.issuing_available !== false && data?.can_invite;
+    const isLegacy = (person: Verifier) => Boolean(data?.legacy_verifier_ids?.includes(person.verifier_id));
+    const status = (row: PersonAccess) => roleStatus(row, now, isLegacy(row.person));
+    const filtered = people.filter(row => (!filter || status(row) === filter)
+        && row.person.name.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()));
+    const addButton = <button type="button" aria-expanded={adding} disabled={blocked} className={people.length ? ACTION : PRIMARY}
+        onClick={() => { setAdding(true); setUsage(undefined); requestAnimationFrame(() => document.getElementById('new-verifier')?.focus()); }}>
+        <span className="mr-1 text-lg" aria-hidden="true">+</span>Add verifier
+    </button>;
 
-    const invitationControls = (invite: Invitation, forDevice = false) => <div className={forDevice ? 'space-y-2 border-t border-harmoni-divider pt-3' : 'space-y-2'}>
-        <p className="text-sm font-semibold">{forDevice ? 'Device invitation awaiting acceptance' : 'Awaiting invitation acceptance'}</p>
-        <p className="text-sm">Accept invitation by <strong>{formatSingaporeTime(invite.expires_at)}</strong></p>
-        {!invite.revealable && <p className="text-sm text-harmoni-muted">{invite.legacy
-            ? `Issued by an earlier version.${invite.pending_count > 1 ? ` ${invite.pending_count} links are still pending.` : ''} Replace to get a shareable link.`
-            : 'Original invite cannot be displayed.'}</p>}
-        <div className={buttonRow}>
-            {invite.revealable && <>
-                <button type="button" className={ACTION} disabled={actionDisabled || authorityBlocked} onClick={() => { invocation.current = null; share(invite); }}>View invitation</button>
-                <button type="button" className={PRIMARY} disabled={actionDisabled || authorityBlocked} onClick={() => { invocation.current = null; share(invite, 'link'); }}>Copy link</button>
-            </>}
-            <details className="min-w-0">
-                <summary className={`${ACTION} cursor-pointer`} aria-label={`More invitation actions for ${invite.name}`}>More ▾</summary>
-                <div className="mt-2 flex flex-wrap gap-2">
-                    <button type="button" className={ACTION} disabled={actionDisabled || !canIssue} onClick={() => replaceInvite(invite)}>
-                        {invite.pending_count > 1 ? 'Replace all invitations' : 'Replace invitation'}
-                    </button>
-                    <button type="button" className={`${ACTION} text-harmoni-fault`} disabled={actionDisabled} onClick={() => withdrawInvite(invite)}>
-                        {invite.pending_count > 1 ? 'Withdraw all invitations' : 'Withdraw invitation'}
-                    </button>
-                </div>
-            </details>
-        </div>
-    </div>;
-
-    const currentRow = (row: PersonAccess) => {
-        const item = row.assignment;
-        const devices = item?.devices ?? [];
-        const activeDevices = devices.filter(device => !device.revoked_at && device.expires_at > now);
-        return <li id={`verifier-row-${row.person.verifier_id}`} tabIndex={-1} key={row.person.verifier_id} className={`${rowStyle} ${FOCUS}`}>
-            <strong className="break-words">{row.person.name}</strong>
-            {item && <div className="space-y-2">
-                <p className="text-sm font-semibold text-harmoni-live">Assigned</p>
-                <p className="text-sm text-harmoni-muted">Accepted {formatSingaporeTime(item.accepted_at)} · {activeDevices.length} active {activeDevices.length === 1 ? 'device' : 'devices'}</p>
-                <details>
-                    <summary className="min-h-11 cursor-pointer py-2 text-sm font-bold">Manage access</summary>
-                    <div className="grid gap-2">
-                        {devices.map(device => {
-                            const revocable = activeDevices.includes(device);
-                            return <div key={device.session_id} className="flex flex-wrap items-center justify-between gap-1 border-t border-harmoni-divider pt-2 text-sm">
-                                <span>Device signed in {formatSingaporeTime(device.created_at)} · {device.revoked_at ? 'Revoked' : revocable ? 'Active' : 'Expired'}</span>
-                                {revocable && <button type="button" className={ACTION} disabled={actionDisabled} onClick={() => setConfirm({
-                                    label: 'Revoke this device', description: `${item.name} will need to sign in again on this device. Their service assignment and other devices stay active.`,
-                                    run: async () => {
-                                        const result = await adminResult<{ transfer_pending?: boolean } | undefined>(
-                                            request, `${path}/assignments/${item.assignment_id}/sessions/${device.session_id}`, { method: 'DELETE' });
-                                        setNotice({ text: result?.transfer_pending
-                                            ? 'Device access revoked at the booth. Archive confirmation is pending.' : 'Device access revoked.' });
-                                        await loadAccess(path);
-                                    },
-                                })}>Revoke this device</button>}
-                            </div>;
-                        })}
-                        <div className={buttonRow}>
-                            {!row.pending && <button type="button" className={ACTION} disabled={actionDisabled || !canIssue} onClick={() => issue(item.verifier_id, 'device_sign_in')}>Invite another device</button>}
-                            <button type="button" className={ACTION} disabled={actionDisabled} onClick={() => setConfirm({
-                                label: `End ${service?.name ?? 'service'} assignment`, description: `${item.name} will lose live and post-service access for this service on every device. Their past work stays attributed to them.`,
-                                run: async () => {
-                                    const result = await adminResult<{ transfer_pending?: boolean } | undefined>(
-                                        request, `${path}/assignments/${item.assignment_id}`, { method: 'DELETE' });
-                                    setNotice({ text: result?.transfer_pending ? `Assignment ended at the booth for ${item.name}. Archive confirmation is pending.`
-                                        : `Assignment ended for ${item.name}.`, historyId: item.verifier_id });
-                                    await loadAccess(path);
-                                },
-                            })}>End assignment</button>
-                        </div>
-                    </div>
-                </details>
-            </div>}
-            {row.pending && invitationControls(row.pending, Boolean(item))}
-        </li>;
+    const endAccess = (person: Verifier, url: string, label: string, description: string) => {
+        setConfirm({
+            label, description, run: async () => {
+                const result = await adminResult<{ transfer_pending?: boolean } | undefined>(request, url, { method: 'DELETE' });
+                setNotice(result?.transfer_pending ? 'Revoked at the booth. Archive confirmation is pending.' : `Access updated for ${person.name}.`);
+                await loadAccess();
+                await openUsage(person.verifier_id);
+            },
+        });
     };
 
-    return <section aria-labelledby="verifier-access-heading" className="grid items-start gap-4 min-[700px]:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
-        <div className={PANEL}>
-            <h2 id="verifier-access-heading" className="text-xl font-bold">Verifiers Dashboard</h2>
-            <a className={`${ACTION} mt-3`} href={origin} target="_blank" rel="noreferrer">Open verifier view</a>
-            <label className="mt-3 grid gap-1 text-sm font-semibold">Service
-                <select aria-label="Verifier service" value={serviceId} className={FIELD} disabled={busy} onChange={event => changeService(event.target.value)}>
-                    <option value="">Choose a service</option>
-                    {serviceOptions.map(row => <option key={row.service_id} value={row.service_id}>{serviceLabel(row)}</option>)}
-                </select>
-            </label>
-            {missingService && <p role="status" className="mt-2 text-sm text-harmoni-muted">
-                {serviceError === missingService ? 'The selected service could not be opened. Choose a service from the list.' : 'Opening the selected service…'}
+    const details = (row: PersonAccess, person: VerifierUsage) => {
+        const item = row.assignment;
+        const old = legacy?.data;
+        const oldGrant = old?.assignments.find(a => a.verifier_id === person.verifier_id && !a.revoked_at);
+        const oldInvite = old?.invitations.find(i => i.verifier_id === person.verifier_id && i.state === 'pending');
+        const canRevoke = !blocked && !old?.authority_unavailable;
+        return <section id="verifier-roster-inspection" tabIndex={-1} aria-label={`Manage ${person.name}`} className={`grid gap-3 text-sm ${FOCUS}`}>
+            <div className="flex flex-wrap justify-between gap-2">
+                <h3 className="self-center break-words text-base font-bold">Manage {person.name}</h3>
+                <button type="button" className={ACTION} onClick={() => { setUsage(undefined); focusRow(person.verifier_id); }}>Close details</button>
+            </div>
+            {row.pending && <div className={buttonRow}>
+                <button type="button" className={ACTION} disabled={!canIssue} onClick={() => replaceInvite(row.pending!)}>
+                    {row.pending.pending_count > 1 ? 'Replace all invitations' : 'Replace invitation'}
+                </button>
+                <button type="button" className={ACTION} disabled={blocked} onClick={() => withdrawInvite(row.pending!)}>
+                    {row.pending.pending_count > 1 ? 'Withdraw all invitations' : 'Withdraw invitation'}
+                </button>
+            </div>}
+            {item && <div className="grid gap-2">
+                <strong>All services · accepted {formatSingaporeTime(item.accepted_at)}</strong>
+                {item.devices?.map(device => {
+                    const active = !device.revoked_at && device.expires_at > now;
+                    return <div key={device.session_id} className="flex flex-wrap items-center justify-between gap-2">
+                        <span>Signed in {formatSingaporeTime(device.created_at)} · {device.revoked_at ? 'Revoked' : active ? 'Active' : 'Expired'}</span>
+                        {active && <button type="button" className={ACTION} disabled={blocked} onClick={() =>
+                            endAccess(person, `${path}/assignments/${item.assignment_id}/sessions/${device.session_id}`, 'Revoke this device',
+                                `${person.name} will need a new sign-in code on this device. Other devices keep access.`)}>Revoke this device</button>}
+                    </div>;
+                })}
+                <button type="button" className={`${ACTION} justify-self-start text-harmoni-fault`} disabled={blocked} onClick={() =>
+                    endAccess(person, `${path}/assignments/${item.assignment_id}`, 'Revoke access across services',
+                        `Sign ${person.name} out on every device and cancel any pending device invitation. Earlier access granted to individual services must be revoked separately.`)}>
+                    Revoke access across services
+                </button>
+            </div>}
+            {person.services.some(entry => entry.active_assignment || entry.pending_invitation) && <div className="grid gap-2">
+                <strong>Earlier service-specific access</strong>
+                {person.services.filter(entry => entry.active_assignment || entry.pending_invitation).map(entry => {
+                    const root = serviceAccessPath(entry.service_id);
+                    return <div key={entry.service_id} className={buttonRow}>
+                        <span>{entry.name} · {entry.service_day}</span>
+                        {legacy?.serviceId !== entry.service_id
+                            ? <button type="button" className={ACTION} disabled={blocked} onClick={() => void write(async () => {
+                                const record = await adminResult<AccessRecords>(request, root + '/invitations');
+                                setLegacy({ serviceId: entry.service_id, data: record });
+                            })}>Review earlier access</button>
+                            : <>
+                                {old?.authority_unavailable && <span role="status">Archive unavailable. Try again later.</span>}
+                                {oldGrant && <button type="button" className={ACTION} disabled={!canRevoke} onClick={() =>
+                                    endAccess(person, root + '/assignments/' + oldGrant.assignment_id, 'End earlier access',
+                                        `End the original assignment for ${entry.name} on ${entry.service_day}.`)}>End earlier access</button>}
+                                {oldInvite && <button type="button" className={ACTION} disabled={!canRevoke} onClick={() =>
+                                    endAccess(person, `${root}/invitations/${oldInvite.invitation_id}?expected_version=${oldInvite.version}&all_pending=true`, 'Withdraw earlier invitations',
+                                        `Close every pending invitation for ${person.name} for ${entry.name} on ${entry.service_day}.`)}>Withdraw earlier invitations</button>}
+                                {!oldGrant && !oldInvite && !old?.authority_unavailable && <span>No active access found.</span>}
+                            </>}
+                    </div>;
+                })}
+            </div>}
+            {!!(row.earlierInvites.length || row.earlierAssignments.length) && <details>
+                <summary className="min-h-11 cursor-pointer py-3 font-semibold">Invitation history</summary>
+                <ul className="space-y-1 text-harmoni-muted">
+                    {row.earlierInvites.map(invite => <li key={invite.invitation_id}>{inviteState[invite.state]} · {formatSingaporeTime(invite.withdrawn_at ?? invite.closed_at ?? invite.expired_at ?? invite.expires_at)}</li>)}
+                    {row.earlierAssignments.map(grant => <li key={grant.assignment_id}>Access revoked · {formatSingaporeTime(grant.revoked_at)}</li>)}
+                </ul>
+            </details>}
+            <form className="flex flex-wrap items-end gap-2" onSubmit={event => {
+                event.preventDefault();
+                if (!rename.trim() || rename.trim() === person.name) return;
+                void write(async () => {
+                    const result = await adminResult<Verifier>(request, verifierPath(person.verifier_id),
+                        { ...json({ name: rename, expected_version: person.version }), method: 'PATCH' });
+                    await loadAccess();
+                    await openUsage(result.verifier_id);
+                    setNotice(`Verifier renamed to ${result.name}.`);
+                });
+            }}>
+                <label className="grid min-w-0 gap-1 font-semibold">Verifier name
+                    <input className={FIELD} value={rename} onChange={event => setRename(event.target.value)} maxLength={100} required />
+                </label>
+                <button type="submit" className={ACTION} disabled={blocked || !rename.trim() || rename.trim() === person.name}>Rename verifier</button>
+            </form>
+            <div className={buttonRow}>
+                {person.can_delete && !row.pending && !item && <button type="button" className={ACTION} disabled={blocked} onClick={() => changeRoster(person, 'delete')}>Delete verifier…</button>}
+                {!person.archived_at && person.can_archive && !row.pending && !item && <button type="button" className={ACTION} disabled={blocked} onClick={() => changeRoster(person, 'archive')}>Archive verifier…</button>}
+                {!!person.archived_at && <button type="button" className={ACTION} disabled={blocked} onClick={() => changeRoster(person, 'restore')}>Restore verifier…</button>}
+            </div>
+        </section>;
+    };
+
+    return <section aria-labelledby="verifier-access-heading" className={`${PANEL} space-y-4`}>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+                <h2 id="verifier-access-heading" className="text-xl font-bold">Verifiers</h2>
+                <p className="mt-1 text-sm text-harmoni-muted">Each new invitation covers all services, including future ones.</p>
+            </div>
+            <div className={buttonRow}>
+                <a className={ACTION} href={origin} target="_blank" rel="noreferrer">Open verifier view</a>
+                {!!people.length && !adding && addButton}
+            </div>
+        </div>
+        <div className={`space-y-3 ${FOCUS}`} ref={panel} tabIndex={-1}>
+            {fetchError && <div role="alert" className={`${buttonRow} text-sm text-harmoni-fault`}>
+                {fetchError}<button type="button" className={ACTION} onClick={() => void loadAccess()}>Retry</button>
+            </div>}
+            {!data && !fetchError && <p role="status">Loading verifiers…</p>}
+            {data?.issuing_available === false && <p role="status" className="text-sm text-harmoni-fault">Invitation codes are unavailable. Check the invitation key in booth settings.</p>}
+            {data?.archive_sync_pending && <p role="status" className="text-sm font-semibold">
+                <span aria-hidden="true">◷ </span>Access changed at the booth. The archive has yet to confirm the changes.
             </p>}
-            <details className="mt-2">
-                <summary className="min-h-11 cursor-pointer py-2 text-sm font-bold">Prepare a service</summary>
-                <form className="mt-2 grid gap-2" onSubmit={event => {
-                    event.preventDefault();
-                    const name = prepareType === 'Custom' ? customName.trim() : prepareType;
-                    if (!name) return;
-                    void write(async () => {
-                        const prepared = await prepare(name);
-                        if (!prepared) throw new Error('The service could not be prepared.');
-                        changeService(prepared.service_id);
-                    });
-                }}>
-                    <label className="grid gap-1 text-sm font-semibold">Service to prepare
-                        <select value={prepareType} className={FIELD} disabled={busy} onChange={event => setPrepareType(event.target.value)}>
-                            <option value="KU1">KU 1</option><option value="KU2">KU 2</option><option value="Custom">Custom service</option>
+            {error && <p role="alert" className="break-words text-sm text-harmoni-fault">{error}</p>}
+            {notice && <p role="status" className="break-words text-sm">{notice}</p>}
+            {adding && <form className="flex flex-wrap items-end gap-2 rounded-lg border border-harmoni-border p-3" onSubmit={addVerifier}>
+                <label className="grid min-w-0 flex-[1_1_13rem] gap-1 text-sm font-semibold">Verifier name
+                    <input id="new-verifier" className={FIELD} value={verifierName} disabled={busy} onChange={event => setVerifierName(event.target.value)} maxLength={100} required />
+                </label>
+                <button className={PRIMARY} disabled={blocked || !verifierName.trim()}>Save verifier</button>
+                <button type="button" className={ACTION} disabled={busy} onClick={() => { setAdding(false); setVerifierName(''); }}>Cancel</button>
+            </form>}
+            {data && !people.length && !adding && !fetchError && <div className="grid justify-items-center gap-3 rounded-lg border border-dashed border-harmoni-border p-8">
+                <p className="font-semibold">No verifiers yet</p>
+                {addButton}
+            </div>}
+            {!!people.length && <>
+                <div className="flex flex-wrap items-end gap-3">
+                    <label className="grid min-w-0 grow basis-52 gap-1 text-sm font-semibold">Find verifier
+                        <input type="search" value={search} placeholder="Search by name" className={FIELD} onChange={event => setSearch(event.target.value)} />
+                    </label>
+                    <label className="grid min-w-0 grow basis-44 gap-1 text-sm font-semibold sm:grow-0">Access status
+                        <select className={FIELD} value={filter} onChange={event => setFilter(event.target.value)}>
+                            <option value="">All statuses</option>
+                            {Object.entries(states).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
                         </select>
                     </label>
-                    {prepareType === 'Custom' && <label className="grid gap-1 text-sm font-semibold">Custom service name
-                        <input className={FIELD} value={customName} onChange={event => setCustomName(event.target.value)} maxLength={100} required />
-                    </label>}
-                    <button type="submit" className={ACTION} disabled={busy || prepareType === 'Custom' && !customName.trim()}>Prepare service</button>
-                </form>
-            </details>
-            <form className="mt-3 grid gap-2" onSubmit={event => { event.preventDefault(); issue(selectedVerifier); }}>
-                <label className="grid gap-1 text-sm font-semibold">Find verifier
-                    <input type="search" value={search} className={FIELD} onChange={event => setSearch(event.target.value)} />
-                </label>
-                <label className="grid gap-1 text-sm font-semibold">Named verifier
-                    <select className={FIELD} value={selectedVerifier} disabled={busy} onChange={event => setSelectedVerifier(event.target.value)}>
-                        <option value="">Choose a verifier</option>
-                        {choices.map(person => <option key={person.verifier_id} value={person.verifier_id}>{person.name}</option>)}
-                    </select>
-                </label>
-                {service && authorityBlocked && <p role="status" className="text-sm text-harmoni-muted">{authorityPending ? 'Invitation sharing will resume after the service synchronizes.' : 'The service’s invitation authority is unavailable.'}</p>}
-                {service && !authorityBlocked && data?.issuing_available === false && <p role="status" className="text-sm text-harmoni-muted">New invitation codes are currently unavailable.</p>}
-                {service && canManageService && !authorityBlocked && data?.can_invite === false && <p className="text-sm text-harmoni-muted">Existing assignments can sign in again for this service.</p>}
-                <button type="submit" disabled={!selectedVerifier || actionDisabled || authorityBlocked || !selectedRow?.pending && (!canInvite || Boolean(selectedRow?.assignment))} className={PRIMARY}>
-                    {selectedRow?.pending ? 'Open existing invitation' : selectedRow?.assignment ? 'Already assigned' : 'Invite verifier'}
-                </button>
-            </form>
-            <details className="mt-3">
-                <summary className="min-h-11 cursor-pointer py-2 text-sm font-bold">Add named verifier</summary>
-                <form className="mt-2 grid gap-2" onSubmit={addVerifier}>
-                    <label className="grid gap-1 text-sm font-semibold">Verifier name
-                        <input className={FIELD} value={verifierName} onChange={event => setVerifierName(event.target.value)} maxLength={100} required />
-                    </label>
-                    <button type="submit" className={ACTION} disabled={!verifierName.trim() || busy}>Add to roster</button>
-                </form>
-            </details>
-            {rosterError && <div role="alert" className="mt-3 flex flex-wrap items-center gap-2 text-sm text-harmoni-fault">
-                {rosterError}<button type="button" className={ACTION} onClick={() => void loadRoster()}>Reload roster</button>
-            </div>}
-            {error && <p role="alert" className="mt-3 break-words text-sm text-harmoni-fault">{error}</p>}
-        </div>
-
-        <div className={`${PANEL} ${FOCUS}`} ref={panel} tabIndex={-1}>
-            <h3 className="break-words text-xl font-bold">{pane === 'roster' ? 'Verifier roster' : service ? `Verifiers for ${service.name}` : 'Service access'}</h3>
-            {pane !== 'roster' && service && <p className="mt-1 text-sm text-harmoni-muted">{serviceLabel(service)}</p>}
-            <div role="group" aria-label="Verifier views" className={`my-3 ${buttonRow}`}>
-                {(['current', 'history', 'roster'] as const).map(key => <button key={key} type="button" aria-pressed={pane === key}
-                    className={pane === key ? `${PRIMARY} border border-harmoni-border` : ACTION} onClick={() => { setPane(key); setUsage(undefined); if (key === 'roster') void loadRoster(); }}>
-                    {key === 'current' ? 'Current' : key === 'history' ? 'History' : 'Manage roster'}
-                </button>)}
-            </div>
-            {notice && <div className={`mb-3 ${buttonRow}`}>
-                <p role="status" className="text-sm">{notice.text}</p>
-                {notice.historyId && <button type="button" className={ACTION} onClick={() => { if (notice.historyId) { setPane('history'); focusRow(notice.historyId); } }}>View in History</button>}
-            </div>}
-            {pane !== 'roster' && <div>
-                {fetchError && <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 text-sm text-harmoni-fault">
-                    {fetchError}<button type="button" className={ACTION} onClick={() => void loadAccess(path)}>Retry</button>
-                </div>}
-                {!service && <p className="text-sm text-harmoni-muted">Choose a service to see its verifiers.</p>}
-                {service && !data && !fetchError && <p role="status" className="text-sm text-harmoni-muted">Loading verifier access…</p>}
-                {service && data && pane === 'current' && (current.length
-                    ? <ul className="grid gap-2">{current.map(currentRow)}</ul>
-                    : <p className="text-sm text-harmoni-muted">No current invitations or assignments.</p>)}
-                {service && data && pane === 'history' && (history.length
-                    ? <ul className="grid gap-2">{history.map(row => <li key={row.person.verifier_id} id={`verifier-row-${row.person.verifier_id}`} tabIndex={-1} className={`${rowStyle} ${FOCUS}`}>
-                        <strong className="break-words">{row.person.name}</strong>
-                        <ul className="space-y-1 text-sm text-harmoni-muted">
-                            {row.earlierInvites.map(item => <li key={item.invitation_id}>{inviteState[item.state]} · {formatSingaporeTime(item.withdrawn_at ?? item.closed_at ?? item.expired_at ?? item.expires_at)}</li>)}
-                            {row.earlierAssignments.map(item => <li key={item.assignment_id}>Assignment ended · {formatSingaporeTime(item.revoked_at)}</li>)}
-                        </ul>
-                        {!row.assignment && !row.pending && <div className={buttonRow}>
-                            {canInvite && verifiers.some(person => person.verifier_id === row.person.verifier_id && !person.archived_at && !person.name_conflict) &&
-                                <button type="button" disabled={busy} className={ACTION} onClick={() => issue(row.person.verifier_id)}>Invite again</button>}
-                            <button type="button" disabled={actionDisabled} className={ACTION} onClick={() => setConfirm({
-                                label: 'Remove from this service list', description: `${row.person.name} will be hidden from this service’s list. Their roster entry, other services and audit history stay available.`,
-                                run: async () => {
-                                    await adminResult<void>(request, `${path}/verifiers/${row.person.verifier_id}/list-entry`, { method: 'DELETE' });
-                                    setNotice({ text: `${row.person.name} removed from this service list.` });
-                                    await loadAccess(path);
-                                    requestAnimationFrame(() => panel.current?.focus());
-                                },
-                            })}>Remove from this service list</button>
-                        </div>}
-                        <button type="button" disabled={busy} className={ACTION} onClick={() => void write(() => openUsage(row.person.verifier_id))}>Manage roster entry</button>
-                    </li>)}</ul>
-                    : <p className="text-sm text-harmoni-muted">No past invitations or assignments in this list.</p>)}
-            </div>}
-            {pane === 'roster' && <ul className="grid gap-2">
-                {verifiers.map(person => <li id={`verifier-roster-${person.verifier_id}`} tabIndex={-1} key={person.verifier_id} className={`${rowStyle} ${FOCUS}`}>
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="min-w-0 break-words"><strong>{person.name}</strong>
-                            {person.archived_at && <p className="text-sm text-harmoni-muted">Archived</p>}
-                            {person.name_conflict && <p className="text-sm text-harmoni-muted">Distinguish this name before inviting.</p>}
-                        </div>
-                        <button type="button" className={ACTION} disabled={busy} onClick={() => void write(() => openUsage(person.verifier_id))}>Manage {person.name}</button>
-                    </div>
-                </li>)}
-                {!verifiers.length && <li className="text-sm text-harmoni-muted">No verifiers on the roster.</li>}
-            </ul>}
-            {usage && <section id="verifier-roster-inspection" tabIndex={-1} aria-labelledby="verifier-usage-heading" className={`mt-3 ${rowStyle} ${FOCUS}`}>
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h4 id="verifier-usage-heading" className="break-words font-bold">{usage.name}</h4>
-                    <button type="button" className={ACTION} onClick={() => { setUsage(undefined); focusRow(usage.verifier_id); }}>Close roster entry</button>
+                    <p className="py-3 text-sm text-harmoni-muted" aria-live="polite">{filtered.length} of {people.length}</p>
                 </div>
-                {usage.services.length ? <ul className="space-y-2 text-sm text-harmoni-muted">
-                    {usage.services.map(item => <li key={item.service_id} className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="min-w-0 break-words">
-                            {item.active_assignment ? 'Assigned to ' : item.pending_invitation ? 'Pending invitation for ' : item.prior_assignment ? 'Past assignment for ' : 'Invitation history for '}
-                            <strong>{item.name} · {item.service_day}</strong>
-                        </span>
-                        <button type="button" className={ACTION} onClick={() => changeService(item.service_id)}>Open {item.name}</button>
-                    </li>)}
-                </ul> : <p className="text-sm text-harmoni-muted">No service usage recorded.</p>}
-                {(usage.name_conflict || verifiers.some(person => person.verifier_id === usage.verifier_id && person.name_conflict)) && <form className="grid gap-2" onSubmit={event => {
-                    event.preventDefault();
-                    if (!rename.trim()) return;
-                    void write(async () => {
-                        const result = await adminResult<Verifier>(request, verifierPath(usage.verifier_id),
-                            { ...json({ name: rename, expected_version: usage.version }), method: 'PATCH' });
-                        updatePerson(result);
-                        await openUsage(result.verifier_id);
-                        await loadRoster();
-                        if (path) await loadAccess(path);
-                        setNotice({ text: `Verifier renamed to ${result.name}.` });
-                    });
-                }}>
-                    <label className="grid gap-1 text-sm font-semibold">Distinguishable verifier name
-                        <input className={FIELD} value={rename} onChange={event => setRename(event.target.value)} maxLength={100} required />
-                    </label>
-                    <button type="submit" className={ACTION} disabled={busy || !rename.trim() || rename === usage.name}>Rename verifier</button>
-                </form>}
-                <div className={buttonRow}>
-                    {usage.can_delete && <button type="button" className={ACTION} disabled={busy} onClick={() => changeRoster(usage, 'delete')}>Delete verifier…</button>}
-                    {!usage.archived_at && usage.can_archive && <button type="button" className={ACTION} disabled={busy} onClick={() => changeRoster(usage, 'archive')}>Archive verifier…</button>}
-                    {usage.archived_at && <button type="button" className={ACTION} disabled={busy} onClick={() => changeRoster(usage, 'restore')}>Restore verifier…</button>}
-                </div>
-                {!usage.can_delete && !usage.can_archive && !usage.archived_at &&
-                    <p className="text-sm text-harmoni-muted">Resolve active access or pending invitations before removing this verifier from the roster.</p>}
-            </section>}
+                {!filtered.length ? <div className={buttonRow}>
+                    <span>No matching verifiers.</span>
+                    <button type="button" className={ACTION} onClick={() => { setSearch(''); setFilter(''); }}>Clear filters</button>
+                </div> : <table aria-label="Verifiers" className="block w-full table-fixed text-left text-sm md:table">
+                    <thead className="sr-only text-harmoni-muted md:not-sr-only md:table-header-group">
+                        <tr className="border-b border-harmoni-divider">
+                            <th scope="col" className="w-[23%] px-2 py-3">Name</th>
+                            <th scope="col" className="w-[28%] px-2 py-3">Access</th>
+                            <th scope="col" className="px-2 py-3 md:text-right">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody className="grid gap-2 md:table-row-group">
+                        {filtered.map(row => {
+                            const { person, pending, assignment } = row;
+                            const id = person.verifier_id;
+                            const state = status(row);
+                            const devices = assignment?.devices?.filter(d => !d.revoked_at && d.expires_at > now).length ?? 0;
+                            const expanded = usage?.verifier_id === id;
+                            const tone = state === 'active' ? 'text-harmoni-live' : state === 'conflict' ? 'text-harmoni-fault' : 'text-harmoni-muted';
+                            return <Fragment key={id}>
+                                <tr id={`verifier-row-${id}`} tabIndex={-1} className={`grid gap-2 rounded-lg border border-harmoni-divider p-3 md:table-row md:border-0 md:border-b ${FOCUS}`}>
+                                    <th scope="row" id={`verifier-name-${id}`} className="min-w-0 break-words text-base [overflow-wrap:anywhere] md:px-2 md:py-4">{person.name}</th>
+                                    <td className="md:px-2 md:py-3">
+                                        <span className={`font-semibold ${tone}`}>{states[state]}</span>
+                                        {pending && <p className="text-harmoni-muted">Expires {formatSingaporeTime(pending.expires_at)}</p>}
+                                        {pending && !pending.revealable && <p className="text-harmoni-muted">Replace this invitation to share a link.</p>}
+                                        {assignment && <p className="text-harmoni-muted">{devices} active {devices === 1 ? 'device' : 'devices'}</p>}
+                                        {isLegacy(person) && <p className="text-harmoni-muted">Service-specific access remains.</p>}
+                                        {person.name_conflict && <p className="text-harmoni-muted">Rename before inviting.</p>}
+                                    </td>
+                                    <td className="md:px-2 md:py-3">
+                                        <div className={`${buttonRow} md:justify-end`}>
+                                            {pending?.revealable && <>
+                                                <button type="button" className={PRIMARY} aria-describedby={`verifier-name-${id}`} disabled={blocked} onClick={() => { invocation.current = null; share(pending, 'link'); }}>Copy link</button>
+                                                <button type="button" className={ACTION} aria-describedby={`verifier-name-${id}`} disabled={blocked} onClick={() => { invocation.current = null; share(pending); }}>View invitation</button>
+                                            </>}
+                                            {!pending && !person.archived_at && !person.name_conflict &&
+                                                <button type="button" aria-describedby={`verifier-name-${id}`} className={devices ? ACTION : PRIMARY} disabled={!canIssue}
+                                                    onClick={() => issue(id, assignment ? 'device_sign_in' : 'first_access')}>
+                                                    {assignment ? devices ? 'Invite another device' : 'Get sign-in code' : 'Invite verifier'}
+                                                </button>}
+                                            <button type="button" className={ACTION} aria-label={`Manage ${person.name}`} aria-expanded={expanded}
+                                                disabled={blocked} onClick={() => expanded ? setUsage(undefined) : void write(() => openUsage(id))}>Manage</button>
+                                        </div>
+                                    </td>
+                                </tr>
+                                {expanded && <tr className="block md:table-row"><td colSpan={3} className="block rounded-lg border border-harmoni-divider p-4 md:table-cell">{details(row, usage)}</td></tr>}
+                            </Fragment>;
+                        })}
+                    </tbody>
+                </table>}
+            </>}
         </div>
-        {visibleHandoff && service && <VerifierHandoff key={visibleHandoff.invitation_id} handoff={visibleHandoff} origin={origin}
-            serviceLabel={serviceLabel(service)} now={now} pending={busy} notice={handoffNotice}
+        {visibleHandoff && <VerifierHandoff key={visibleHandoff.invitation_id} handoff={visibleHandoff} origin={origin}
+            serviceLabel="Private invitation · All current and future services" now={now} pending={busy} notice={handoffNotice}
             onClose={() => closeHandoff()} onCopy={field => share(visibleHandoff, field)} />}
         {confirm && <Confirmation title={`${confirm.label}?`} confirmLabel={confirm.label} onCancel={() => setConfirm(null)} onConfirm={() => {
             setConfirm(null);

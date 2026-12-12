@@ -95,8 +95,6 @@ def configured_origin(raw: str) -> str:
 class BoothServiceStore(ServiceStore):
     """Prevent local issuance and redemption once an ended service is transferring."""
 
-    archive_enabled = False
-
     def archive_invitation_state(
         self, db: sqlite3.Connection, service_id: str,
     ) -> Literal["local", "waiting", "syncing", "hosted"]:
@@ -130,6 +128,11 @@ class BoothServiceStore(ServiceStore):
         else:
             super()._close_invitations_on_end(db, service_id, now)
 
+    def _verifier_services(self, db: sqlite3.Connection) -> list[Record]:
+        return [service for service in super()._verifier_services(db)
+                if service["state"] not in {"ending", "ended"}
+                or self.archive_invitation_state(db, service["service_id"]) not in {"syncing", "hosted"}]
+
     def verifier_assignment(
         self, token: str | None, service_id: str | None = None, connection: sqlite3.Connection | None = None,
     ) -> Record:
@@ -137,7 +140,7 @@ class BoothServiceStore(ServiceStore):
             with self.transaction(write=False) as db:
                 return self.verifier_assignment(token, service_id, db)
         assignment = super().verifier_assignment(token, service_id, connection)
-        if self.archive_invitation_state(connection, assignment["service_id"]) in {"syncing", "hosted"}:
+        if assignment["service_id"] and self.archive_invitation_state(connection, assignment["service_id"]) in {"syncing", "hosted"}:
             raise DomainError(401, "Open the Verifier address to review this archived service.")
         return assignment
 

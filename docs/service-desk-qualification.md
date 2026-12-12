@@ -1,4 +1,4 @@
-# Service desk qualification
+# Admin Dashboard qualification
 
 The following paths exercise a service from booth setup to private review. Use separate browser contexts for the three roles so that each one has its own credentials.
 
@@ -12,7 +12,7 @@ The following paths exercise a service from booth setup to private review. Use s
 | Open Private rehearsal, speak, pause, switch to a file and start rehearsal | The pre-start meter follows the selected source. The rehearsal starts the file at the beginning. The preview creates no captions, recording or attendance. | Private rehearsal API and Admin |
 | Change rehearsal sources, leave the desk, or start production from a second dashboard | Previous meter readings clear. Closing the preview releases its resources. Production retains the capture device. | Private rehearsal API and Admin |
 | Start and end a private rehearsal or a public service, then open More | Active work has a visible edge and a text indicator. End stays active while captions finish. | Admin and Chromium |
-| Choose small, regular and large text in Day and Night appearances | The current size has a visible checkmark and selected state. | Admin, Viewer and Chromium |
+| Choose small, regular and large text in Day and Night appearances | The selected size has a filled background and is announced as pressed. Each label stays centered without a checkmark. | Admin, Viewer and Chromium |
 | Scroll back in a long transcript while new words and status polls arrive, resize the window, then choose the live control | Reading position stays put until the operator resumes following. The transcript pane owns the scrollbar. | Admin transcript scroll and Verifier, phone and desktop Chromium |
 | Tap the final English passage and open its Indonesian original | The selected original is readable above the bottom controls. An unchanged poll keeps the reading position. | Admin transcript scroll and Viewer |
 | Flag the final passage from the Viewer, edit it in Verifier and publish | The queue count goes up, the first field focuses in the chosen flag, and publishing updates the reader and the count. | Three-role browser check |

@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react';
-import { changedFields, formatPosition, languageLabels, languages, mutation, type Assignment, type Passage, type ReviewCase, type Suggestion } from './api';
+import { changedFields, formatPosition, languageLabels, languages, mutation, type Assignment, type Service, type Passage, type ReviewCase, type Suggestion } from './api';
 import type { Appearance } from './appearance';
-import { AppearanceSelect, Brand } from './Identity';
+import { AppearanceSelect, Brand, UpdateNotice } from './Identity';
 import EditorialRelease from './EditorialRelease';
 import PassageEditor, { BilingualText } from './PassageEditor';
 import ReviewQueue from './ReviewQueue';
 import { card, primary, quiet, secondary } from './ui';
 import { usePassageScroll } from './usePassageScroll';
 import { useServiceFeed } from './useServiceFeed';
-import { useVerifierWork, verifierDraftKey } from './useVerifierWork';
+import { hasOtherDrafts, useVerifierWork } from './useVerifierWork';
 
 const statuses = {
     connecting: ['Connecting', 'Checking this verifier assignment.'],
@@ -32,16 +32,17 @@ function stateLabel(feed: ReturnType<typeof useServiceFeed>) {
     return statuses[feed.live?.status ?? 'unconfirmed'];
 }
 
-export default function Workspace({ assignment, appearance, onAppearance, onLeave }: {
+export default function Workspace({ assignment, services, onSwitch, appearance, onAppearance, onLeave }: {
     assignment: Assignment;
+    services?: Service[];
+    onSwitch: (service: Service) => void;
     appearance: Appearance;
     onAppearance: (appearance: Appearance) => void;
     onLeave: (reason: string) => void;
 }) {
     const revoke = useCallback(() => {
-        try { sessionStorage.removeItem(verifierDraftKey(assignment)); } catch { /* Storage may be disabled. */ }
         onLeave('Verifier access ended. Ask AV for a fresh code if you are still assigned to this service.');
-    }, [assignment, onLeave]);
+    }, [onLeave]);
     const feed = useServiceFeed(assignment.service, revoke);
     const work = useVerifierWork({ assignment, onAuthorizedPassage: feed.applyReceipt, onRevoked: revoke });
     const service = feed.service;
@@ -178,9 +179,17 @@ export default function Workspace({ assignment, appearance, onAppearance, onLeav
         return () => document.removeEventListener('keydown', handleKey);
     }, []);
 
+    const hasChanges = Object.values(work.drafts).some(draft => draft.pending || Object.keys(changedFields(draft.base, draft.edited)).length);
+
+    function switchService(id: string) {
+        const next = services?.find(item => item.service_id === id);
+        if (!next || next.service_id === service.service_id || leaving || work.busy) return;
+        if (hasChanges && !window.confirm('Switch service with unsent edits? Edits will stay in this tab if browser storage is available.')) return;
+        onSwitch(next);
+    }
+
     async function signOut() {
-        const hasChanges = Object.values(work.drafts).some(draft => draft.pending || Object.keys(changedFields(draft.base, draft.edited)).length);
-        if (hasChanges && !window.confirm('Sign out and clear all drafts in this tab? Unsent edits will be lost.')) return;
+        if ((hasChanges || hasOtherDrafts(assignment)) && !window.confirm('Sign out and clear all drafts in this tab? Unsent edits will be lost.')) return;
         setLeaving(true);
         try {
             await mutation('/api/verifier/logout', {});
@@ -288,7 +297,13 @@ export default function Workspace({ assignment, appearance, onAppearance, onLeav
         <header className="verifier-masthead relative z-10 shrink-0 bg-[var(--harmoni-masthead)] text-[var(--harmoni-on-masthead)]">
             <div className="relative mx-auto flex min-h-12 max-w-6xl flex-wrap items-center gap-x-3 px-3">
                 <Brand />
-                <span className="min-w-0 break-words text-sm font-semibold">{service.name} · Verifier</span>
+                {services && services.length > 1 ? <select aria-label="Switch service" value={service.service_id}
+                    disabled={work.busy || leaving} onChange={event => switchService(event.target.value)}
+                    className="harmoni-input my-1 min-h-11 min-w-0 max-w-[min(55vw,24rem)] rounded-md border border-[var(--harmoni-boundary)] px-2 text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2">
+                    {services.map(item => <option key={item.service_id} value={item.service_id}>
+                        {item.name} · {item.day}{item.state === 'live' ? ' · Live' : ''}
+                    </option>)}
+                </select> : <span className="min-w-0 break-words text-sm font-semibold">{service.name} · Verifier</span>}
                 <div ref={statusDisclosure} className="ml-auto">
                     <button type="button" aria-expanded={statusExpanded} aria-controls="verifier-service-status"
                         className="min-h-11 px-1 text-sm font-semibold underline decoration-current/50 underline-offset-4"
@@ -297,6 +312,7 @@ export default function Workspace({ assignment, appearance, onAppearance, onLeav
                     {statusExpanded && <p id="verifier-service-status" className="absolute right-3 top-full z-30 max-w-[min(20rem,90vw)] rounded-md bg-[var(--harmoni-field)] p-3 text-sm text-[var(--harmoni-text)] shadow-md">{explanation}</p>}
                 </div>
             </div>
+            <UpdateNotice unsaved={hasChanges} busy={work.busy || leaving} />
         </header>
         <main className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col gap-2 px-2 pt-1 sm:px-3">
             <div className="order-1 flex shrink-0 flex-wrap items-center justify-between gap-x-3 border-t border-[var(--harmoni-divider)] px-2 pb-[env(safe-area-inset-bottom)] lg:order-none lg:border-0">
@@ -318,7 +334,7 @@ export default function Workspace({ assignment, appearance, onAppearance, onLeav
                     <button type="button" className={secondary} aria-expanded={accessExpanded} onClick={() => setAccessExpanded(!accessExpanded)}>Verifier access</button>
                     <button type="button" className={secondary} disabled={leaving} onClick={() => void signOut()}>Sign out</button>
                 </div>
-                {accessExpanded && <p className="text-sm">Your accepted assignment is for {service.name}. Live correction is available during this service. For post-service access on a new device, ask AV for a fresh sign-in code. AV can revoke your assignment.</p>}
+                {accessExpanded && <p className="text-sm">{services ? 'Your invitation covers current and future services.' : `Your accepted assignment is for ${service.name}.`} Live correction is available during this service. For post-service access on a new device, ask AV for a fresh sign-in code. AV can revoke your assignment.</p>}
                 <AppearanceSelect value={appearance} onChange={onAppearance} />
             </section>}
             {inEditorial && <section className={`${card} grid max-h-[40dvh] shrink-0 gap-2 overflow-y-auto p-3`} aria-label="Post-service errata">
