@@ -161,10 +161,26 @@ try {
                 if (-not $work.Contains($wizard.Bounds) -or $next.Right -gt $next.Parent.ClientSize.Width -or
                     $next.Bottom -gt $next.Parent.ClientSize.Height -or $next.Parent.Bottom -gt $wizard.DisplayRectangle.Bottom -or
                     $folder.Right -ge $browse.Left -or $folder.Text -ne 'D:\GPBB Harmoni') {
-                    throw "Wizard layout failed on $page at $dpi DPI with work area $work."
+                    throw "Wizard layout failed on $page at $dpi DPI with work area $work, window $($wizard.Bounds), display $($wizard.DisplayRectangle) and footer $($next.Parent.Bounds)."
                 }
             }
         }
+    }
+
+    # A small desktop can cap a window sized for a larger monitor. Fit the
+    # next monitor using the actual window frame, even after that cap.
+    $desktop = [Drawing.Rectangle]::new(0,0,1024,768)
+    $wizard.MaximumSize = $desktop.Size
+    $wizard.FitDisplay(168,[Drawing.Rectangle]::new(0,0,3840,2080),[Drawing.Point]::Empty)
+    $showPage.Invoke($wizard, @([Enum]::Parse($pageType,'Welcome')))
+    $small = [Drawing.Rectangle]::new(0,0,570,340)
+    $wizard.FitDisplay(192,$small,$small.Location)
+    if (-not $small.Contains($wizard.Bounds) -or $next.Parent.Bottom -gt $wizard.DisplayRectangle.Bottom) {
+        throw "After a capped resize, wizard $($wizard.Bounds) or its footer did not fit $small."
+    }
+    $wizard.FitDisplay(96,$desktop,$desktop.Location)
+    if (-not $wizard.AutoScrollPosition.IsEmpty -or -not $wizard.ClientRectangle.Contains($next.Parent.Bounds)) {
+        throw "The wizard retained a scroll offset or clipped the footer after returning to $desktop."
     }
 } finally {
     if ($wizard) { $wizard.Dispose() }

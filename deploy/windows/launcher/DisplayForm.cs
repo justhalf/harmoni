@@ -127,10 +127,11 @@ namespace Harmoni
                 double requested = Math.Max(1, dpi / 96.0);
                 double oldScale = LayoutScale;
                 Size oldSize = ClientSize;
-                int marginX = Math.Max(0, Width - ClientSize.Width);
-                int marginY = Math.Max(0, Height - ClientSize.Height);
-                int roomX = Math.Max(1, work.Width - marginX);
-                int roomY = Math.Max(1, work.Height - marginY);
+                // Windows may have capped a previous ClientSize request. WinForms
+                // can still report the requested client size after that resize.
+                Size frame = SizeFromClientSize(Size.Empty);
+                int roomX = Math.Max(1, work.Width - frame.Width);
+                int roomY = Math.Max(1, work.Height - frame.Height);
                 if (Responsive) {
                     // The dashboard reflows vertically and scrolls its own viewport.
                     LayoutScale = Math.Min(requested, Math.Max(1, roomX / 350.0));
@@ -140,7 +141,8 @@ namespace Harmoni
                     // can scroll the original 100% layout, including the footer.
                     double fit = Math.Min(roomX / (double)designClient.Width, roomY / (double)designClient.Height);
                     LayoutScale = Math.Min(requested, Math.Max(1, designScale * fit));
-                    AutoScrollPosition = Point.Empty;
+                    // AutoScrollPosition ignores resets before the form is shown.
+                    SetDisplayRectLocation(0, 0);
                     AutoScrollMinSize = Size.Empty;
                     foreach (LayoutItem item in layout) {
                         bool native = item.Control is TextBoxBase || item.Control is ComboBox;
@@ -154,7 +156,8 @@ namespace Harmoni
                     ? new Size(Pixels(oldSize.Width / oldScale), Pixels(oldSize.Height / oldScale))
                     : new Size(Rescale(designClient.Width), Rescale(designClient.Height));
                 if (WindowState == FormWindowState.Normal) {
-                    ClientSize = new Size(Math.Min(roomX, desired.Width), Math.Min(roomY, desired.Height));
+                    Size = new Size(Math.Min(work.Width, desired.Width + frame.Width),
+                                    Math.Min(work.Height, desired.Height + frame.Height));
                     if (!Responsive) AutoScrollMinSize = desired;
                     if (first && (StartPosition == FormStartPosition.CenterScreen || StartPosition == FormStartPosition.CenterParent)) {
                         Rectangle target = Owner == null ? work : Owner.Bounds;
