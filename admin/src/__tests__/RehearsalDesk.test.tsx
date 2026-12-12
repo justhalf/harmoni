@@ -250,10 +250,14 @@ describe('Private rehearsal', () => {
         render(<AdminApp />);
         expect(await screen.findByRole('button', { name: 'Start rehearsal' })).toBeVisible();
         expect(screen.queryByRole('button', { name: 'End rehearsal' })).toBeNull();
-        const meters = TestSocket.connections.filter(socket => socket.url.endsWith('/rehearsal'));
-        expect(meters).toHaveLength(1);
-        act(() => meters[0].open());
-        expect(JSON.parse(meters[0].send.mock.calls[0][0])).toMatchObject({ meter_only: true });
+        // The restored screen can render before the audio source has loaded.
+        const meter = await waitFor(() => {
+            const meters = TestSocket.connections.filter(socket => socket.url.endsWith('/rehearsal'));
+            expect(meters).toHaveLength(1);
+            return meters[0];
+        });
+        act(() => meter.open());
+        expect(JSON.parse(meter.send.mock.calls[0][0])).toMatchObject({ meter_only: true });
         expect(mockFetch.mock.calls.some(([url]) => url === '/api/admin/session/toggle')).toBe(false);
     });
 
