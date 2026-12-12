@@ -2,6 +2,7 @@
 
 | What you see | First action | Recovery evidence |
 | --- | --- | --- |
+| A startup or shutdown step takes longer than usual, or the controller does not reply | Select **Retry** in the amber notice. It checks the controller while work continues or asks for fresh status after a lost reply. It never repeats the start or stop command. If the problem persists, keep the PC on and choose **Help → Report a problem**. | The current step advances or the panel confirms the outcome. Before turning off the PC, wait for **Safe to shut down** for this run. |
 | Host cannot start | Open **Show component status**. Ask the maintainer to identify any existing port owner. | All three local routes identify the same run and bundle. Unrelated processes still run. |
 | Input level is flat or unavailable | Ask someone to speak, then check the intended input and channel in Admin. Check the saved connector and permissions if unavailable. | The expected channel moves when speech returns. |
 | Translation is reconnecting | Keep the current service running. Check component status and a separate Viewer phone. | The same service resumes with earlier text still present. |

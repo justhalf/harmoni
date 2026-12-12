@@ -106,7 +106,7 @@ $end = $source.IndexOf('function Get-Palette')
 if ($start -lt 0 -or $end -lt $start) { throw 'Could not identify panel control initialization.' }
 . ([scriptblock]::Create($source.Substring($start, ($end - $start))))
 $layoutNames = @('Get-Palette','Format-PanelStatus','Set-StopButtonStyle','Get-RouteDisplay','Add-HealthLogLine','Measure-PanelText','Set-PanelLabel','Set-PanelSummary','Set-Timeline','Update-PanelLayout','Show-Status')
-$layoutNames += 'Show-HostProgress'
+$layoutNames += @('Show-HostProgress','Get-StepDelay','Get-TransitionRows','Invoke-ProgressRetry','Set-ProgressNotice','Get-HostTransition')
 foreach ($node in $ast.FindAll({
     param($item)
     $item -is [Management.Automation.Language.FunctionDefinitionAst] -and $item.Name -in $layoutNames
@@ -117,6 +117,57 @@ function Complete-FixtureStatus([string]$Json) {
     $ui.job = @{ action = 'status'; background = $true; worker = $worker; result = $worker.BeginInvoke() }
     Complete-PanelRequest
     Show-Status
+}
+function Test-VisibleInPanel($Control) {
+    # The fixture form stays hidden. WinForms reports Visible = false for
+    # every descendant, so check each local override from child to form.
+    while ($Control -and $Control -ne $form) {
+        if ([ComponentModel.TypeDescriptor]::GetProperties($Control)['Visible'].ShouldSerializeValue($Control)) { return $false }
+        $Control = $Control.Parent
+    }
+    return $Control -eq $form
+}
+function Assert-TransitionLayout([bool]$Start, [bool]$Delayed) {
+    foreach ($item in $operationStep, $operationTitle, $operationTime, $timelineHeading, $summaryRows[0].value) {
+        if (-not (Test-VisibleInPanel $item)) { throw "Hidden transition content: $($item.Text)." }
+    }
+    foreach ($item in $statusHeading, $instruction, $feedback, $routeFeedback, $primary, $secondary, $alternate, $openLocal, $publicLinks) {
+        if (Test-VisibleInPanel $item) { throw "Stale dashboard control during a transition: $($item.Text)." }
+    }
+    $index = if ($Start) { 0 } else { 5 }
+    $title = if ($Start) { 'Starting Harmoni' } else { 'Stopping Harmoni' }
+    if ($stageList[$index].Tag.flag -ne 'Now' -or $timelineHeading.Text -like '*complete*' -or
+        $operationTitle.Text -cne $title -or $operationStep.Font.Size -le $operationTitle.Font.Size -or
+        $operationTime.Text -notlike 'Elapsed *' -or (Test-VisibleInPanel $operationHint) -eq $Start -or $tunnelMenu.Enabled) {
+        throw "Wrong operation, workflow, clock or shutdown reminder during $title."
+    }
+    if ($operation.Bounds.IntersectsWith($summary.Bounds) -or $operation.Bounds.IntersectsWith($timeline.Bounds) -or
+        $operationTitle.Bounds.IntersectsWith($operationTime.Bounds) -or $operationTitle.Bottom -gt $operationStep.Top -or
+        $operationTime.Bottom -gt $operationStep.Top -or $operation.Right -gt $content.Width -or
+        $summary.Right -gt $content.Width -or $summary.Bottom -gt $content.Height -or $operation.Bottom -gt $content.Height) {
+        throw "Overlapping or clipped controls during $title at $($form.ClientSize)."
+    }
+    if ((Test-VisibleInPanel $operationRetry) -ne $Delayed -or (Test-VisibleInPanel $operationDelay) -ne $Delayed) {
+        throw "Retry visibility did not match the current step during $title."
+    }
+    if ($Delayed -and ($operationRetry -isnot [Windows.Forms.LinkLabel] -or $operationRetry.Text -cne 'Retry' -or
+        $operationRetry.LinkBehavior -ne 'AlwaysUnderline' -or $operationDelay.Bottom -gt $operation.Height -or
+        $operationRetry.Bounds.IntersectsWith($operationMessage.Bounds) -or
+        $operationRetry.Bottom -gt $operationDelay.Height -or $operationRetry.Right -gt $operationDelay.Width)) {
+        throw 'The underlined Retry link is missing or clipped.'
+    }
+}
+function Assert-StatusOnlyRetry {
+    $sent.Clear()
+    $ui.nextPoll = [DateTime]::MaxValue
+    Invoke-ProgressRetry
+    Start-NextRequest
+    Invoke-ProgressRetry
+    Start-NextRequest
+    if ($sent.Count -ne 1 -or $sent[0].action -ne 'status' -or -not $sent[0].background) {
+        throw 'Retry must refresh status once, without resubmitting an unconfirmed command.'
+    }
+    $ui.job = $null
 }
 try {
     # Logical sizes must agree with native pixel bounds, including child dialogs.
@@ -181,6 +232,17 @@ try {
     Show-Status
     if ($ui.error -or $feedback.Text -or $routeFeedback.AccessibleName -notlike 'Checking*Waiting*' -or
         (Get-ProgressText 'start') -cne 'Starting Harmoni...') { throw 'Waiting for startup must not look like a failed check.' }
+    $ui.firstLaunch = $true
+    Show-Status
+    $ui.transition.since = -35
+    Show-Status
+    Assert-TransitionLayout $true $true
+    Assert-StatusOnlyRetry
+    Complete-FixtureStatus 'null'
+    if (-not $operationRetry.Enabled -or $operationMessage.Text -notlike '*Report a problem*') {
+        throw 'A failed connection check must leave a way to retry and report the issue.'
+    }
+    $ui.firstLaunch = $false
     $ui.setup = @{ rows = @(); complete = $false; canStart = $false }
     $idle = '{"phase":"stopped","checking_command_id":{},"last_command_id":null}'
     foreach ($value in @($idle, '{"phase":"stopped","checking_command_id":null}', '{"phase":"stopped","checking_command_id":"invalid"}')) {
@@ -196,11 +258,19 @@ try {
         $pending = @{ phase = 'stopped'; checking_command_id = $id; checking_command = $command; last_command_id = $id } | ConvertTo-Json
         Complete-FixtureStatus $pending
         Complete-FixtureStatus $pending
-        if ((Get-PanelAction) -ne 'reconcile' -or $primary.Enabled -or $tunnelMenu.Enabled -or $statusHeading.Text -ne $expected) {
+        $heading = if ($command -eq 'retry_export') { $statusHeading } else { $operationStep }
+        if ($command -eq 'close_day') {
+            Assert-TransitionLayout $false $true
+            Assert-StatusOnlyRetry
+            if ($ui.reconcile.payload.command_id -cne $id) { throw 'Retry lost the original stop receipt.' }
+        }
+        if ((Get-PanelAction) -ne 'reconcile' -or $primary.Enabled -or $tunnelMenu.Enabled -or
+            -not (Test-VisibleInPanel $heading) -or $heading.Text -ne $expected) {
             throw 'A real pending command must still block duplicate actions.'
         }
         Complete-FixtureStatus ($idle.Replace('"last_command_id":null', ('"last_command_id":"' + $id + '"')))
-        if ($ui.reconcile -or $ui.error -or $ui.notice -notlike '*confirmed*' -or -not $primary.Enabled) {
+        if ($ui.reconcile -or $ui.error -or $ui.notice -notlike '*confirmed*' -or -not $primary.Enabled -or
+            -not (Test-VisibleInPanel $primary) -or (Test-VisibleInPanel $operation)) {
             throw 'A matching receipt did not unlock setup after a legacy status reply.'
         }
     }
@@ -270,26 +340,82 @@ try {
             $instruction.Bottom -gt $primary.Top -or $summaryRows[0].dot.Right -gt $summaryRows[0].value.Left) {
             throw "Control Panel layout did not reflow at $dpi DPI."
         }
+        $ui.job = @{ action = 'start'; progress = @{ step = 'Waiting for the audio server to respond...' } }
+        Show-Status
+        $ui.transition.since = -12
+        Show-Status
+        Assert-TransitionLayout $true $false
+        $ui.transition.since = -21
+        Show-Status
+        Assert-TransitionLayout $true $true
+        $ui.job = $null
+        Show-Status
     }
     foreach ($width in 350,1060) {
+        $appearance = if ($width -eq 350) { 'Night' } else { 'Day' }
         $form.ClientSize = New-BoothSize $width 600
         $form.PerformLayout()
         foreach ($action in 'start','close_day','skip_ku2','drain','emergency_end') {
+            $starting = $action -eq 'start'
+            $service = if ($action -eq 'skip_ku2') { 'KU1' } else { 'KU2' }
+            $state = if ($action -eq 'emergency_end') { 'live' } else { 'ended' }
+            $ui.status = if ($starting) { @{ phase = 'complete' } } else {
+                @{ phase = 'running'; routes = $checks
+                    snapshot = @{ service_name = $service; state = $state; services = @(@{ state = $state }) } }
+            }
+            Show-Status
             $ui.job = @{ action = $action; timer = [Diagnostics.Stopwatch]::StartNew()
                 progress = [hashtable]::Synchronized(@{ step = 'Previous step' }) }
             Show-Status
-            $step = if ($action -eq 'start') { 'Waiting for the Cloudflare connector to start...' } else { 'Waiting for nginx to stop...' }
+            # A long earlier step must not make the new step look slow.
+            $ui.transition.since = -45
+            $step = if ($starting) { 'Waiting for the Cloudflare connector to start...' } else { 'Waiting for nginx to stop...' }
             $ui.job.progress.step = $step
             Show-Status
-            if ($operationStep.Text -cne $step -or $ui.drawnStep -cne $step -or $operationTitle.Bottom -ge $operationStep.Top -or
-                $operationStep.Bottom -ge $operationMeter.Top -or $operationTime.Bottom -gt $operation.Height -or
-                $operation.Right -gt $viewport.ClientSize.Width -or $tunnelMenu.Enabled) {
+            Assert-TransitionLayout $starting $false
+            if (($action -eq 'skip_ku2' -and $stageList[4].Tag.flag -ne 'Skipped') -or
+                ($action -eq 'emergency_end' -and $stageList[4].Tag.flag -ne 'Interrupted')) {
+                throw "The workflow incorrectly marked KU2 as completed during $action."
+            }
+            if (-not $starting -and ($summaryRows[1].value.Text -ne 'Ready' -or
+                $summaryRows[1].dot.AccessibleName -ne 'Last known status' -or -not (Test-VisibleInPanel $summaryStamp))) {
+                throw 'The panel hid or represented previously checked sites as current.'
+            }
+            if ($operationStep.Text -cne $step -or $ui.drawnStep -cne $step -or -not (Test-VisibleInPanel $operationMeter) -or
+                $operationStep.Bottom -ge $operationMeter.Top -or $operationMeter.Bottom -gt $operation.Height) {
                 throw "A host step was lost or overlapped another control during $action."
+            }
+            $ui.transition.since = -35
+            Show-Status
+            Assert-TransitionLayout $starting $true
+            $sent.Clear()
+            $currentJob = $ui.job
+            Invoke-ProgressRetry
+            Start-NextRequest
+            if ($sent.Count -or $ui.job -ne $currentJob -or -not $ui.job.progress.retry) {
+                throw "Retry displaced the active $action request or ran another command."
             }
             $ui.job = $null
             Show-Status
-            if ($ui.drawnStep -or -not $tunnelMenu.Enabled) { throw 'A completed operation leaked into the dashboard.' }
+            if ($ui.drawnStep -or -not $tunnelMenu.Enabled -or (Test-VisibleInPanel $operation) -or
+                -not (Test-VisibleInPanel $primary) -or -not (Test-VisibleInPanel $statusHeading) -or
+                (Test-VisibleInPanel $publicLinks) -eq $starting) { throw 'A completed operation leaked into the dashboard.' }
+            if (-not $starting -and -not $publicLinks.Enabled) { throw 'Public links stayed disabled after the dashboard returned.' }
         }
+    }
+    # After Start Harmoni again, a lost reply must not restore a stale
+    # "Safe to shut down" screen from the previous run.
+    $ui.status = @{ phase = 'complete' }
+    $worker = [PowerShell]::Create()
+    [void]$worker.AddScript({ throw 'The controller reply was unavailable. Open fresh status before retrying.' })
+    $ui.job = @{ action = 'start'; worker = $worker; result = $worker.BeginInvoke() }
+    Complete-PanelRequest
+    Show-Status
+    Assert-TransitionLayout $true $true
+    Assert-StatusOnlyRetry
+    Complete-FixtureStatus '{"phase":"running","fresh":true,"snapshot":{"state":"standby"}}'
+    if ($ui.reconcile -or (Test-VisibleInPanel $operation) -or $primary.Tag -ne 'admin') {
+        throw 'Fresh status did not release a previously unconfirmed startup.'
     }
     $recording = @{ service_id = 'one'; service_name = 'KU1'; state = 'failed'; problem = 'missing' }
     $ui.status = @{

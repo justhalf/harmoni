@@ -151,6 +151,21 @@ function Open-RecordingDirectory([string]$Path) {
     [void][Diagnostics.Process]::Start($start)
 }
 
+function Get-ControllerRetryFeedback($Original) {
+    # The controller serves one request at a time. While it owns this pipe
+    # only the original process can be checked, never command completion.
+    try {
+        $current = Read-JsonFile $IdentityPath
+        if ($current.instance -ceq $Original.instance -and
+            $current.process.id -eq $Original.process.id -and
+            $current.process.started -ceq $Original.process.started -and
+            (Test-ProcessIdentity $Original.process)) {
+            return 'Controller is running. Waiting for an update.'
+        }
+    } catch { } # An unreadable identity must not interrupt a pending shutdown.
+    return 'No reply. Open Help > Report a problem.'
+}
+
 function Send-ControlRequest([string]$Action, $Payload, [int]$TimeoutMilliseconds = 175000, [hashtable]$Progress) {
     $identity = Read-JsonFile $IdentityPath
     if (-not $identity -or -not (Test-ProcessIdentity $identity.process)) { throw 'The controller is unavailable.' }
@@ -173,8 +188,17 @@ function Send-ControlRequest([string]$Action, $Payload, [int]$TimeoutMillisecond
         # reply can acknowledge a command, including with an older controller.
         $timer = [Diagnostics.Stopwatch]::StartNew()
         while ($true) {
-            $remaining = $TimeoutMilliseconds - $timer.ElapsedMilliseconds
             $read = $reader.ReadLineAsync()
+            $remaining = $TimeoutMilliseconds - $timer.ElapsedMilliseconds
+            # Keep the same read pending across retries and use the original
+            # deadline for the final fraction of a second and plain callers.
+            while ($null -ne $Progress -and $remaining -gt 200 -and -not $read.Wait(200)) {
+                if ($Progress.retry) {
+                    $Progress.feedback = Get-ControllerRetryFeedback $identity
+                    $Progress.retry = $false
+                }
+                $remaining = $TimeoutMilliseconds - $timer.ElapsedMilliseconds
+            }
             if ($remaining -le 0 -or -not $read.Wait([int]$remaining) -or -not $read.Result) {
                 throw 'The controller reply was unavailable. Open fresh status before retrying.'
             }
@@ -183,7 +207,11 @@ function Send-ControlRequest([string]$Action, $Payload, [int]$TimeoutMillisecond
                 throw 'The controller identity changed. Try again.'
             }
             if ($null -ne $Progress -and $reply.step -is [string] -and $null -eq $reply.ok) {
-                $Progress.step = $reply.step
+                if ($Progress.step -cne $reply.step) {
+                    $Progress.feedback = ''
+                    $Progress.retry = $false
+                    $Progress.step = $reply.step
+                }
                 continue
             }
             if (-not $reply.ok) { throw $reply.message }

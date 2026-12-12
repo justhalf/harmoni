@@ -2,7 +2,9 @@
 
 The signed-in AV user's controller supervises one private Uvicorn worker, dedicated nginx and dedicated cloudflared. It uses a restricted per-user named pipe. Public nginx proxies three separately built origins and blocks the local operator endpoints. Session lock or a window close leaves the controller and worker running.
 
-During startup and shutdown the panel shows only the current operation and elapsed time. The controller reports steps over the command pipe as it checks the sites, waits for services and verifies recordings. Each step carries the same identity and nonce as the final reply. A step cannot confirm shutdown or extend the request deadline. Closing the panel does not cancel cleanup.
+During startup and shutdown the panel keeps the workflow timeline and status summary visible. The current step and elapsed time replace the action buttons. Dimmed results reflect the last known status. The controller reports steps over the command pipe as it checks the sites, waits for services and verifies recordings. Each step carries the same identity and nonce as the final reply. A step cannot confirm shutdown or extend the request deadline. Closing the panel does not cancel cleanup.
+
+The amber notice is timed from the last change of step. **Retry** checks the original controller process while the command owns the pipe. After a lost reply it requests status and checks any outstanding shutdown receipt. It never submits a second start or stop. A process check alone cannot confirm completion.
 
 | Contract | Scope and authority |
 | --- | --- |
