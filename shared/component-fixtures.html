@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Component fixtures · Harmoni</title>
+    <link rel="stylesheet" href="theme.css">
+    <style>
+        * { box-sizing: border-box; }
+        [hidden] { display: none !important; }
+        body { margin: 0; font: 100%/1.55 "DM Sans", "Segoe UI", sans-serif; background: var(--harmoni-canvas); color: var(--harmoni-text); }
+        header { background: var(--harmoni-masthead); padding: 1rem max(1rem, calc((100% - 44rem) / 2)); }
+        header img { display: block; width: 9rem; }
+        main { max-width: 46rem; margin: 2rem auto; padding: 0 1rem; }
+        h1, h2, p { margin: 0 0 .75rem; }
+        .controls { display: flex; flex-wrap: wrap; gap: .75rem 1.25rem; margin: 1.5rem 0; }
+        label { display: grid; gap: .25rem; }
+        select, button, textarea { font: inherit; color: inherit; background: var(--harmoni-field); border: 1px solid var(--harmoni-boundary); border-radius: .4rem; padding: .45rem .8rem; }
+        button { min-height: 2.75rem; background: var(--harmoni-primary); color: var(--harmoni-on-primary); }
+        button:disabled { background: var(--harmoni-field); color: var(--harmoni-secondary); }
+        :focus-visible { outline: 3px solid var(--harmoni-focus); outline-offset: 3px; }
+        section { border: 1px solid var(--harmoni-boundary); border-radius: .65rem; padding: 1.25rem; background: var(--harmoni-surface); }
+        dl { margin: 1rem 0; }
+        dt { font-weight: bold; }
+        dd { margin: .2rem 0 .8rem; overflow-wrap: anywhere; }
+        textarea { width: 100%; resize: vertical; }
+        #action { margin-top: .75rem; }
+    </style>
+</head>
+<body>
+    <header><img src="brand/assets/harmoni-lockup-night.svg" alt="Harmoni"></header>
+    <main>
+        <h1>Component fixtures</h1>
+        <p>Use this offline KU1 example to check appearance, keyboard focus and announcements.</p>
+        <div class="controls">
+            <label>Appearance <select id="appearance"><option value="system">System</option><option value="day">Day</option><option value="night">Night</option></select></label>
+            <label>Component state <select id="state">
+                <option value="loading">Loading</option><option value="empty">Empty</option>
+                <option value="populated" selected>Populated</option><option value="disabled">Disabled</option>
+                <option value="unavailable">Unavailable</option><option value="retrying">Retrying</option>
+                <option value="complete">Complete</option>
+            </select></label>
+        </div>
+        <section aria-labelledby="service">
+            <h2 id="service">KU1 · Passage review</h2>
+            <p id="status" role="status"></p>
+            <div id="passage" hidden>
+                <dl><dt>Indonesian source</dt><dd lang="id">Jangan putus asa.</dd>
+                    <dt>English translation</dt><dd id="translation"></dd></dl>
+                <label id="editor">English correction <textarea id="draft" rows="2">Do not lose hope.</textarea></label>
+            </div>
+            <button id="action" type="button" hidden></button>
+        </section>
+    </main>
+    <script>
+        const element = id => document.getElementById(id);
+        const state = element('state');
+        const action = element('action');
+        const draft = element('draft');
+        const variants = {
+            loading: { status: 'Loading KU1 passages…' },
+            empty: { status: 'Waiting for the first settled passage.' },
+            populated: { status: 'Revision 1 · Machine translation', passage: true, button: 'Publish correction' },
+            disabled: { status: 'Saving captions. Your edit stays on this device.', passage: true, button: 'Publish correction', disabled: true },
+            unavailable: { status: 'The audio clip is unavailable.', passage: true, button: 'Retry clip' },
+            retrying: { status: 'Checking clip availability…', passage: true, button: 'Checking clip…', disabled: true },
+            complete: { status: 'Revision 2 · English correction published by Maya', passage: true }
+        };
+        let retryTimer;
+        function show(value) {
+            clearTimeout(retryTimer);
+            state.value = value;
+            const view = variants[value];
+            element('passage').hidden = !view.passage;
+            element('editor').hidden = !['populated', 'disabled'].includes(value);
+            element('translation').textContent = value === 'complete' ? draft.value.trim() || 'Do not lose hope.' : 'Lose hope.';
+            action.hidden = !view.button;
+            action.disabled = Boolean(view.disabled) || (value === 'populated' && !draft.value.trim());
+            action.textContent = view.button || '';
+            element('status').textContent = view.status;
+        }
+        element('appearance').onchange = event => { document.documentElement.dataset.harmoniTheme = event.target.value; };
+        state.onchange = () => show(state.value);
+        draft.oninput = () => { if (state.value === 'populated') action.disabled = !draft.value.trim(); };
+        action.onclick = () => {
+            const retry = state.value === 'unavailable';
+            show(retry ? 'retrying' : 'complete');
+            state.focus();
+            if (retry) retryTimer = setTimeout(() => show('unavailable'), 1200);
+        };
+        show(state.value);
+    </script>
+</body>
+</html>

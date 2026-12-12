@@ -1,723 +1,930 @@
-/**
- * AdminApp.tsx — GPBB Harmoni Admin Dashboard
- *
- * This is the top-level admin component. It handles:
- * - Admin authentication via POST /api/admin/login (session token flow)
- * - Real-time server health polling (5-second interval)
- * - Passphrase management (generate, edit, apply + kick clients)
- * - Audio device selection (triggering cooperative restart on the server)
- * - Soniox translation toggle with optimistic UI
- *
- * Security note (Lesson #11): The login flow MUST await a 200 OK from the
- * server before setting isAuthenticated=true. A previous bug allowed any
- * non-empty password to bypass authentication entirely.
- */
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import AudioVisualizer from './components/AudioVisualizer';
-import LiveTranscription from './components/LiveTranscription';
+import Confirmation from './components/Confirmation';
+import LiveTranscription, { type BroadcastEvent, type CaptionState, type Passage } from './components/LiveTranscription';
+import RecordingDetails, { recordingLabel, recordingTone, needsRecovery, recoveryGuide, type Recording } from './components/RecordingDetails';
+import RehearsalDesk from './components/RehearsalDesk';
+import VerifierAccess from './components/VerifierAccess';
+import { ACTION, FIELD, FOCUS, PANEL, PRIMARY, SINGAPORE, formatSingaporeTime, json, operationId, type Appearance, type RequestAdmin, type Service } from './serviceDesk';
+import { configuredVerifierUrl } from './verifierAccess';
+import brand from '../../shared/brand/assets/harmoni-lockup-night.svg';
+import { refreshCurrentTab, watchWebUpdate } from '../../shared/web-update';
 
-const API_ENDPOINT = '/api/admin/token';
-const HEALTH_ENDPOINT = '/health';
-
+const AUDIENCE_URL = 'https://harmoni-gpbb.justhalf.page';
+const VERIFIER_URL = configuredVerifierUrl(import.meta.env.VITE_HARMONI_VERIFIER_URL) ?? 'https://harmoni-verifier-gpbb.justhalf.page';
+const SESSION_KEY = 'admin_refresh_token';
+const THEME_KEY = 'harmoni-admin-appearance';
+const NO_SERVICE: Service[] = [];
+const SERVICE_STATUS: Record<CaptionState, string> = {
+    standby: 'Standby', starting: 'Starting translation', live: 'Live', reconnecting: 'Reconnecting translation', ended: 'Session ended',
+};
 const WORD_BANK_NOUNS = ['ocean', 'coffee', 'mountain', 'river', 'sky', 'forest', 'island'];
 const WORD_BANK_ADJ = ['blue', 'morning', 'quiet', 'swift', 'deep', 'cool', 'bright'];
+const WORKSPACE_ACTION = `flex min-h-11 w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-sm font-semibold ${FOCUS}`;
+const WORKSPACE_EDGE = 'relative min-w-0 before:pointer-events-none before:absolute before:inset-y-0 before:-left-2 before:w-1 before:rounded-full data-[in-session=true]:before:bg-harmoni-focus';
+
+interface Device { index: number | string; name: string }
+interface HostInput {
+    index?: number | string | null;
+    name?: string | null;
+    channels?: number;
+    sample_rate?: number;
+    last_frame_at?: number | null;
+    signal?: string | boolean | null;
+}
+interface HostStatus {
+    run_id: string;
+    sequence: number;
+    service: Service | null;
+    services?: Service[];
+    observed_at?: number;
+    captions?: BroadcastEvent;
+    input?: HostInput;
+    passages?: Passage[];
+    interim?: { id?: string; en?: string } | null;
+    recording?: Recording | null;
+    recordings?: Recording[];
+    recording_outcomes?: Recording[];
+    rehearsal_active?: boolean;
+    provider?: {
+        last_audio_sent_at?: number | null;
+        last_caption_at?: number | null;
+        audio_backlog_seconds?: number | null;
+        delayed?: boolean;
+    } | null;
+    handoff?: { text: string; eligibility: string; audio: string };
+    active_clients?: number;
+    active_admins?: number;
+    audio_live?: boolean;
+    admission?: boolean | string;
+    storage_pending?: boolean;
+}
+interface Health extends BroadcastEvent { audio_live?: boolean }
+interface SessionCommand {
+    active: boolean;
+    service_id?: string;
+    run_id?: string;
+    expected_sequence?: number;
+    session_name?: string;
+    action_id: string;
+    expected_input?: number | string | null;
+    allow_end_rehearsal?: boolean;
+}
+interface StartReview {
+    kind: 'start';
+    name: string;
+    source: string;
+    input: number | string;
+    rehearsal: boolean;
+    runId?: string;
+}
+type Desk = 'live' | 'rehearsal' | 'audience' | 'verifiers';
+type ConfirmationState = StartReview | { kind: 'end'; command: SessionCommand; name: string } | { kind: 'passphrase'; value: string } | { kind: 'device'; value: string; name: string };
+
+const isStatus = (value: unknown): value is HostStatus => typeof value === 'object' && value !== null
+    && 'run_id' in value && typeof value.run_id === 'string' && 'sequence' in value && typeof value.sequence === 'number';
+const singaporeDay = new Intl.DateTimeFormat('sv-SE', { timeZone: SINGAPORE });
+const serviceDate = new Intl.DateTimeFormat('en-SG', { timeZone: SINGAPORE, day: 'numeric', month: 'short', year: 'numeric' });
+const serviceWeekday = new Intl.DateTimeFormat('en-SG', { timeZone: SINGAPORE, weekday: 'short' });
+function initialDesk(): Desk {
+    const desk = new URL(window.location.href).searchParams.get('desk');
+    return desk === 'verifiers' || desk === 'audience' || desk === 'rehearsal' ? desk : 'live';
+}
+
+function Masthead({ unsaved = false, busy = false }: { unsaved?: boolean; busy?: boolean }) {
+    const [updated, setUpdated] = useState(false);
+    useEffect(() => watchWebUpdate('admin', setUpdated), []);
+    return <header className="bg-harmoni-masthead text-harmoni-on-masthead">
+        <div className="mx-auto flex min-h-12 max-w-[90rem] items-center gap-2 px-3 sm:gap-3 sm:px-5 lg:px-6">
+            <img src={brand} alt="Harmoni" width="107" height="24" className="h-6 w-auto shrink-0" />
+            <span className="border-l border-current/30 pl-2 text-sm font-semibold sm:pl-3 sm:text-base">Admin Dashboard</span>
+        </div>
+        {updated && <div className="mx-auto flex max-w-[90rem] items-center gap-3 border-t border-current/20 px-3 text-sm sm:px-5 lg:px-6">
+            <span role="status">Dashboard updated.</span>
+            <button type="button" className="min-h-11 shrink-0 font-semibold underline underline-offset-4 disabled:opacity-60"
+                disabled={busy} onClick={() => refreshCurrentTab(unsaved)}>Refresh now</button>
+            <button type="button" className="min-h-11 shrink-0 font-semibold underline underline-offset-4" onClick={() => setUpdated(false)}>Dismiss</button>
+        </div>}
+    </header>;
+}
+
+function WorkspaceButton({ children, current, inSession = false, live = false, onClick }: {
+    children: ReactNode; current: boolean; inSession?: boolean; live?: boolean; onClick: () => void;
+}) {
+    const style = current
+        ? 'border-transparent bg-harmoni-primary text-harmoni-on-primary'
+        : 'border-transparent hover:bg-harmoni-inset';
+    return <button type="button" aria-current={current ? 'page' : undefined} data-in-session={inSession}
+        className={`${WORKSPACE_ACTION} ${style}`} onClick={onClick}>
+        <span className={live ? 'flex items-center gap-2 text-base font-bold' : ''}>
+            {live && <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" className="size-5 shrink-0">
+                <path d="M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4" />
+            </svg>}
+            {children}
+        </span>
+        <span className="flex shrink-0 items-center gap-2">
+            {inSession && <span className={`rounded-full border border-current px-2 py-0.5 text-xs ${current ? '' : 'text-harmoni-live'}`}>In session</span>}
+            {current && <span aria-hidden="true" className="text-base">✓</span>}
+        </span>
+    </button>;
+}
 
 function useWakeLock() {
-    const wakeLockRef = useRef<any>(null);
-
-    const requestWakeLock = useCallback(async () => {
-        if ('wakeLock' in navigator) {
-            try {
-                wakeLockRef.current = await (navigator as any).wakeLock.request('screen');
-            } catch (err: any) {
-                console.log(`${err.name}, ${err.message}`);
-            }
-        }
+    const lock = useRef<WakeLockSentinel | null>(null);
+    const wantsLock = useRef(false);
+    const release = useCallback(() => {
+        wantsLock.current = false;
+        void lock.current?.release().catch(() => {});
+        lock.current = null;
     }, []);
-
-    const releaseWakeLock = useCallback(async () => {
-        if (wakeLockRef.current !== null) {
-            await wakeLockRef.current.release();
-            wakeLockRef.current = null;
-        }
+    const hold = useCallback(async () => {
+        wantsLock.current = true;
+        if (!('wakeLock' in navigator) || lock.current?.released === false || document.visibilityState !== 'visible') return;
+        try {
+            const next = await navigator.wakeLock.request('screen');
+            if (wantsLock.current) lock.current = next;
+            else await next.release();
+        } catch { /* Wake lock requires browser support and can be declined. */ }
     }, []);
-
     useEffect(() => {
-        const handleVisibilityChange = async () => {
-            if (wakeLockRef.current !== null && document.visibilityState === 'visible') {
-                await requestWakeLock();
-            }
-        };
-
-        document.addEventListener('visibilitychange', handleVisibilityChange);
-        return () => {
-            document.removeEventListener('visibilitychange', handleVisibilityChange);
-            releaseWakeLock();
-        };
-    }, [requestWakeLock, releaseWakeLock]);
-
-    return { requestWakeLock, releaseWakeLock };
+        const onVisibility = () => { if (wantsLock.current) void hold(); };
+        document.addEventListener('visibilitychange', onVisibility);
+        return () => { document.removeEventListener('visibilitychange', onVisibility); release(); };
+    }, [hold, release]);
+    return { hold, release };
 }
 
 export default function AdminApp() {
-    const { requestWakeLock, releaseWakeLock } = useWakeLock();
-    const [adminPassword, setAdminPassword] = useState('');
-    const [adminSessionToken, setAdminSessionToken] = useState('');
-    const [isAuthenticated, setIsAuthenticated] = useState(false);
+    const [appearance, setAppearance] = useState<Appearance>(() => {
+        const stored = localStorage.getItem(THEME_KEY);
+        return stored === 'day' || stored === 'night' ? stored : 'system';
+    });
+    const updateAppearance = (value: Appearance) => {
+        document.documentElement.dataset.harmoniTheme = value;
+        localStorage.setItem(THEME_KEY, value);
+        setAppearance(value);
+    };
+    const { hold, release } = useWakeLock();
+    const [password, setPassword] = useState('');
+    const [token, setToken] = useState('');
+    const tokenRef = useRef('');
+    const [loginPending, setLoginPending] = useState(false);
     const [loginError, setLoginError] = useState('');
-
-    const [stats, setStats] = useState({ online: false, clients: 0, admins: 0, active: false });
-    const [serverReachable, setServerReachable] = useState(false);
-
-    const [draftPassphrase, setDraftPassphrase] = useState('');
+    const [desk, setDesk] = useState<Desk>(initialDesk);
+    const [rehearsalActive, setRehearsalActive] = useState(false);
+    const [more, setMore] = useState(false);
+    const [showAudio, setShowAudio] = useState(false);
+    const compactMeter = useRef<HTMLMeterElement>(null);
+    const morePanel = useRef<HTMLDivElement>(null);
+    const moreTrigger = useRef<HTMLButtonElement>(null);
+    const contentHeading = useRef<HTMLDivElement>(null);
+    const [confirmation, setConfirmation] = useState<ConfirmationState | null>(null);
+    const [status, setStatus] = useState<HostStatus | null>(null);
+    const [health, setHealth] = useState<Health>({});
+    const [reachable, setReachable] = useState<boolean | null>(null);
+    const pollNumber = useRef(0);
+    const [services, setServices] = useState<Service[]>([]);
+    const [serviceChoice, setServiceChoice] = useState<{ day: string; name: string }>();
+    const [customName, setCustomName] = useState('');
+    const [commandPending, setCommandPending] = useState(false);
+    const [commandError, setCommandError] = useState('');
+    const lastCommand = useRef<SessionCommand | null>(null);
+    const [devices, setDevices] = useState<Device[]>([]);
+    const [files, setFiles] = useState<string[]>([]);
+    const [input, setInput] = useState<number | string>('default');
+    const [channels, setChannels] = useState(1);
+    const [devicesPending, setDevicesPending] = useState(false);
+    const [audioError, setAudioError] = useState('');
+    const [sampleUrl, setSampleUrl] = useState('');
+    const [sampleError, setSampleError] = useState('');
+    const [playing, setPlaying] = useState(false);
+    const audioRef = useRef<HTMLAudioElement>(null);
     const [activePassphrase, setActivePassphrase] = useState('');
-    const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+    const [passphraseState, setPassphraseState] = useState<'checking' | 'current' | 'unavailable'>('checking');
+    const [lastVerified, setLastVerified] = useState<number>();
+    const [passphraseEdit, setPassphraseEdit] = useState<string | null>(null);
+    const draftPassphrase = passphraseEdit ?? activePassphrase;
+    const passphraseRequest = useRef(0);
+    const [saving, setSaving] = useState(false);
+    const [shareStatus, setShareStatus] = useState('');
+    const refreshInFlight = useRef<Promise<string | null> | null>(null);
 
-    const [audioDevices, setAudioDevices] = useState<{ index: number | string, name: string }[]>([]);
-    const [audioFiles, setAudioFiles] = useState<string[]>([]);
-    const [selectedAudioDevice, setSelectedAudioDevice] = useState<number | string>(-1);
-    const [activeChannels, setActiveChannels] = useState(1);
-    const [audioPlaybackMuted, setAudioPlaybackMuted] = useState(true);
-    const audioPlaybackRef = useRef<HTMLAudioElement>(null);
-
-    const toggleAudioPlayback = () => {
-        const audioEl = audioPlaybackRef.current;
-        if (!audioEl) return;
-
-        if (audioPlaybackMuted) {
-            audioEl.muted = false;
-            if (audioEl.readyState === 0) {
-                audioEl.load();
-            }
-            const playPromise = audioEl.play();
-            if (playPromise !== undefined) {
-                playPromise.catch(e => console.error("Audio playback failed (mobile policy?):", e));
-            }
-            setAudioPlaybackMuted(false);
-        } else {
-            audioEl.muted = true;
-            audioEl.pause();
-            setAudioPlaybackMuted(true);
-        }
-    };
-
-    const [sessionNameSelection, setSessionNameSelection] = useState('KU1');
-    const [customSessionName, setCustomSessionName] = useState('');
-
-    const handleLogin = async (e: React.FormEvent) => {
-        e.preventDefault();
-        requestWakeLock();
-        setLoginError('');
-        if (adminPassword.trim() !== "") {
-            try {
-                // AUTH FLOW (Lesson #11): We POST the password to the server and
-                // only grant access on a 200 OK with a valid session token. The
-                // raw password is cleared from React state immediately after.
-                const res = await fetch('/api/admin/login', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ password: adminPassword })
-                });
-
-                if (res.ok) {
-                    const data = await res.json();
-                    if (data.access_token && data.refresh_token) {
-                        const sToken = data.access_token;
-                        setAdminSessionToken(sToken);
-
-                        // Persist refresh token for auto-reconnects
-                        localStorage.setItem('admin_refresh_token', data.refresh_token);
-
-                        // SECURITY: Clear the raw password from React state. From this
-                        // point forward, only the opaque session token is used for auth.
-                        setAdminPassword('');
-
-                        setIsAuthenticated(true);
-                        // Immediately fetch dashboard data with the new token
-                        fetchStats(sToken);
-                        fetchInitialPassphrase(sToken);
-                    } else {
-                        setLoginError('Server returned unexpected format');
-                    }
-                } else {
-                    setLoginError('Invalid Admin Password');
-                }
-            } catch (err) {
-                setLoginError('Server unreachable');
-            }
-        }
-    };
-
-    /**
-     * Intercepts 401 Unauthorized errors from fetch calls, attempts to refresh the access
-     * token via the stored refresh token, and retries the original request if successful.
-     */
-    const fetchWithAuth = async (url: string, options: RequestInit = {}) => {
-        let res = await fetch(url, options);
-
-        if (res.status === 401) {
-            const refreshToken = localStorage.getItem('admin_refresh_token');
-            if (!refreshToken) {
-                handleLogout();
-                throw new Error("Session expired. No refresh token available.");
-            }
-
-            // Try refreshing the token
-            const refreshRes = await fetch('/api/admin/refresh', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ refresh_token: refreshToken })
-            });
-
-            if (refreshRes.ok) {
-                const refreshData = await refreshRes.json();
-                const newAccessToken = refreshData.access_token;
-
-                // Update React state safely (if it hasn't unmounted)
-                setAdminSessionToken(newAccessToken);
-
-                // Retry the original request with the *new* token
-                const newOptions = { ...options };
-                if (newOptions.headers) {
-                    (newOptions.headers as Record<string, string>)['Authorization'] = `Bearer ${newAccessToken}`;
-                }
-                return fetch(url, newOptions);
-            } else {
-                // Refresh failed (e.g. 12 hours expired or invalid)
-                handleLogout();
-                throw new Error("Session expired. Refresh failed.");
-            }
-        }
-
-        return res;
-    };
-
-    const handleLogout = () => {
-        setIsAuthenticated(false);
-        setAdminSessionToken('');
-        localStorage.removeItem('admin_refresh_token');
-        releaseWakeLock();
-    };
-
-    useEffect(() => {
-        // Auto-login if a refresh token exists on mount
-        const attemptAutoLogin = async () => {
-            const refreshToken = localStorage.getItem('admin_refresh_token');
-            if (refreshToken) {
-                try {
-                    const res = await fetch('/api/admin/refresh', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ refresh_token: refreshToken })
-                    });
-                    if (res.ok) {
-                        const data = await res.json();
-                        setAdminSessionToken(data.access_token);
-                        setIsAuthenticated(true);
-                        requestWakeLock();
-                        // Wait a moment and try connecting again, this time the
-                        // parent component will eventually pass down the new token
-                        fetchStats(data.access_token);
-                        fetchInitialPassphrase(data.access_token);
-                    } else {
-                        localStorage.removeItem('admin_refresh_token');
-                    }
-                } catch (e) {
-                    // Silently fail on network error, user can manually login when it's back
-                    console.error("Auto-login failed:", e);
-                }
-            }
-        };
-        attemptAutoLogin();
+    const applyToken = useCallback((value: string) => {
+        tokenRef.current = value;
+        setToken(value);
     }, []);
 
-    const fetchInitialPassphrase = async (sToken: string) => {
-        try {
-            const res = await fetchWithAuth('/api/admin/token', {
-                headers: { 'Authorization': `Bearer ${sToken}` }
-            });
-            if (res.ok) {
-                const data = await res.json();
-                if (data.active_token) {
-                    setActivePassphrase(data.active_token);
-                    setDraftPassphrase(prev => prev === '' ? data.active_token : prev);
-                }
+    const clearLogin = useCallback((error = '') => {
+        localStorage.removeItem(SESSION_KEY);
+        localStorage.removeItem('harmoni-transcription-v1');
+        applyToken('');
+        pollNumber.current++;
+        setStatus(null);
+        setHealth({});
+        setReachable(null);
+        setServices([]);
+        setServiceChoice(undefined);
+        setCustomName('');
+        setDesk(initialDesk());
+        setShowAudio(false);
+        setRehearsalActive(false);
+        setMore(false);
+        setConfirmation(null);
+        setActivePassphrase('');
+        setPassphraseState('checking');
+        setLastVerified(undefined);
+        setPassphraseEdit(null);
+        passphraseRequest.current++;
+        setLoginError(error);
+        setShareStatus('');
+        setCommandError('');
+        lastCommand.current = null;
+        release();
+    }, [applyToken, release]);
+
+    const refresh = useCallback((): Promise<string | null> => {
+        if (refreshInFlight.current) return refreshInFlight.current;
+        const handle = localStorage.getItem(SESSION_KEY);
+        if (!handle) return Promise.resolve(null);
+        const request = (async () => {
+            const response = await fetch('/api/admin/refresh', json({ refresh_token: handle }));
+            if (localStorage.getItem(SESSION_KEY) !== handle) return null;
+            if (response.status === 401 || response.status === 403) {
+                clearLogin('Admin session expired. Sign in again.');
+                return null;
             }
-        } catch (e) {
-            console.error("Failed to fetch initial passphrase", e);
-        }
-    };
+            if (!response.ok) throw new Error('Admin sign-in check unavailable');
+            const data = await response.json();
+            if (typeof data.access_token !== 'string' || !data.access_token) throw new Error('Invalid admin response');
+            if (typeof data.refresh_token === 'string') localStorage.setItem(SESSION_KEY, data.refresh_token);
+            applyToken(data.access_token);
+            return data.access_token as string;
+        })();
+        refreshInFlight.current = request;
+        void request.finally(() => { if (refreshInFlight.current === request) refreshInFlight.current = null; }).catch(() => {});
+        return request;
+    }, [applyToken, clearLogin]);
 
-    const fetchStats = async (sToken: string = adminSessionToken) => {
-        if (!sToken) return;
+    const requestAdmin: RequestAdmin = useCallback(async (path, options = {}) => {
+        const send = (value: string) => {
+            const headers = new Headers(options.headers);
+            headers.set('Authorization', `Bearer ${value}`);
+            return fetch(path, { ...options, headers, cache: 'no-store' });
+        };
+        const response = await send(tokenRef.current);
+        if (response.status !== 401) return response;
+        const fresh = await refresh();
+        return fresh ? send(fresh) : response;
+    }, [refresh]);
+
+    useEffect(() => { void refresh().catch(() => {}); }, [refresh]);
+
+    const signIn = async (event: FormEvent) => {
+        event.preventDefault();
+        if (loginPending || !password.trim()) return;
+        setLoginError('');
+        setLoginPending(true);
         try {
-            const res = await fetch(HEALTH_ENDPOINT).catch(() => new Response(JSON.stringify({ soniox_connected: false, active_clients: 0, soniox_activated: false }), { status: 503 }));
-            if (!res.ok) throw new Error("Server offline");
-            const data = await res.json();
-            setStats({ online: data.soniox_connected, clients: data.active_clients, admins: data.active_admins || 0, active: data.soniox_activated });
-            setServerReachable(true);
-            // Sync audio device from health poll (for multi-admin consistency)
-            if (data.audio_device_index !== undefined) {
-                setSelectedAudioDevice(data.audio_device_index ?? -1);
-                setActiveChannels(data.audio_device_channels ?? 1);
+            const response = await fetch('/api/admin/login', json({ password }));
+            if (response.status === 401 || response.status === 403) {
+                setLoginError('Invalid admin password.');
+                return;
             }
-        } catch (e) {
-            // Silently handle expected network failures when the server is down
-            setStats({ online: false, clients: 0, admins: 0, active: false });
-            setServerReachable(false);
-        }
+            if (!response.ok) throw new Error();
+            const data = await response.json();
+            if (!data.access_token || !data.refresh_token) throw new Error();
+            localStorage.setItem(SESSION_KEY, data.refresh_token);
+            applyToken(data.access_token);
+            setPassword('');
+            void hold();
+        } catch {
+            setLoginError('Server unreachable. Try signing in again.');
+        } finally { setLoginPending(false); }
     };
 
-    const handleLiveTranscriptionEvent = (payload: any) => {
-        if (payload.type === 'status') {
-            setStats(prev => ({
-                ...prev,
-                active: payload.soniox_activated ?? prev.active,
-                online: payload.soniox_connected ?? prev.online,
-                ...(!payload.soniox_activated ? { online: false } : {})
-            }));
-            // Sync audio device selection from other admins
-            if (payload.audio_device_index !== undefined) {
-                setSelectedAudioDevice(prev => {
-                    const newVal = payload.audio_device_index ?? -1;
-                    if (newVal !== prev) setAudioPlaybackMuted(true); // auto-mute on external change
-                    return newVal;
-                });
-                setActiveChannels(payload.audio_device_channels ?? 1);
-            }
-        } else if (payload.type === 'health') {
-            setStats(prev => ({ ...prev, clients: payload.active_clients ?? prev.clients, admins: payload.active_admins ?? prev.admins }));
+    const signOut = () => {
+        if (tokenRef.current) {
+            void fetch('/api/admin/logout', {
+                method: 'POST', keepalive: true, headers: { Authorization: `Bearer ${tokenRef.current}` },
+            }).catch(() => {});
         }
+        clearLogin();
     };
 
-    const toggleSession = async () => {
-        const newActiveState = !stats.active;
-        // Construct the session name if we're starting a new session
-        let sessionNameToSend = '';
-        if (newActiveState) {
-            const dateStr = new Date().toISOString().split('T')[0];
-            const baseName = sessionNameSelection === 'Custom' ? customSessionName : sessionNameSelection;
-            sessionNameToSend = `${dateStr}-${baseName}`;
-        }
-
-        // OPTIMISTIC UI: Update the toggle visually before the server responds.
-        setStats(prev => ({
-            ...prev,
-            active: newActiveState,
-            ...(!newActiveState ? { online: false } : {})
-        }));
-
+    const reconcile = useCallback(async (): Promise<HostStatus | null> => {
+        const requestNumber = ++pollNumber.current;
         try {
-            await fetchWithAuth('/api/admin/session/toggle', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${adminSessionToken}`
-                },
-                body: JSON.stringify({ active: newActiveState, session_name: sessionNameToSend })
-            });
-            fetchStats();
-        } catch (e) {
-            console.error("Failed to toggle Session", e);
-        }
-    };
-
-    const fetchAudioDevices = async () => {
-        if (!adminSessionToken) return;
-        try {
-            const res = await fetchWithAuth('/api/admin/audio-devices', {
-                headers: { 'Authorization': `Bearer ${adminSessionToken}` }
-            });
-            if (res.ok) {
-                const data = await res.json();
-                setAudioDevices(data.devices || []);
-                setAudioFiles(data.audio_files || []);
-                setSelectedAudioDevice(data.active_device_index !== null && data.active_device_index !== undefined ? data.active_device_index : -1);
-                setActiveChannels(data.active_channels || 1);
+            const response = await requestAdmin('/api/admin/service-status');
+            if (!response.ok && response.status !== 404) throw new Error();
+            const body: unknown = response.ok ? await response.json() : null;
+            if (isStatus(body)) {
+                if (requestNumber !== pollNumber.current) return null;
+                setStatus(previous => previous?.run_id === body.run_id && previous.sequence > body.sequence ? previous : body);
+                if (body.services) setServices(body.services);
+                if (body.input && 'index' in body.input) setInput(body.input.index ?? 'default');
+                if (body.input?.channels) setChannels(body.input.channels);
+                setReachable(true);
+                return body;
             }
-        } catch (e) {
-            console.error("Failed to fetch audio devices", e);
+            const legacyResponse = await fetch('/health');
+            if (!legacyResponse.ok) throw new Error();
+            const legacy: Health = await legacyResponse.json();
+            if (requestNumber !== pollNumber.current) return null;
+            setHealth(legacy);
+            if (legacy.audio_device_index !== undefined) setInput(legacy.audio_device_index ?? 'default');
+            if (legacy.audio_device_channels) setChannels(legacy.audio_device_channels);
+            setReachable(true);
+            return null;
+        } catch {
+            if (requestNumber === pollNumber.current) setReachable(false);
+            return null;
         }
-    };
+    }, [requestAdmin]);
 
-    const handleAudioDeviceChange = async (e: React.ChangeEvent<HTMLSelectElement>) => {
-        const value = e.target.value;
-        let newDeviceIndex: number | string;
-        if (value.startsWith('file:')) {
-            newDeviceIndex = value;
-        } else {
-            newDeviceIndex = parseInt(value, 10);
-        }
-        setSelectedAudioDevice(newDeviceIndex);
-        setAudioPlaybackMuted(true); // auto-mute on device change
-
+    const loadDevices = useCallback(async () => {
+        setDevicesPending(true);
+        setAudioError('');
         try {
-            const res = await fetchWithAuth('/api/admin/audio-device', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${adminSessionToken}`
-                },
-                body: JSON.stringify({ device_index: newDeviceIndex })
-            });
-            if (res.ok) {
-                const data = await res.json();
-                setActiveChannels(data.active_channels || 1);
+            const response = await requestAdmin('/api/admin/audio-devices');
+            if (!response.ok) throw new Error();
+            const data = await response.json();
+            setDevices(data.devices ?? []);
+            setFiles(data.audio_files ?? []);
+            if (data.active_device_index !== undefined) setInput(data.active_device_index ?? 'default');
+            if (data.active_channels) setChannels(data.active_channels);
+        } catch { setAudioError('Audio sources could not be loaded. Try refreshing them.'); }
+        finally { setDevicesPending(false); }
+    }, [requestAdmin]);
+
+    const confirmPassphrase = useCallback((value: string) => {
+        setActivePassphrase(value);
+        setLastVerified(Date.now());
+        setPassphraseState('current');
+    }, []);
+
+    const loadPassphrase = useCallback(async (): Promise<string | null> => {
+        const request = ++passphraseRequest.current;
+        setPassphraseState('checking');
+        setShareStatus('');
+        try {
+            const response = await requestAdmin('/api/admin/token');
+            if (!response.ok) throw new Error();
+            const data = await response.json();
+            if (request !== passphraseRequest.current) return null;
+            if (typeof data.active_token !== 'string' || !data.active_token) throw new Error();
+            confirmPassphrase(data.active_token);
+            return data.active_token;
+        } catch {
+            if (request === passphraseRequest.current) {
+                setActivePassphrase('');
+                setPassphraseState('unavailable');
             }
-        } catch (e) {
-            console.error("Failed to update audio device", e);
+            return null;
         }
-    };
+    }, [confirmPassphrase, requestAdmin]);
+
+    const signedIn = Boolean(token);
+    useEffect(() => {
+        if (!signedIn) return;
+        void reconcile();
+        void loadDevices();
+        const polling = window.setInterval(() => void reconcile(), 2500);
+        return () => window.clearInterval(polling);
+    }, [signedIn, reconcile, loadDevices]);
 
     useEffect(() => {
-        if (!isAuthenticated || !adminSessionToken) return;
-        const interval = setInterval(() => fetchStats(adminSessionToken), 5000); // Poll health stats
-        fetchAudioDevices();
-        return () => clearInterval(interval);
-    }, [isAuthenticated, adminSessionToken]);
+        if (!signedIn || desk !== 'audience') return;
+        void loadPassphrase();
+    }, [signedIn, desk, loadPassphrase]);
 
-    const generateRandomPassphrase = () => {
-        const adj = WORD_BANK_ADJ[Math.floor(Math.random() * WORD_BANK_ADJ.length)];
-        const noun = WORD_BANK_NOUNS[Math.floor(Math.random() * WORD_BANK_NOUNS.length)];
-        const num = Math.floor(Math.random() * 99) + 1;
-        setDraftPassphrase(`${adj}-${noun}-${num}`);
+    useEffect(() => {
+        if (!signedIn || desk !== 'audience' || saving) return;
+        const check = () => { if (document.visibilityState === 'visible') void loadPassphrase(); };
+        document.addEventListener('visibilitychange', check);
+        return () => document.removeEventListener('visibilitychange', check);
+    }, [signedIn, desk, saving, loadPassphrase]);
+
+    useEffect(() => {
+        if (!more) return;
+        document.getElementById('admin-menu')?.scrollIntoView?.({ block: 'nearest' });
+        const close = (event: PointerEvent) => {
+            if (event.target instanceof Node && !morePanel.current?.contains(event.target)) setMore(false);
+        };
+        document.addEventListener('pointerdown', close);
+        return () => document.removeEventListener('pointerdown', close);
+    }, [more]);
+
+    const sample = typeof input === 'string' && input.startsWith('file:') ? input.slice(5) : '';
+    useEffect(() => {
+        setSampleUrl('');
+        setSampleError('');
+        setPlaying(false);
+        if (!signedIn || !sample || desk !== 'live') return;
+        let stopped = false;
+        let url = '';
+        const abort = new AbortController();
+        void (async () => {
+            try {
+                const response = await requestAdmin(`/api/admin/samples/${encodeURIComponent(sample)}`, { signal: abort.signal });
+                if (!response.ok) throw new Error();
+                const blob = await response.blob();
+                if (stopped) return;
+                url = URL.createObjectURL(blob);
+                setSampleUrl(url);
+            } catch { if (!stopped) setSampleError('The selected sample could not be loaded for audition.'); }
+        })();
+        return () => {
+            stopped = true;
+            abort.abort();
+            if (url) URL.revokeObjectURL(url);
+        };
+    }, [signedIn, desk, sample, requestAdmin]);
+
+    const captionState = status?.captions?.caption_state ?? health.caption_state ?? (health.soniox_activated ? health.soniox_connected ? 'live' : 'starting' : 'standby');
+    const active = status ? Boolean(status.service?.state === 'live' || status.service?.state === 'ending' || status.captions?.soniox_activated) : Boolean(health.soniox_activated);
+    const activeName = status?.service?.name ?? 'Current service';
+    // The booth prepares a service on its current Singapore date. A live
+    // service keeps its original date even if it crosses midnight.
+    const boothDay = singaporeDay.format(status?.observed_at ? status.observed_at * 1000 : Date.now());
+    const serviceDay = active && status?.service?.day ? status.service.day : boothDay;
+    const latestServices = services.length ? services : status?.services ?? NO_SERVICE;
+    const serviceDateValue = new Date(`${serviceDay}T00:00:00+08:00`);
+    // Suggest KU2 once KU1 finishes today, while respecting a manual choice
+    // across status polls until the service starts or the booth day changes.
+    const suggestKU2 = status?.service?.day === boothDay && status.service.name === 'KU1' && status.service.state === 'ended'
+        && !latestServices.some(service => service.day === boothDay && service.name === 'KU2' && service.state === 'ended');
+    const sessionSelection = serviceChoice?.day === boothDay ? serviceChoice.name : suggestKU2 ? 'KU2' : 'KU1';
+    const selectedName = sessionSelection === 'Custom' ? customName.trim() : sessionSelection;
+    useEffect(() => {
+        if (active) setServiceChoice(undefined);
+    }, [active]);
+    const currentDeviceName = input === -1 ? 'Disabled' : sample || devices.find(device => device.index === input)?.name
+        || status?.input?.name || (input === 'default' ? 'System default input' : 'Current input (unlisted)');
+    const unlisted = typeof input === 'number' && input >= 0 && !devices.some(device => device.index === input);
+    const age = (stamp?: number | null) => stamp ? Math.max(0, (status?.observed_at ?? Date.now() / 1000) - stamp) : null;
+    const ageLabel = (stamp?: number | null) => {
+        const seconds = age(stamp);
+        return !reachable ? 'Unavailable' : seconds === null ? 'Waiting' : seconds < 60 ? `${seconds.toFixed(1)} s ago` : formatSingaporeTime(stamp);
+    };
+    const arrived = status?.audio_live ?? (status?.input?.last_frame_at ? (age(status.input.last_frame_at) ?? Infinity) < 5 : health.audio_live ?? false);
+    const signal = status?.input?.signal === 'moving' || status?.input?.signal === true;
+    const inputStatus = reachable === null ? 'Checking audio input…' : !reachable ? 'Audio status unavailable' : input === -1 ? 'Input disabled'
+        : signal ? 'Signal moving' : status?.input?.signal === 'quiet' ? 'No signal'
+            : status?.input?.signal === 'unavailable' ? 'Input unavailable' : arrived ? 'Audio arriving' : 'No recent audio';
+    const inputColor = reachable === null ? 'text-harmoni-muted' : !reachable || input === -1 || status?.input?.signal === 'unavailable'
+        ? 'text-harmoni-fault' : signal ? 'text-harmoni-live' : 'text-harmoni-caution';
+    const outcomes = status?.recording_outcomes?.length ? status.recording_outcomes : status?.recording ? [status.recording] : [];
+    const recordingName = (record: Recording) => record.service_name ??
+        latestServices.find(service => service.service_id === record.service_id)?.name ?? activeName;
+    const record = outcomes.find(item => item.service_id === status?.service?.service_id) ?? status?.recording;
+    const faults = outcomes.filter(needsRecovery).sort((a, b) => Number(b.state === 'failed') - Number(a.state === 'failed'));
+    const delayed = active && status?.provider?.delayed;
+    const provider = status?.provider;
+    const listeners = status?.active_clients ?? health.active_clients ?? 0;
+    const admins = status?.active_admins ?? health.active_admins ?? 0;
+    const statusLabel = reachable === null ? 'Checking server' : !reachable ? 'Server offline'
+        : status?.service?.state === 'ending' ? 'Finishing captions'
+            : status?.service?.state === 'interrupted' ? 'Session interrupted'
+                : delayed && captionState === 'live' ? 'Translation delayed'
+                    : captionState === 'live' && status?.passages?.length === 0 ? 'Waiting for speech' : SERVICE_STATUS[captionState];
+    const startProblem = reachable === false ? 'Reconnect to the host before starting captions.' : input === -1 ? 'Select an audio input before starting captions.'
+        : !selectedName ? 'Enter a name for the custom service.' : devicesPending ? 'Checking audio input…' : '';
+    const statusColor = reachable === false ? 'text-harmoni-fault' : !delayed && captionState === 'live' ? 'text-harmoni-live' : active ? 'text-harmoni-caution' : 'text-harmoni-muted';
+
+    const changeDesk = (next: Desk) => {
+        const url = new URL(window.location.href);
+        if (next !== 'live') url.searchParams.set('desk', next);
+        else url.searchParams.delete('desk');
+        window.history.replaceState(window.history.state, '', url);
+        setDesk(next);
+        setMore(false);
+        setShowAudio(false);
+        if (next !== 'rehearsal') setRehearsalActive(false);
+        if (next === 'audience') {
+            setPassphraseState('checking');
+            if (next === desk && !saving) void loadPassphrase();
+        } else if (desk === 'audience' && !saving) {
+            passphraseRequest.current++;
+            setActivePassphrase('');
+            setPassphraseState('checking');
+            setShareStatus('');
+        }
+        if (next !== 'live') audioRef.current?.pause();
+        requestAnimationFrame(() => {
+            if (next === 'live') moreTrigger.current?.focus();
+            else contentHeading.current?.focus();
+        });
     };
 
-    const savePassphrase = async () => {
-        setSaveStatus('saving');
+    const prepare = async (name = selectedName): Promise<Service | null> => {
+        if (!name || !reachable) return null;
+        const prior = latestServices.find(service => service.name === name && service.day === serviceDay && service.state === 'prepared');
+        if (prior) return prior;
+        const response = await requestAdmin('/api/admin/services', json({ name, expected_sequence: status?.sequence }));
+        if (!response.ok) throw new Error();
+        const service: Service = await response.json();
+        setServices(previous => [...previous.filter(item => item.service_id !== service.service_id), service]);
+        return service;
+    };
+
+    const runCommand = async (command: SessionCommand) => {
+        lastCommand.current = command;
         try {
-            const res = await fetchWithAuth(API_ENDPOINT, {
-                method: 'POST',
-                headers: {
-                    'Authorization': `Bearer ${adminSessionToken}`,
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({ new_token: draftPassphrase })
-            });
-            if (res.ok) {
-                setSaveStatus('saved');
-                setActivePassphrase(draftPassphrase);
-                setTimeout(() => setSaveStatus('idle'), 2000);
-            } else {
-                setSaveStatus('error');
+            const response = await requestAdmin('/api/admin/session/toggle', json(command));
+            if (!response.ok) {
+                const body = await response.json().catch(() => ({}));
+                if (response.status === 409) {
+                    lastCommand.current = null;
+                    await reconcile();
+                    setCommandError('The service changed before your request was applied. Review the confirmed status and try again.');
+                    return;
+                }
+                if (response.status === 503 && !command.active && typeof body.detail === 'string') {
+                    await reconcile();
+                    setCommandError(body.detail);
+                    return;
+                }
+                if (response.status === 400 && typeof body.detail === 'string') {
+                    lastCommand.current = null;
+                    setCommandError(body.detail);
+                    return;
+                }
+                throw new Error();
             }
-        } catch (e) {
-            setSaveStatus('error');
+            lastCommand.current = null;
+            await reconcile();
+        } catch {
+            const known = await reconcile();
+            if (known?.service?.service_id === command.service_id && (known?.service?.state === (command.active ? 'live' : 'ended'))) {
+                lastCommand.current = null;
+                return;
+            }
+            setCommandError(command.active ? 'The session could not be started. Check the confirmed status and try again.' : 'The session could not be ended. Check the confirmed status and try again.');
         }
     };
 
-    if (!isAuthenticated) {
-        return (
-            <div className="flex min-h-[100dvh] items-center justify-center bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-slate-900 via-gray-900 to-black font-sans">
-                <form onSubmit={handleLogin} className="bg-slate-800/50 backdrop-blur-xl p-10 rounded-2xl shadow-2xl border border-slate-700/50 max-w-sm w-full mx-4">
-                    <div className="flex justify-center mb-6">
-                        <div className="p-3 bg-indigo-500/20 rounded-xl">
-                            <svg className="w-8 h-8 text-indigo-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
-                            </svg>
-                        </div>
+    const requestStart = async (review?: StartReview) => {
+        const rehearsal = rehearsalActive || Boolean(status?.rehearsal_active);
+        if (review && (active || !reachable || startProblem || review.runId !== status?.run_id || review.name !== selectedName
+            || review.input !== input || (rehearsal && !review.rehearsal))) {
+            setCommandError('The service or audio input changed. Check the current settings before starting.');
+            return;
+        }
+        if (commandPending || !reachable || startProblem || active) return;
+        if (!review && (sample || rehearsal)) {
+            setConfirmation({ kind: 'start', name: selectedName, source: currentDeviceName,
+                input, rehearsal, runId: status?.run_id });
+            return;
+        }
+        setCommandPending(true);
+        setCommandError('');
+        try {
+            const service = status ? await prepare() : null;
+            const updated = status ? await reconcile() : null;
+            if (status && (!service || !updated || updated.service?.state === 'live' || updated.run_id !== status.run_id)) {
+                setCommandError('The host or service changed. Review the confirmed status before starting.');
+                return;
+            }
+            if ((updated?.input && 'index' in updated.input && (updated.input.index ?? 'default') !== input)
+                || (updated?.rehearsal_active && !review?.rehearsal)) {
+                setCommandError('The production source or rehearsal changed. Check the current settings before starting.');
+                return;
+            }
+            const before = updated ?? status;
+            const previous = lastCommand.current;
+            const action = previous?.active && previous.service_id === service?.service_id && previous.expected_sequence === before?.sequence ? previous.action_id : operationId();
+            await runCommand({ active: true, service_id: service?.service_id, run_id: before?.run_id,
+                expected_input: input === 'default' ? null : input, allow_end_rehearsal: review?.rehearsal ?? false,
+                expected_sequence: before?.sequence, session_name: status ? undefined : `${serviceDay}-${selectedName}`, action_id: action });
+        } catch {
+            setCommandError('The session could not be prepared. Check the confirmed status and try again.');
+        } finally { setCommandPending(false); }
+    };
+
+    const retryEnd = status?.service?.state === 'ending' && lastCommand.current?.active === false
+        && status.service.service_id === lastCommand.current?.service_id;
+    const requestEnd = () => {
+        const previous = lastCommand.current;
+        if (retryEnd && previous) {
+            setCommandPending(true);
+            setCommandError('');
+            void runCommand(previous).finally(() => setCommandPending(false));
+            return;
+        }
+        const action = previous?.active === false && previous.service_id === status?.service?.service_id && previous.expected_sequence === status?.sequence ? previous.action_id : operationId();
+        setConfirmation({ kind: 'end', name: activeName, command: { active: false, service_id: status?.service?.service_id,
+            run_id: status?.run_id, expected_sequence: status?.sequence, action_id: action } });
+    };
+
+    const applyDevice = async (value: string) => {
+        setDevicesPending(true);
+        setAudioError('');
+        const index = value === 'default' ? null : value.startsWith('file:') ? value : Number(value);
+        try {
+            const response = await requestAdmin('/api/admin/audio-device', json({ device_index: index }));
+            if (!response.ok) throw new Error();
+            const data = await response.json();
+            setInput(data.active_device_index ?? 'default');
+            setChannels(data.active_channels ?? 1);
+            await reconcile();
+        } catch { setAudioError('The audio source could not be changed. Check the source and try again.'); }
+        finally { setDevicesPending(false); }
+    };
+
+    const toggleSample = async () => {
+        const audio = audioRef.current;
+        if (!audio) return;
+        if (!audio.paused) { audio.pause(); audio.muted = true; return; }
+        setSampleError('');
+        try { audio.muted = false; await audio.play(); }
+        catch { audio.muted = true; setSampleError('The sample could not be played on this device.'); }
+    };
+
+    const applyPassphrase = async (value: string) => {
+        const request = ++passphraseRequest.current;
+        setSaving(true);
+        setShareStatus('');
+        try {
+            const response = await requestAdmin('/api/admin/token', json({ new_token: value }));
+            if (request !== passphraseRequest.current) return;
+            if (!response.ok) throw new Error();
+            confirmPassphrase(value);
+            setPassphraseEdit(null);
+            setShareStatus('Passphrase updated.');
+        } catch {
+            if (request !== passphraseRequest.current) return;
+            const current = await loadPassphrase();
+            if (current === value) {
+                setPassphraseEdit(null);
+                setShareStatus('Passphrase updated.');
+            } else if (current) {
+                setShareStatus('The change was not applied. The current passphrase is shown.');
+            }
+        } finally { setSaving(false); }
+    };
+
+    const copy = async (value: string, label: string) => {
+        const request = passphraseRequest.current;
+        try {
+            await navigator.clipboard.writeText(value);
+            if (request === passphraseRequest.current) setShareStatus(`${label} copied.`);
+        } catch {
+            if (request === passphraseRequest.current) setShareStatus(`Select the ${label.toLowerCase()} to copy it manually.`);
+        }
+    };
+
+    const copyPassphrase = async () => {
+        // Another operator may have changed the passphrase since the desk opened.
+        const confirmed = await loadPassphrase();
+        if (confirmed) await copy(confirmed, 'Passphrase');
+    };
+
+    const handleCaptionEvent = (payload: BroadcastEvent) => {
+        if (payload.type === 'status' || payload.type === 'health') {
+            setHealth(previous => ({ ...previous, ...payload }));
+            if (payload.type === 'status') void reconcile();
+        }
+    };
+
+    if (!signedIn) return <div className="min-h-[100dvh] bg-harmoni-shell text-harmoni-ivory">
+        <Masthead busy={loginPending} unsaved={Boolean(password)} />
+        <main className="mx-auto max-w-md px-4 py-10">
+            <form onSubmit={signIn} className={`${PANEL} grid gap-4`}>
+                <h1 className="text-2xl font-bold">Sign in to the Admin Dashboard</h1>
+                <label className="grid gap-1 text-sm font-semibold">Admin password<input type="password" autoComplete="current-password" className={FIELD}
+                    value={password} onChange={event => { setPassword(event.target.value); setLoginError(''); }} placeholder="Enter admin password"
+                    aria-describedby="password-help" required disabled={loginPending} /></label>
+                <p id="password-help" className="text-sm text-harmoni-muted">Use the password from <strong>Maintenance → Set access</strong> in the Harmoni Control Panel.</p>
+                {loginError && <p className="text-sm text-harmoni-fault" role="alert">{loginError}</p>}
+                <button type="submit" disabled={loginPending} className={PRIMARY}>{loginPending ? 'Signing in…' : 'Sign in'}</button>
+            </form>
+        </main>
+    </div>;
+
+    return <div className="min-h-[100dvh] bg-harmoni-shell text-harmoni-ivory">
+        <Masthead busy={saving || commandPending} unsaved={passphraseEdit !== null && passphraseEdit !== activePassphrase} />
+        <main className="mx-auto max-w-[90rem] space-y-3 px-3 py-3 sm:px-5 lg:px-6">
+            <div className={`${PANEL} grid grid-cols-[minmax(0,1fr)_auto] items-end gap-2 sm:grid-cols-[minmax(0,1fr)_auto_auto] sm:gap-x-3 ${active ? 'active-service-controls' : ''}`}>
+                <div className="col-span-full flex min-w-0 flex-wrap items-end gap-x-4 gap-y-2 sm:col-span-1">
+                    <div className="grid gap-1 text-xs font-semibold">
+                        <span>Date <span className="font-normal text-harmoni-muted">(SGT)</span></span>
+                        <time dateTime={serviceDay} className={`flex items-center text-base font-bold tabular-nums ${active ? 'min-h-7 sm:min-h-11' : 'min-h-11'}`}>
+                            <span className="mr-1 hidden min-[430px]:inline">{serviceWeekday.format(serviceDateValue)},</span>
+                            {serviceDate.format(serviceDateValue)}
+                        </time>
                     </div>
-                    <h2 className="text-white text-2xl font-semibold mb-8 text-center tracking-tight">GPBB Harmoni Admin</h2>
-                    <input
-                        type="password"
-                        value={adminPassword}
-                        onChange={(e) => setAdminPassword(e.target.value)}
-                        placeholder="Enter Admin Password"
-                        className="w-full p-3 mb-4 bg-slate-900/50 text-white border border-slate-700/50 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 placeholder-slate-500 transition-all"
-                    />
-                    {loginError && (
-                        <div className="mb-4 text-rose-400 text-sm font-medium text-center">
-                            {loginError}
+                    {!active ? <>
+                        <label className="grid min-w-0 flex-[1_1_7rem] gap-1 text-xs font-semibold sm:flex-none">Service<select aria-label="Service" value={sessionSelection} className={`${FIELD} w-full`} onChange={event => setServiceChoice({ day: boothDay, name: event.target.value })} disabled={commandPending || !reachable}>
+                            <option value="KU1">KU 1</option><option value="KU2">KU 2</option><option value="Custom">Custom service</option>
+                        </select></label>
+                        {sessionSelection === 'Custom' && <label className="grid min-w-0 flex-[1_1_12rem] gap-1 text-xs font-semibold">Service name<input value={customName} className={FIELD} onChange={event => setCustomName(event.target.value)} maxLength={100} disabled={commandPending || !reachable} /></label>}
+                    </> : <div className="grid min-w-0 flex-1 gap-1 text-xs font-semibold">
+                        Service
+                        <h1 title={activeName} className="flex min-h-7 items-center text-lg font-bold sm:min-h-11 sm:text-xl"><span className="line-clamp-2 break-words [overflow-wrap:anywhere]">{activeName}</span></h1>
+                    </div>}
+                </div>
+                <button type="button" onClick={active ? requestEnd : () => void requestStart()} disabled={!reachable || commandPending || (status?.service?.state === 'ending' && !retryEnd) || (!active && Boolean(startProblem))}
+                    aria-describedby={!active && startProblem ? 'start-problem' : undefined} className={active ? `${ACTION} text-harmoni-fault` : PRIMARY}>
+                    {retryEnd && !commandPending ? 'Retry finalizing' : commandPending || status?.service?.state === 'ending' ? 'Confirming…' : active ? 'End session' : 'Start session'}
+                </button>
+                <div ref={morePanel} className="relative ml-auto shrink-0" onBlur={event => {
+                    if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) setMore(false);
+                }} onKeyDown={event => {
+                    if (event.key === 'Escape' && more) { setMore(false); moreTrigger.current?.focus(); }
+                }}>
+                    <button ref={moreTrigger} type="button" className={ACTION} aria-expanded={more} aria-controls={more ? 'admin-menu' : undefined} onClick={() => setMore(!more)}>More</button>
+                    {more && <nav id="admin-menu" aria-label="Admin workspace" className="absolute right-0 top-full z-20 mt-2 grid max-h-[min(65dvh,calc(100dvh_-_11rem))] w-72 max-w-[calc(100vw_-_3rem)] gap-2 overflow-y-auto overscroll-contain rounded-xl border border-harmoni-border bg-harmoni-surface p-2 shadow-lg">
+                        <div role="group" aria-label="Service" className="grid gap-1">
+                            <p aria-hidden="true" className="px-3 text-xs font-bold text-harmoni-muted">Service</p>
+                            <WorkspaceButton live current={desk === 'live'} inSession={active} onClick={() => changeDesk('live')}>Live service</WorkspaceButton>
+                            <WorkspaceButton current={desk === 'rehearsal'} inSession={rehearsalActive} onClick={() => changeDesk('rehearsal')}>Private rehearsal</WorkspaceButton>
                         </div>
-                    )}
-                    <button className="w-full bg-gradient-to-r from-indigo-500 to-blue-600 hover:from-indigo-400 hover:to-blue-500 text-white font-medium py-3 rounded-xl shadow-lg shadow-indigo-500/20 transition-all transform hover:scale-[1.02]">
-                        Authenticate
-                    </button>
-                </form>
+                        <div role="group" aria-label="Dashboards" className="grid gap-1 border-t border-harmoni-divider pt-2">
+                            <p aria-hidden="true" className="px-3 text-xs font-bold text-harmoni-muted">Dashboards</p>
+                            <WorkspaceButton current={desk === 'audience'} onClick={() => changeDesk('audience')}>Client Dashboard</WorkspaceButton>
+                            <WorkspaceButton current={desk === 'verifiers'} onClick={() => changeDesk('verifiers')}>Verifiers Dashboard</WorkspaceButton>
+                        </div>
+                        <div role="group" aria-label="Account" className="border-t border-harmoni-divider pt-2">
+                            <button type="button" className={`${WORKSPACE_ACTION} border-transparent hover:bg-harmoni-inset`} onClick={signOut}>Log out</button>
+                        </div>
+                    </nav>}
+                </div>
+                <div className="col-span-full flex w-full flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                    <p role="status" className={`font-semibold ${statusColor}`}><span aria-hidden="true">{captionState === 'live' && reachable && !delayed ? '● ' : reachable === false || delayed ? '! ' : '○ '}</span>{statusLabel}</p>
+                    {active && <p className={`font-semibold ${recordingTone(reachable ? record?.state : undefined)}`}>
+                        <span aria-hidden="true">{!reachable || !record || record.state === 'pending' ? '○ ' : needsRecovery(record) ? '! ' : '● '}</span>
+                        {!reachable ? 'Recording unknown' : record ? recordingLabel(record.state, record.problem) : 'Recording status pending'}
+                    </p>}
+                    {!active && startProblem && <p id="start-problem" className="text-harmoni-caution">{startProblem}</p>}
+                    {!active && status?.service?.state === 'ended' && <p className="text-harmoni-muted">{status.service.name} ended. Hosting continues. Finish or stop hosting from the booth Control Panel.</p>}
+                </div>
+                {active && <div className="col-span-full flex w-full flex-wrap items-center gap-2 border-t border-harmoni-divider pt-1 text-xs">
+                    <div className="min-w-0 flex-1">
+                        <p className={`line-clamp-2 break-words font-semibold ${sample ? 'text-harmoni-caution' : inputColor}`}>
+                            {sample ? `Test file · ${sample}` : 'Mixer input'} · {inputStatus}
+                        </p>
+                        <meter ref={compactMeter} className="block h-3 w-full" min={0} max={1} aria-label="Production input level" />
+                    </div>
+                    {desk === 'live' && <button type="button" className={`${ACTION} min-[700px]:hidden`} aria-controls="audio-details"
+                        aria-expanded={showAudio} onClick={() => {
+                            if (showAudio) audioRef.current?.pause();
+                            setShowAudio(!showAudio);
+                            if (!showAudio) requestAnimationFrame(() => document.getElementById('audio-details')?.scrollIntoView?.({ block: 'start' }));
+                        }}>{showAudio ? 'Hide details' : 'Audio details'}</button>}
+                </div>}
+                {commandError && <p role="alert" className="col-span-full w-full text-sm text-harmoni-fault">{commandError}</p>}
             </div>
-        );
-    }
-
-    return (
-        <div className="min-h-[100dvh] bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-slate-900 via-gray-900 to-black text-slate-200 p-4 sm:p-8 font-sans">
-            <div className="max-w-5xl mx-auto space-y-8">
-
-                <div className="flex flex-col sm:flex-row items-center space-y-4 sm:space-y-0 sm:space-x-4 mb-8">
-                    <div className="flex-1 flex justify-between items-center w-full">
-                        <div className="flex items-center space-x-2 sm:space-x-4">
-                            <h1 className="text-xl sm:text-3xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-white to-slate-400 tracking-tight">
-                                GPBB Harmoni Admin
-                            </h1>
-                            {/* System Status Pill (Moved from Box) */}
-                            <div className="flex items-center bg-slate-800/80 px-3 py-1 rounded-full border border-slate-700/50 shadow-sm shrink-0 whitespace-nowrap">
-                                {!serverReachable ? (
-                                    <span className="text-rose-500 text-sm font-medium tracking-wide select-none">Offline</span>
-                                ) : stats.active && !stats.online ? (
-                                    <span className="text-yellow-500 text-sm font-medium tracking-wide select-none">Connecting...</span>
-                                ) : stats.active && stats.online ? (
-                                    <span className="text-emerald-500 text-sm font-medium tracking-wide select-none flex items-center gap-1.5">
-                                        <span className="relative flex h-2 w-2 shrink-0">
-                                            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                                            <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
-                                        </span>
-                                        Live
-                                    </span>
-                                ) : (
-                                    <span className="text-yellow-500 text-sm font-medium tracking-wide select-none flex items-center">
-                                        ● Stand By
-                                    </span>
-                                )}
+            {faults.length > 0 && <div role="alert" className={`${PANEL} space-y-1 text-sm`}>
+                {faults.map(fault => <p className="break-words" key={fault.service_id}>
+                    <strong className={recordingTone(fault.state)}>{!reachable && 'Last seen · '}{recordingName(fault)} · {recordingLabel(fault.state, fault.problem)}. </strong>
+                    {recoveryGuide(fault)}
+                </p>)}
+            </div>}
+            <div hidden={desk !== 'live'} aria-label="Live service" role="region" className={WORKSPACE_EDGE} data-in-session={active}>
+                <div className="grid items-start gap-3 min-[700px]:grid-cols-[minmax(0,2fr)_minmax(14rem,1fr)]">
+                    <LiveTranscription token={token} onAccessExpired={refresh} onEvent={handleCaptionEvent} visible={desk === 'live'} appearance={appearance} onAppearanceChange={updateAppearance}
+                        snapshot={status ? { serviceId: status.service?.service_id, serviceName: status.service?.name, passages: status.passages, interim: status.interim, degraded: status.storage_pending || reachable === false } : undefined} />
+                    <aside id="audio-details" className={`min-w-0 gap-3 min-[700px]:order-none min-[700px]:grid ${!active ? 'grid' : showAudio ? 'order-first grid' : 'hidden'}`}>
+                        <section className={PANEL} aria-labelledby="audio-heading">
+                            <div className="flex flex-wrap items-baseline justify-between gap-2">
+                                <h2 id="audio-heading" className="text-lg font-bold">Audio input level</h2>
+                                {!active && <span className={`text-xs font-semibold ${inputColor}`}><span aria-hidden="true">{reachable && signal ? '● ' : '○ '}</span>{inputStatus}</span>}
                             </div>
-                        </div>
-
-                        <button
-                            onClick={handleLogout}
-                            className="bg-slate-800 hover:bg-slate-700 text-slate-300 px-4 py-2 rounded-lg text-sm font-medium transition-colors border border-slate-700 ml-4 hidden sm:block"
-                        >
-                            Log Out
-                        </button>
-                    </div>
-                    {/* Mobile log out button */}
-                    <button
-                        onClick={handleLogout}
-                        className="bg-slate-800 hover:bg-slate-700 text-slate-300 px-4 py-2 rounded-lg text-sm font-medium transition-colors border border-slate-700 w-full sm:hidden"
-                    >
-                        Log Out
-                    </button>
+                            <p className="mt-1 text-xs text-harmoni-muted">{channels === 1 ? 'Mono' : `${channels} capture channels · ${Math.min(channels, 2)} monitored`}{status?.input?.sample_rate ? ` · ${status.input.sample_rate} Hz` : ''}</p>
+                            <div className="mt-2">
+                                <AudioVisualizer wsEndpoint={`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws/admin/audio`} adminSessionToken={token}
+                                    numChannels={Math.max(1, channels)} refreshAccess={refresh} compactMeter={compactMeter} />
+                            </div>
+                            <label className="mt-3 grid gap-1 text-xs font-semibold">Server audio source<select value={input} className={`${FIELD} w-full`} disabled={!reachable || devicesPending || commandPending} onChange={event => {
+                                const value = event.target.value;
+                                const label = event.target.selectedOptions[0]?.textContent ?? value;
+                                if (active || value.startsWith('file:')) setConfirmation({ kind: 'device', value, name: label });
+                                else void applyDevice(value);
+                            }}>
+                                <option value="default">System default input</option><option value={-1}>Disabled</option>
+                                {unlisted && <option value={input}>Current input (unlisted)</option>}
+                                {devices.some(device => device.index !== -1) && <optgroup label="Connected inputs">
+                                    {devices.filter(device => device.index !== -1).map(device => <option key={device.index} value={device.index}>{device.name}</option>)}
+                                </optgroup>}
+                                {!!files.length && <optgroup label="Test recordings">{files.map(file => <option key={file} value={`file:${file}`}>{file}</option>)}</optgroup>}
+                            </select></label>
+                            <button type="button" className={`${ACTION} mt-2`} disabled={!reachable || devicesPending || commandPending} onClick={() => void loadDevices()}>Refresh audio sources</button>
+                            {audioError && <p className="mt-2 text-sm text-harmoni-fault">{audioError}</p>}
+                            {sample && <div className="mt-3 grid gap-2 border-t border-harmoni-divider pt-3">
+                                <p className="text-xs text-harmoni-caution">This recording is selected as the production input. Choose Private rehearsal for isolated captions.</p>
+                                <button type="button" className={ACTION} disabled={!sampleUrl} onClick={() => void toggleSample()}>{playing ? 'Stop playback' : 'Listen to sample'}</button>
+                                {sampleUrl && <audio ref={audioRef} key={sampleUrl} src={sampleUrl} aria-label="Audio sample playback" className="w-full" controls muted playsInline
+                                    preload="metadata" onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)} />}
+                                {sampleError && <p className="text-sm text-harmoni-fault">{sampleError}</p>}
+                            </div>}
+                            {!active && input !== -1 && reachable && !arrived && !signal && <p className="mt-2 text-xs text-harmoni-muted">Check the mixer meter before starting.</p>}
+                        </section>
+                        <section className={PANEL} aria-label="Host status">
+                            <h2 className="text-lg font-bold">Host status</h2>
+                            <dl className="mt-2 grid grid-cols-2 gap-y-1 text-sm">
+                                <dt className="text-harmoni-muted">Last audio input</dt><dd>{ageLabel(status?.input?.last_frame_at)}</dd>
+                                {active && provider && <>
+                                    <dt className="text-harmoni-muted">Sent to provider</dt><dd>{ageLabel(provider.last_audio_sent_at)}</dd>
+                                    <dt className="text-harmoni-muted">Last caption</dt><dd>{ageLabel(provider.last_caption_at)}</dd>
+                                    {provider.audio_backlog_seconds != null && <><dt className="text-harmoni-muted">Queued audio</dt>
+                                        <dd className={delayed ? 'text-harmoni-caution' : undefined}>{reachable ? `${provider.audio_backlog_seconds.toFixed(1)} s` : 'Unavailable'}</dd></>}
+                                </>}
+                                {outcomes.map(item => <div key={item.service_id} className="contents">
+                                    <dt className="break-words text-harmoni-muted">{recordingName(item)} audio</dt>
+                                    <dd className={recordingTone(reachable ? item.state : undefined)}>{reachable ? recordingLabel(item.state, item.problem) : 'Unavailable'}</dd>
+                                </div>)}
+                                {status?.service?.state === 'ended' && status.handoff && <>
+                                    <dt className="text-harmoni-muted">Hosted transcript</dt><dd>{status.handoff.text}</dd>
+                                    <dt className="text-harmoni-muted">Hosted reader access</dt><dd>{status.handoff.eligibility}</dd>
+                                    <dt className="text-harmoni-muted">Hosted verifier clips</dt><dd>{status.handoff.audio}</dd>
+                                </>}
+                                <dt className="text-harmoni-muted">Connections</dt><dd>{reachable ? `${listeners} ${listeners === 1 ? 'listener' : 'listeners'} · ${admins} ${admins === 1 ? 'admin' : 'admins'}` : 'Unavailable'}</dd>
+                            </dl>
+                        </section>
+                        {outcomes.map(item => <RecordingDetails key={item.service_id} request={requestAdmin}
+                            recording={item}
+                            segments={status?.recordings?.filter(segment => segment.service_id === item.service_id) ?? []}
+                            serviceName={recordingName(item)} />)}
+                    </aside>
                 </div>
-
-                {/* Dashboard Boxes Area */}
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-
-                    {/* Left Side: Session Control */}
-                    <div className="bg-slate-800/40 backdrop-blur-xl p-6 rounded-2xl shadow-xl border border-slate-700/50 flex flex-col justify-center relative overflow-hidden group">
-                        <div className="absolute inset-0 bg-gradient-to-br from-indigo-500/5 to-purple-500/5 opacity-0 group-hover:opacity-100 transition-opacity"></div>
-                        <span className="text-slate-400 text-xs sm:text-sm font-medium mb-4 uppercase tracking-wider text-center z-10">Session Control</span>
-
-                        <div className="flex flex-col gap-3 z-10 flex-1">
-                            <div className="flex gap-2 w-full">
-                                <select
-                                    value={sessionNameSelection}
-                                    onChange={(e) => setSessionNameSelection(e.target.value)}
-                                    disabled={stats.active || !serverReachable}
-                                    className={`bg-slate-900/50 border border-slate-700/50 text-white text-sm rounded-lg focus:ring-indigo-500 focus:border-indigo-500 block p-2 outline-none transition-colors ${sessionNameSelection === 'Custom' ? 'w-auto shrink-0' : 'flex-1'} ${stats.active || !serverReachable ? 'opacity-50 cursor-not-allowed' : ''}`}
-                                >
-                                    <option value="KU1">KU1</option>
-                                    <option value="KU2">KU2</option>
-                                    <option value="Custom">Custom...</option>
-                                </select>
-
-                                {sessionNameSelection === 'Custom' && (
-                                    <input
-                                        type="text"
-                                        placeholder="Name"
-                                        value={customSessionName}
-                                        onChange={(e) => setCustomSessionName(e.target.value)}
-                                        disabled={stats.active || !serverReachable}
-                                        className={`bg-slate-900/50 border border-slate-700/50 text-white text-sm rounded-lg focus:ring-indigo-500 focus:border-indigo-500 block p-2 outline-none flex-[3] min-w-0 transition-colors ${stats.active || !serverReachable ? 'opacity-50 cursor-not-allowed' : ''}`}
-                                    />
-                                )}
-                            </div>
-
-                            <button
-                                onClick={toggleSession}
-                                disabled={!serverReachable || (sessionNameSelection === 'Custom' && customSessionName.trim() === '')}
-                                className={`w-full py-3 rounded-xl font-bold tracking-wide transition-all ${!serverReachable || (sessionNameSelection === 'Custom' && customSessionName.trim() === '')
-                                    ? 'bg-slate-700 text-slate-500 cursor-not-allowed'
-                                    : stats.active
-                                        ? 'bg-rose-500/20 text-rose-400 border border-rose-500/50 hover:bg-rose-500/30'
-                                        : 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/50 hover:bg-emerald-500/30'
-                                    }`}
-                            >
-                                {stats.active ? 'End Session' : 'Start Session'}
-                            </button>
-                        </div>
+            </div>
+            {desk !== 'live' && <div ref={contentHeading} tabIndex={-1}
+                className={`${FOCUS} ${desk === 'rehearsal' ? WORKSPACE_EDGE : ''}`} data-in-session={desk === 'rehearsal' ? rehearsalActive : undefined}>
+                {desk === 'rehearsal' && <RehearsalDesk adminToken={token} audioFiles={files} currentSample={sample} mixerName={currentDeviceName} mixerDisabled={input === -1 || Boolean(sample)}
+                    onActiveChange={setRehearsalActive}
+                    samplesLoading={devicesPending} sampleError={audioError} refreshSamples={() => void loadDevices()} activeService={active ? activeName : undefined}
+                    appearance={appearance} onAppearanceChange={updateAppearance} getAccessToken={async () => {
+                        const credential = await refresh();
+                        if (!credential) throw new Error();
+                        return credential;
+                    }} />}
+                {desk === 'verifiers' && <VerifierAccess verifierOrigin={VERIFIER_URL} request={requestAdmin} />}
+                {desk === 'audience' && <section aria-labelledby="audience-heading" className={`${PANEL} max-w-2xl`}>
+                    <h2 id="audience-heading" className="text-xl font-bold">Client Dashboard</h2>
+                    <div className="mt-3 flex flex-wrap gap-2">
+                        <a href={AUDIENCE_URL} target="_blank" rel="noreferrer" className={ACTION}>Open audience view</a>
+                        <button type="button" onClick={() => void copy(AUDIENCE_URL, 'Audience link')} className={ACTION}>Copy link</button>
                     </div>
-
-                    <div className="bg-slate-800/40 backdrop-blur-xl p-6 rounded-2xl shadow-xl border border-slate-700/50 flex flex-col items-center justify-center relative overflow-hidden group">
-                        <div className="absolute inset-0 bg-gradient-to-br from-blue-500/5 to-cyan-500/5 opacity-0 group-hover:opacity-100 transition-opacity"></div>
-                        <span className="text-slate-400 text-sm font-medium mb-3 uppercase tracking-wider z-10">Active Connections</span>
-                        <div className="flex w-full items-center justify-between text-center mt-3 z-10">
-                            <div className="flex flex-col flex-1 border-r border-slate-700/50">
-                                <div className="text-3xl font-bold text-slate-200">
-                                    {stats.clients}
-                                </div>
-                                <span className="text-xs text-slate-500 font-medium tracking-wide mt-1">Public Listeners</span>
-                            </div>
-                            <div className="flex flex-col flex-1">
-                                <div className="text-3xl font-bold text-slate-200">
-                                    {stats.admins}
-                                </div>
-                                <span className="text-xs text-slate-500 font-medium tracking-wide mt-1">Sys Admins</span>
-                            </div>
-                        </div>
-                    </div>
-
-                    {/* Right Side: Links Box */}
-                    <div className="bg-slate-800/40 backdrop-blur-xl p-6 rounded-2xl shadow-xl border border-slate-700/50 flex flex-col justify-center relative overflow-hidden group">
-                        <span className="text-slate-400 text-xs sm:text-sm font-medium mb-4 uppercase tracking-wider text-center z-10">Quick Links</span>
-                        <div className="flex flex-col gap-3 z-10 w-full flex-1 justify-center">
-                            <a
-                                href="https://harmoni-gpbb.justhalf.page"
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="w-full py-2 bg-slate-700/50 hover:bg-slate-600/60 border border-slate-600/50 rounded-xl text-sm font-medium text-slate-300 transition-all text-center flex items-center justify-center gap-2"
-                            >
-                                <svg className="w-4 h-4 text-indigo-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 18h.01M8 21h8a2 2 0 002-2V5a2 2 0 00-2-2H8a2 2 0 00-2 2v14a2 2 0 002 2z" />
-                                </svg>
-                                Client WebApp
-                            </a>
-                            <a
-                                href="https://harmoni-verifier-gpbb.justhalf.page"
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="w-full py-2 bg-slate-700/50 hover:bg-slate-600/60 border border-slate-600/50 rounded-xl text-sm font-medium text-slate-300 transition-all text-center flex items-center justify-center gap-2"
-                            >
-                                <svg className="w-4 h-4 text-indigo-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                                </svg>
-                                Testing Verifier
-                            </a>
-                        </div>
-                    </div>
-                </div>
-
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
-                    {/* Passphrase Management */}
-                    <div className="bg-slate-800/40 backdrop-blur-xl p-8 rounded-2xl shadow-xl border border-slate-700/50 flex flex-col justify-between">
-                        <div>
-                            <h3 className="text-xl font-bold text-white mb-2 tracking-tight">Passphrase Manager</h3>
-                            <p className="text-sm text-slate-400 mb-6 leading-relaxed max-w-2xl">
-                                This passphrase securely gates the public broadcast. Clients must enter this passphrase to receive the translated audio streams. Applying a new passphrase will disconnect all existing connections.
-                            </p>
-
-                            {/* Current Passphrase Prominent Display */}
-                            <div className="mb-2 p-6 bg-slate-900/60 rounded-xl border border-slate-700/50 shadow-inner text-center">
-                                <h4 className="text-xs font-semibold text-slate-500 uppercase tracking-widest mb-2">Active Public Passphrase</h4>
-                                {activePassphrase ? (
-                                    <div className="text-xl sm:text-3xl font-mono font-bold text-emerald-400 tracking-wider">
-                                        {activePassphrase}
-                                    </div>
-                                ) : (
-                                    <div className="relative group cursor-default text-xl text-slate-500 italic font-mono">
-                                        Initializing...
-                                        <span className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 px-3 py-1.5 bg-slate-700 text-white text-xs rounded-lg whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none shadow-lg">
-                                            Cannot fetch passphrase. The server may be offline.
-                                        </span>
-                                    </div>
-                                )}
-                            </div>
-                        </div>
-
-                        {/* Editor Section Demoted & Inline */}
-                        <div className="mt-0">
-                            <h4 className="text-xs font-medium text-slate-400 mb-2 uppercase tracking-wider">Change Passphrase</h4>
-                            <div className="flex flex-col sm:flex-row gap-2">
-                                <input
-                                    type="text"
-                                    value={draftPassphrase}
-                                    onChange={(e) => setDraftPassphrase(e.target.value)}
-                                    disabled={!serverReachable}
-                                    className={`w-full sm:w-auto sm:max-w-[180px] bg-slate-900/40 border border-slate-700/50 px-3 py-1.5 rounded-lg text-sm tracking-wide text-slate-300 font-mono focus:outline-none focus:border-slate-500 transition-colors ${!serverReachable ? 'opacity-50 cursor-not-allowed' : ''}`}
-                                />
-                                <div className="flex flex-row gap-2 w-full sm:w-auto">
-                                    <button
-                                        onClick={generateRandomPassphrase}
-                                        disabled={!serverReachable}
-                                        className={`flex-1 sm:flex-none px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs font-medium transition-colors text-slate-400 ${serverReachable ? 'hover:bg-slate-700' : 'opacity-50 cursor-not-allowed'}`}
-                                    >
-                                        Auto-Gen
-                                    </button>
-                                    <button
-                                        onClick={savePassphrase}
-                                        disabled={!serverReachable}
-                                        className={`flex-1 sm:flex-auto px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${!serverReachable ? 'opacity-50 cursor-not-allowed' : ''} ${saveStatus === 'idle' ? (serverReachable ? 'bg-slate-700 hover:bg-slate-600 text-slate-200' : 'bg-slate-700 text-slate-400') :
-                                            saveStatus === 'saving' ? 'bg-slate-600 text-slate-300 animate-pulse' :
-                                                saveStatus === 'saved' ? 'bg-emerald-900/30 text-emerald-400 border border-emerald-800/50' :
-                                                    'bg-rose-900/30 text-rose-400 border border-rose-800/50'
-                                            }`}
-                                    >
-                                        {saveStatus === 'idle' && 'Apply'}
-                                        {saveStatus === 'saving' && '...'}
-                                        {saveStatus === 'saved' && 'Saved!'}
-                                        {saveStatus === 'error' && 'Failed'}
-                                    </button>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-
-                    {/* Live Audio Ingest Visualizer */}
-                    <div className="bg-slate-800/40 backdrop-blur-xl p-8 rounded-2xl shadow-xl border border-slate-700/50">
-                        <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-6 gap-4">
-                            <div>
-                                <h3 className="text-xl font-bold text-white tracking-tight">Audio Input</h3>
-                                <p className="text-sm text-slate-400 mt-1">Real-time PCM visualization</p>
-                            </div>
-                            <select
-                                value={selectedAudioDevice}
-                                onChange={handleAudioDeviceChange}
-                                disabled={!serverReachable || audioDevices.length === 0}
-                                className={`bg-slate-900/50 border border-slate-700/50 text-white text-sm rounded-lg focus:ring-indigo-500 focus:border-indigo-500 block p-2.5 outline-none transition-colors max-w-[200px] truncate ${(!serverReachable || audioDevices.length === 0) ? 'opacity-50 cursor-not-allowed' : ''}`}
-                            >
-                                <option value={-1}>Disabled</option>
-                                <optgroup label="System Options">
-                                    {audioDevices.filter(d => d.index !== -1).map(device => (
-                                        <option key={device.index} value={device.index}>
-                                            {device.name}
-                                        </option>
-                                    ))}
-                                </optgroup>
-                                {audioFiles.length > 0 && (
-                                    <optgroup label="File Options">
-                                        {audioFiles.map(file => (
-                                            <option key={`file:${file}`} value={`file:${file}`}>
-                                                File: {file}
-                                            </option>
-                                        ))}
-                                    </optgroup>
-                                )}
-                            </select>
-                        </div>
-                        <AudioVisualizer
-                            wsEndpoint={`${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws/admin/audio`}
-                            adminSessionToken={adminSessionToken}
-                            numChannels={typeof selectedAudioDevice === 'string' && selectedAudioDevice.startsWith('file:') ? 1 : activeChannels}
-                        />
-                        {typeof selectedAudioDevice === 'string' && selectedAudioDevice.startsWith('file:') && (
-                            <div className="mt-3 flex items-center gap-2">
-                                <button
-                                    onClick={toggleAudioPlayback}
-                                    className={`shrink-0 px-3 py-1.5 rounded-lg text-xs font-medium transition-all border ${audioPlaybackMuted
-                                        ? 'bg-slate-800 border-slate-700 text-slate-400 hover:bg-slate-700'
-                                        : 'bg-emerald-900/30 border-emerald-700/50 text-emerald-400 hover:bg-emerald-900/50'
-                                        }`}
-                                >
-                                    {audioPlaybackMuted ? '🔇 Unmute' : '🔊 Mute'}
+                    <a href={AUDIENCE_URL} target="_blank" rel="noreferrer" className={`mt-2 block break-all text-sm underline ${FOCUS}`}>{AUDIENCE_URL}</a>
+                    <div className="mt-4 rounded-lg border border-harmoni-divider bg-harmoni-inset p-3">
+                        <p className="text-sm font-bold">Current passphrase</p>
+                        <div className="mt-2 flex flex-wrap items-center gap-3">
+                            {passphraseState === 'unavailable' ? <>
+                                <p role="alert" className="text-sm font-semibold text-harmoni-caution">Could not confirm the current passphrase. Check again before sharing.</p>
+                                <button type="button" className={PRIMARY} disabled={saving} onClick={() => void loadPassphrase()}>Check again</button>
+                            </> : <>
+                                {passphraseState === 'current' && !saving && <code className="select-all break-all font-semibold">{activePassphrase}</code>}
+                                <button type="button" className={ACTION} onClick={() => void copyPassphrase()} disabled={saving || passphraseState !== 'current'}>
+                                    {passphraseState === 'checking' ? 'Checking passphrase…' : 'Copy passphrase'}
                                 </button>
-                                <audio
-                                    key={`audio-${selectedAudioDevice}`}
-                                    ref={audioPlaybackRef}
-                                    playsInline
-                                    loop
-                                    muted={audioPlaybackMuted}
-                                    src={`${window.location.origin}/audio_samples/${encodeURIComponent(selectedAudioDevice.split(':', 2)[1])}`}
-                                    className="flex-1 h-8 opacity-70"
-                                    controls
-                                    preload="auto"
-                                >
-                                    Your browser does not support the audio element.
-                                </audio>
-                            </div>
-                        )}
+                            </>}
+                        </div>
+                        {lastVerified && <p className="mt-2 text-xs text-harmoni-muted">Last confirmed {formatSingaporeTime(lastVerified)}</p>}
                     </div>
-                </div>
-
-                {/* Live Transcription Monitor */}
-                <LiveTranscription sessionToken={activePassphrase} onEvent={handleLiveTranscriptionEvent} />
-
-            </div>
-        </div>
-    );
+                    <details className="mt-4">
+                        <summary className={`cursor-pointer text-sm font-bold ${FOCUS}`}>Change passphrase</summary>
+                        <form className="mt-3 grid gap-2" onSubmit={event => {
+                            event.preventDefault();
+                            if (passphraseState === 'current' && draftPassphrase.trim() && draftPassphrase.trim() !== activePassphrase) setConfirmation({ kind: 'passphrase', value: draftPassphrase.trim() });
+                        }}>
+                            <p className="text-sm text-harmoni-muted">The booth keeps this passphrase for future services. Applying a new one disconnects current listeners.</p>
+                            <label className="grid gap-1 text-sm font-semibold">New passphrase<input className={FIELD} spellCheck={false} autoComplete="off" autoCapitalize="none" disabled={!reachable || saving || passphraseState !== 'current'}
+                                maxLength={128} value={passphraseState === 'current' ? draftPassphrase : passphraseEdit ?? ''} onChange={event => setPassphraseEdit(event.target.value)} /></label>
+                            <div className="flex gap-2">
+                                <button type="button" className={ACTION} disabled={!reachable || saving || passphraseState !== 'current'} onClick={() => {
+                                    const choose = (bank: string[]) => bank[Math.floor(Math.random() * bank.length)];
+                                    setPassphraseEdit(`${choose(WORD_BANK_ADJ)}-${choose(WORD_BANK_NOUNS)}-${Math.floor(Math.random() * 99) + 1}`);
+                                }}>Generate</button>
+                                <button type="submit" className={PRIMARY} disabled={!reachable || saving || passphraseState !== 'current' || !draftPassphrase.trim() || draftPassphrase.trim() === activePassphrase}>{saving ? 'Applying…' : 'Apply'}</button>
+                            </div>
+                        </form>
+                    </details>
+                    {shareStatus && <p role="status" className="mt-2 text-sm">{shareStatus}</p>}
+                </section>}
+            </div>}
+            {confirmation?.kind === 'start' && <Confirmation title={`Start ${confirmation.name} publicly with ${confirmation.source}?`}
+                confirmLabel={`Start ${confirmation.name} publicly`} cancelLabel={confirmation.rehearsal ? 'Keep rehearsing' : 'Cancel'}
+                onCancel={() => setConfirmation(null)} onConfirm={() => {
+                    setConfirmation(null);
+                    void requestStart(confirmation);
+                }}>
+                {confirmation.rehearsal && 'The private rehearsal will end. '}
+                {String(confirmation.input).startsWith('file:') ? 'This test recording will be the source for public captions.' : 'The production input will supply public captions.'}
+            </Confirmation>}
+            {confirmation?.kind === 'end' && <Confirmation title={`End ${confirmation.name}?`} confirmLabel="End session" cancelLabel="Keep live" onCancel={() => setConfirmation(null)} onConfirm={() => {
+                setConfirmation(null);
+                setCommandPending(true);
+                setCommandError('');
+                void runCommand(confirmation.command).finally(() => setCommandPending(false));
+            }}>Harmoni will finish the captions and save this service’s recording. Hosting continues.</Confirmation>}
+            {confirmation?.kind === 'device' && <Confirmation title={`Use ${confirmation.name}?`} confirmLabel="Change input" onCancel={() => setConfirmation(null)} onConfirm={() => {
+                setConfirmation(null);
+                void applyDevice(confirmation.value);
+            }}>{confirmation.value.startsWith('file:') ? 'This recording will go to the congregation when production is running. Use Private rehearsal for isolated captions.' : 'This changes the source for the current service.'}</Confirmation>}
+            {confirmation?.kind === 'passphrase' && <Confirmation title="Apply the new audience passphrase?" confirmLabel="Apply passphrase" onCancel={() => setConfirmation(null)} onConfirm={() => {
+                setConfirmation(null);
+                void applyPassphrase(confirmation.value);
+            }}>Current listeners will need to rejoin with the new passphrase.</Confirmation>}
+        </main>
+    </div>;
 }

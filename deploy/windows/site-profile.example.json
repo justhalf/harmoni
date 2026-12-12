@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "backend_port": 18190,
+  "recordings_directory": "",
+  "soniox_region": "jp",
+  "workflow": "sunday",
+  "custom_service": "",
+  "nginx_service": "GpbbHarmoniNginx",
+  "connector_service": "GpbbHarmoniConnector",
+  "cloudflare_account_id": "",
+  "hosts": {
+    "viewer": { "hostname": "harmoni-gpbb.justhalf.page", "port": 18191, "local_port": 18291, "build": "client" },
+    "admin": { "hostname": "harmoni-admin-gpbb.justhalf.page", "port": 18192, "local_port": 18292, "build": "admin" },
+    "verifier": { "hostname": "harmoni-verifier-gpbb.justhalf.page", "port": 18193, "local_port": 18293, "build": "verifier" }
+  }
+}

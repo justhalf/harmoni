@@ -8,7 +8,7 @@
  * - Successful login clears raw password from state and transitions to dashboard
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import AdminApp from '../AdminApp';
 
 // Mock child components to isolate AdminApp behavior
@@ -23,12 +23,16 @@ describe('AdminApp Login', () => {
     const mockFetch = vi.fn();
 
     beforeEach(() => {
+        window.history.replaceState(null, '', '/');
+        localStorage.clear();
         mockFetch.mockReset();
         vi.stubGlobal('fetch', mockFetch);
     });
 
     it('renders login form when unauthenticated', () => {
         render(<AdminApp />);
+        expect(screen.getByRole('banner')).toHaveTextContent('Admin Dashboard');
+        expect(screen.getByRole('heading')).toHaveTextContent('Sign in to the Admin Dashboard');
         expect(screen.getByPlaceholderText(/admin password/i)).toBeInTheDocument();
     });
 
@@ -69,7 +73,7 @@ describe('AdminApp Login', () => {
         // First call: login success
         mockFetch.mockResolvedValueOnce({
             ok: true,
-            json: () => Promise.resolve({ admin_session_token: 'test-token-123' }),
+            json: () => Promise.resolve({ access_token: 'test-token-123', refresh_token: 'test-refresh-token' }),
         });
         // Subsequent calls: health + passphrase fetches after login
         mockFetch.mockResolvedValue({
@@ -80,7 +84,7 @@ describe('AdminApp Login', () => {
                 soniox_activated: false,
                 active_clients: 0,
                 active_admins: 0,
-                audio_alive: false,
+                audio_live: false,
                 active_token: 'blue-ocean-42',
             }),
         });
@@ -105,6 +109,43 @@ describe('AdminApp Login', () => {
         });
     });
 
+    it('shows the current saved phrase after another Admin changes it or a save reply is lost', async () => {
+        let current = 'first-week';
+        mockFetch.mockImplementation(async (path: string, options?: RequestInit) => {
+            if (path === '/api/admin/token' && options?.method === 'POST') {
+                current = JSON.parse(String(options.body)).new_token;
+                throw new TypeError('Reply lost after save');
+            }
+            const data = path === '/api/admin/login' ? { access_token: 'admin', refresh_token: 'refresh' }
+                : path === '/api/admin/token' ? { active_token: current }
+                : path === '/api/admin/services' ? { services: [] }
+                : { status: 'standby', sequence: 0, run_id: 'run' };
+            return { ok: true, json: async () => data };
+        });
+        render(<AdminApp />);
+        fireEvent.change(screen.getByLabelText('Admin password'), { target: { value: 'fixture' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+        await screen.findByRole('button', { name: 'More' });
+        const openMenuItem = (name: string) => {
+            fireEvent.click(screen.getByRole('button', { name: 'More' }));
+            fireEvent.click(screen.getByRole('button', { name }));
+        };
+        openMenuItem('Client Dashboard');
+        await screen.findByText('first-week');
+        openMenuItem('Live service');
+        current = 'next-week';
+        openMenuItem('Client Dashboard');
+        await screen.findByText('next-week');
+        fireEvent.click(screen.getByText('Change passphrase'));
+        const draft = screen.getByLabelText('New passphrase');
+        expect(draft).toHaveValue('next-week');
+        fireEvent.change(draft, { target: { value: 'updated' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Apply passphrase' }));
+        expect(await screen.findByText('Passphrase updated.')).toBeVisible();
+        expect(screen.getByText('updated')).toBeVisible();
+    });
+
     it('shows "Server unreachable" on fetch failure', async () => {
         mockFetch.mockRejectedValueOnce(new Error('Network error'));
 
@@ -118,5 +159,242 @@ describe('AdminApp Login', () => {
         await waitFor(() => {
             expect(screen.getByText(/server unreachable/i)).toBeInTheDocument();
         });
+    });
+
+    it('keeps the service in standby when the server rejects the start request', async () => {
+        mockFetch.mockImplementation(async (url) => {
+            if (url === '/api/admin/session/toggle') return { ok: false, status: 503 };
+            return {
+                ok: true,
+                json: async () => ({
+                    access_token: 'test-access-token',
+                    refresh_token: 'test-refresh-token',
+                    active_token: 'blue-ocean-42',
+                    audio_live: true,
+                    soniox_activated: false,
+                    caption_state: 'standby',
+                }),
+            };
+        });
+
+        render(<AdminApp />);
+        const password = screen.getByLabelText('Admin password');
+        fireEvent.change(password, { target: { value: 'correct-password' } });
+        fireEvent.submit(password.closest('form')!);
+
+        const start = await screen.findByRole('button', { name: 'Start session' });
+        await waitFor(() => expect(start).toBeEnabled());
+        expect(screen.getByText('Audio arriving')).toBeInTheDocument();
+        fireEvent.click(start);
+
+        expect(await screen.findByRole('alert')).toHaveTextContent('The session could not be started');
+        expect(screen.getByRole('status')).toHaveTextContent('Standby');
+        expect(start).toBeEnabled();
+    });
+
+    it('restores the Client Dashboard and rechecks before copying a passphrase', async () => {
+        const write = vi.fn().mockResolvedValue(undefined);
+        const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: write } });
+        try {
+            const { menu } = await openWorkspace(false);
+            fireEvent.click(within(menu).getByRole('button', { name: 'Client Dashboard' }));
+            expect(await screen.findByText('blue-ocean-42')).toBeVisible();
+            expect(window.location.search).toBe('?desk=audience');
+            expect(window.location.href).not.toContain('blue-ocean-42');
+            const copy = () => fireEvent.click(screen.getByRole('button', { name: 'Copy passphrase' }));
+            copy();
+            expect(await screen.findByText('Passphrase copied.')).toBeVisible();
+            let active = '';
+            mockFetch.mockImplementation(async (url: string) => {
+                if (url === '/api/admin/token') return { ok: Boolean(active), json: async () => ({ active_token: active }) };
+                return { ok: true, json: async () => ({ access_token: 'renewed', run_id: 'run', sequence: 0, service: null }) };
+            });
+            copy();
+            expect(await screen.findByRole('alert')).toHaveTextContent('Could not confirm');
+            expect(screen.queryByText('Passphrase copied.')).toBeNull();
+            expect(screen.queryByText('blue-ocean-42')).toBeNull();
+            expect(write).toHaveBeenCalledTimes(1);
+
+            active = 'new-value';
+            fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+            expect(await screen.findByText(active)).toBeVisible();
+            active = 'changed-by-another-admin';
+            copy();
+            await waitFor(() => expect(write).toHaveBeenLastCalledWith(active));
+
+            cleanup();
+            render(<AdminApp />);
+            expect(await screen.findByRole('heading', { name: 'Client Dashboard' })).toBeVisible();
+            expect(await screen.findByText(active)).toBeVisible();
+            expect(mockFetch.mock.calls.some(([url]) => url === '/api/admin/session/toggle')).toBe(false);
+        } finally {
+            if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard);
+            else Reflect.deleteProperty(navigator, 'clipboard');
+        }
+    });
+
+    it('names the public source and confirms ending a rehearsal before preparing the service', async () => {
+        const source = 'file:Reading.wav';
+        const response = {
+            access_token: 'access', refresh_token: 'refresh', run_id: 'run', sequence: 2,
+            input: { index: source, channels: 2 }, active_device_index: source, audio_files: ['Reading.wav'],
+            rehearsal_active: true, service: null, service_id: 'ku1', name: 'KU1', state: 'prepared',
+        };
+        mockFetch.mockResolvedValue({ ok: true, json: async () => response });
+        window.history.replaceState(null, '', '/?desk=audience');
+        render(<AdminApp />);
+        fireEvent.change(screen.getByLabelText('Admin password'), { target: { value: 'fixture' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+        const start = await screen.findByRole('button', { name: 'Start session' });
+        await waitFor(() => expect(start).toBeEnabled());
+        fireEvent.click(start);
+        const confirm = await screen.findByRole('dialog', { name: 'Start KU1 publicly with Reading.wav?' });
+        expect(confirm).toHaveTextContent('private rehearsal will end');
+        fireEvent.click(within(confirm).getByRole('button', { name: 'Keep rehearsing' }));
+        expect(mockFetch.mock.calls.some(([url]) => url === '/api/admin/services' || url === '/api/admin/session/toggle')).toBe(false);
+        fireEvent.click(start);
+        fireEvent.click(screen.getByRole('button', { name: 'Start KU1 publicly' }));
+        await waitFor(() => expect(mockFetch.mock.calls.filter(([url]) => url === '/api/admin/session/toggle')).toHaveLength(1));
+        const sent = mockFetch.mock.calls.find(([url]) => url === '/api/admin/session/toggle');
+        expect(JSON.parse(String(sent?.[1].body))).toMatchObject({
+            service_id: 'ku1', expected_input: source, allow_end_rehearsal: true, expected_sequence: 2,
+        });
+    });
+
+    it('keeps a missing KU1 visible while KU2 is recording and identifies silence independently', async () => {
+        mockFetch.mockResolvedValue({ ok: true, json: async () => ({
+            access_token: 'access', refresh_token: 'refresh', run_id: 'run', sequence: 4,
+            service: { name: 'KU2', service_id: 's2', state: 'live', day: '2026-12-12' },
+            captions: { caption_state: 'live' }, audio_live: true, input: { signal: 'quiet' },
+            recording_outcomes: [
+                { service_id: 's1', service_name: 'KU1', state: 'failed', problem: 'missing', retryable: false },
+                { service_id: 's2', service_name: 'KU2', state: 'recording' },
+            ],
+        }) });
+        render(<AdminApp />);
+        fireEvent.change(screen.getByLabelText('Admin password'), { target: { value: 'fixture' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+        const warning = await screen.findByRole('alert');
+        expect(warning).toHaveTextContent('KU1 · Recording missing');
+        expect(warning).toHaveTextContent('Keep this PC on');
+        expect(warning).not.toHaveTextContent(/retry export/i);
+        expect(screen.getByText('Mixer input · No signal')).toHaveClass('text-harmoni-caution');
+        expect(screen.getByRole('meter', { name: 'Production input level' })).toBeVisible();
+        expect(screen.getByRole('button', { name: 'End session' })).toBeEnabled();
+    });
+
+    const openWorkspace = async (live: boolean, overrides = {}) => {
+        const body = {
+            access_token: 'test-access-token',
+            refresh_token: 'test-refresh-token',
+            active_token: 'blue-ocean-42',
+            run_id: 'booth-run',
+            observed_at: Date.parse('2026-12-11T16:15:00Z') / 1000,
+            sequence: live ? 1 : 0,
+            service: live ? { name: 'KU1', service_id: 'ku1', state: 'live', day: '2026-12-11' } : null,
+            captions: { caption_state: live ? 'live' : 'standby', soniox_activated: live },
+            verifiers: [], assignments: [], invitations: [], server_time: Date.now() / 1000, can_invite: true, issuing_available: true,
+            ...overrides,
+        };
+        mockFetch.mockResolvedValue({ ok: true, json: async () => body });
+        render(<AdminApp />);
+        const password = screen.getByLabelText('Admin password');
+        fireEvent.change(password, { target: { value: 'correct-password' } });
+        fireEvent.submit(password.closest('form')!);
+        const session = await screen.findByRole('button', { name: live ? 'End session' : 'Start session' });
+        await waitFor(() => expect(session).toBeEnabled());
+        const more = screen.getByRole('button', { name: 'More' });
+        fireEvent.click(more);
+        return { menu: screen.getByRole('navigation', { name: 'Admin workspace' }), more };
+    };
+
+    it('puts the Singapore service date before the service field and retains the active day past midnight', async () => {
+        await openWorkspace(false);
+        const date = screen.getByRole('time');
+        expect(date).toHaveAttribute('datetime', '2026-12-12');
+        expect(date).toHaveTextContent('12 Dec 2026');
+        expect(date.compareDocumentPosition(screen.getByRole('combobox', { name: 'Service' })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+        cleanup();
+        await openWorkspace(true);
+        expect(screen.getByRole('time')).toHaveAttribute('datetime', '2026-12-11');
+        expect(screen.getByRole('time')).toHaveTextContent('11 Dec 2026');
+    });
+
+    it('closes More after focus moves to another control', async () => {
+        const { menu, more } = await openWorkspace(false);
+        const item = within(menu).getByRole('button', { name: 'Client Dashboard' });
+        fireEvent.blur(item, { relatedTarget: screen.getByRole('button', { name: 'Start session' }) });
+        expect(more).toHaveAttribute('aria-expanded', 'false');
+    });
+
+    it('only suggests KU2 on the same day and keeps a manual selection across status polls', async () => {
+        const service = { name: 'KU1', service_id: 'first', state: 'ended', day: '2026-12-12' };
+        const timers = vi.spyOn(window, 'setInterval');
+        try {
+            await openWorkspace(false, { service });
+            const field = screen.getByRole('combobox', { name: 'Service' });
+            expect(field).toHaveValue('KU2');
+            fireEvent.change(field, { target: { value: 'KU1' } });
+            const poll = timers.mock.calls.find(([, delay]) => delay === 2500)?.[0];
+            if (typeof poll !== 'function') throw new Error('Missing status poll');
+            const nextStatus = { run_id: 'booth-run', sequence: 1, service: { ...service }, observed_at: Date.parse('2026-12-12T12:00:00Z') / 1000 };
+            mockFetch.mockResolvedValueOnce({ ok: true, json: async () => nextStatus });
+            await act(async () => { poll(); });
+            expect(field).toHaveValue('KU1');
+            fireEvent.change(field, { target: { value: 'KU2' } });
+            mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ ...nextStatus, observed_at: nextStatus.observed_at + 86400 }) });
+            await act(async () => { poll(); });
+            expect(screen.getByRole('time')).toHaveAttribute('datetime', '2026-12-13');
+            expect(field).toHaveValue('KU1');
+        } finally {
+            timers.mockRestore();
+        }
+    });
+
+    it('groups More and puts the public links inside their dashboard pages', async () => {
+        const { menu, more } = await openWorkspace(false);
+        const service = within(menu).getByRole('group', { name: 'Service' });
+        expect(within(service).getByRole('button', { name: 'Live service' })).toHaveAttribute('aria-current', 'page');
+        expect(within(service).getByRole('button', { name: 'Private rehearsal' })).toBeInTheDocument();
+        const dashboards = within(menu).getByRole('group', { name: 'Dashboards' });
+        expect(within(dashboards).getByRole('button', { name: 'Client Dashboard' })).toBeInTheDocument();
+        expect(within(within(menu).getByRole('group', { name: 'Account' })).getByRole('button', { name: 'Log out' })).toBeInTheDocument();
+        expect(within(menu).queryByRole('link')).not.toBeInTheDocument();
+
+        fireEvent.click(within(dashboards).getByRole('button', { name: 'Verifiers Dashboard' }));
+        expect(screen.getByRole('region', { name: 'Verifiers' })).toContainElement(
+            screen.getByRole('link', { name: 'Open verifier view' }),
+        );
+        expect(mockFetch.mock.calls.some(([url]) => url === '/api/admin/services')).toBe(false);
+        fireEvent.click(more);
+        const selected = screen.getByRole('button', { name: 'Verifiers Dashboard' });
+        expect(selected).toHaveAttribute('aria-current', 'page');
+        expect(selected).toHaveClass('bg-harmoni-primary');
+        const live = screen.getByRole('button', { name: 'Live service' });
+        expect(live.querySelector('svg')).toBeInTheDocument();
+        expect(live).not.toHaveAttribute('aria-current');
+        expect(live).not.toHaveClass('bg-harmoni-primary');
+        fireEvent.click(screen.getByRole('button', { name: 'Client Dashboard' }));
+        expect(screen.getByRole('region', { name: 'Client Dashboard' })).toContainElement(
+            screen.getByRole('link', { name: 'Open audience view' }),
+        );
+        expect(screen.queryByRole('link', { name: 'Open verifier view' })).not.toBeInTheDocument();
+    });
+
+    it('accentuates the running live workspace after the host confirms the session', async () => {
+        const { menu, more } = await openWorkspace(true);
+        const liveService = within(menu).getByRole('button', { name: /Live service/ });
+        expect(liveService).toHaveAttribute('data-in-session', 'true');
+        expect(liveService).toHaveTextContent('In session');
+        expect(liveService).toHaveTextContent('✓');
+        expect(liveService).toHaveAttribute('aria-current', 'page');
+        expect(within(menu).getByRole('button', { name: 'Private rehearsal' })).toHaveAttribute('data-in-session', 'false');
+        expect(screen.getByRole('region', { name: 'Live service' })).toHaveAttribute('data-in-session', 'true');
+
+        liveService.focus();
+        fireEvent.keyDown(liveService, { key: 'Escape' });
+        expect(screen.queryByRole('navigation', { name: 'Admin workspace' })).not.toBeInTheDocument();
+        expect(more).toHaveFocus();
     });
 });
