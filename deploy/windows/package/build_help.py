@@ -46,10 +46,13 @@ td,th {{ border-bottom:1px solid var(--harmoni-divider); text-align:left; paddin
 
 def main(repository: Path, destination: Path) -> None:
     destination.mkdir(parents=True, exist_ok=True)
-    render(repository / "README.md", destination, "index.html")
-    for source in sorted((repository / "docs").glob("*.md")):
+    # Keep the offline home page independent of GitHub's README markup.
+    docs = repository / "docs"
+    if not (docs / "index.md").is_file():
+        raise FileNotFoundError(docs / "index.md")
+    for source in sorted(docs.glob("*.md")):
         render(source, destination, f"{source.stem}.html")
-    images = repository / "docs" / "images"
+    images = docs / "images"
     if images.is_dir():
         shutil.copytree(images, destination / "images", dirs_exist_ok=True)
     profile = repository / "deploy/windows/site-profile.example.json"
