@@ -154,7 +154,9 @@ function Assert-TransitionLayout([bool]$Start, [bool]$Delayed) {
         $operationRetry.LinkBehavior -ne 'AlwaysUnderline' -or $operationDelay.Bottom -gt $operation.Height -or
         $operationRetry.Bounds.IntersectsWith($operationMessage.Bounds) -or
         $operationRetry.Bottom -gt $operationDelay.Height -or $operationRetry.Right -gt $operationDelay.Width)) {
-        throw 'The underlined Retry link is missing or clipped.'
+        throw ("The underlined Retry link is missing or clipped at scale $boothScale. " +
+            "Panel $($operation.Size), notice $($operationDelay.Bounds), " +
+            "message $($operationMessage.Bounds), link $($operationRetry.Bounds).")
     }
 }
 function Assert-StatusOnlyRetry {
@@ -331,7 +333,7 @@ try {
     if ((Get-RouteDisplay $route 'Local').check -ne 'passed' -or (Get-RouteDisplay $route 'Public').check -ne 'pending' -or
         (Get-RouteDisplay $checks.admin 'Public').check -ne 'failed') { throw 'Stale, successful and failed routes must be distinct.' }
     [void]$form.Handle
-    foreach ($dpi in @(120,144,192,240,288,384,96)) {
+    foreach ($dpi in @(120,144,192,240,288,384,168,96)) {
         $work = [Drawing.Rectangle]::new(0,0,1366,720)
         $form.FitDisplay($dpi,$work,[Drawing.Point]::Empty)
         Show-Status

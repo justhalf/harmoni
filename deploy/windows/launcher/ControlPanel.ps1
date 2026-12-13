@@ -1156,9 +1156,15 @@ function Set-ProgressNotice($Palette, [string]$Message, [bool]$Checking, [int]$W
     $operationMessage.Text = $Message
     Set-BoothBounds $operationMessage 14 6 ($Width - 100) $height
     Set-BoothBounds $operationRetry ($Width - 78) 6 70 $height
-    Set-BoothBounds $operationBar 0 0 3 ($height + 12)
-    Set-BoothBounds $operationDelay 0 ($Top + 13) $Width ($height + 12)
-    return $Top + $height + 25
+    # Round the same bottom edge as the parent. At fractional DPI, rounding
+    # the top and height separately can put the notice one pixel outside it.
+    $noticeTop = $Top + 13
+    $bottom = $noticeTop + $height + 12
+    $topPixels = $form.Pixels($noticeTop)
+    $heightPixels = $form.Pixels($bottom) - $topPixels
+    $operationDelay.SetBounds(0, $topPixels, $form.Pixels($Width), $heightPixels)
+    $operationBar.SetBounds(0, 0, $form.Pixels(3), $heightPixels)
+    return $bottom
 }
 
 function Show-HostProgress($Action, $Palette, $Stages, $Workflow, $ServicePosition) {
