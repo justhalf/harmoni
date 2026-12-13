@@ -22,8 +22,8 @@ Record = dict[str, Any]
 Language = Literal["id", "en", "both"] | None
 SuggestionResolver = Callable[[sqlite3.Connection, str, str, str, str, int], None]
 SINGAPORE = timezone(timedelta(hours=8))
-VERIFIER_SESSION_SECONDS = 12 * 3600
-INVITATION_SECONDS = 20 * 60
+INVITATION_SECONDS = 200 * 3600
+LEGACY_INVITATION_SECONDS = 20 * 60
 INVITATION_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 OPEN_INVITATION = "accepted_at IS NULL AND withdrawn_at IS NULL AND expired_at IS NULL AND closed_at IS NULL"
 INVALID_INVITATION = "Invitation expired, already used, or unavailable. Ask AV for a fresh code."
@@ -126,7 +126,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS active_assignment ON assignments(service_id, v
     WHERE revoked_at IS NULL;
 CREATE TABLE IF NOT EXISTS verifier_sessions (
     digest TEXT PRIMARY KEY, assignment_id TEXT NOT NULL REFERENCES assignments(assignment_id),
-    session_id TEXT NOT NULL UNIQUE, created_at REAL NOT NULL, expires_at REAL NOT NULL, revoked_at REAL
+    session_id TEXT NOT NULL UNIQUE, created_at REAL NOT NULL, expires_at REAL, revoked_at REAL
 );
 CREATE TABLE IF NOT EXISTS flag_cases (
     case_id TEXT PRIMARY KEY, service_id TEXT NOT NULL REFERENCES services(service_id),
@@ -214,7 +214,7 @@ class ServiceStore:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
             self._migrate_roster(db)
-            self._migrate_access_scope(db)
+            self._migrate_verifier_access(db)
         with self.transaction() as db:
             self._migrate_invitations(db, revoked_keys)
 
@@ -250,20 +250,24 @@ class ServiceStore:
             db.execute("PRAGMA foreign_keys=ON")
 
     @staticmethod
-    def _migrate_access_scope(db: sqlite3.Connection) -> None:
-        """NULL is an explicit roster grant. Never broaden an existing service grant."""
-        def scoped_tables() -> list[str]:
+    def _migrate_verifier_access(db: sqlite3.Connection) -> None:
+        """Allow roster grants and persistent sign-ins without changing existing scopes or deadlines."""
+        def required_changes() -> list[tuple[str, str, str]]:
             return [
-                name for name in ("assignments", "invitations")
-                if any(col["name"] == "service_id" and col["notnull"]
+                (name, field, kind) for name, field, kind in (
+                    ("assignments", "service_id", "TEXT"),
+                    ("invitations", "service_id", "TEXT"),
+                    ("verifier_sessions", "expires_at", "REAL"),
+                )
+                if any(col["name"] == field and col["notnull"]
                        for col in db.execute(f"PRAGMA table_info({name})"))
             ]
-        if not scoped_tables():
+        if not required_changes():
             return
         db.execute("PRAGMA foreign_keys=OFF")
         db.execute("BEGIN IMMEDIATE")
         try:
-            for name in scoped_tables():
+            for name, field, kind in required_changes():
                 # Keep all prior columns (including invitation key rotation data),
                 # indexes, triggers and foreign keys while relaxing one constraint.
                 ddl = db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (name,)).fetchone()[0]
@@ -272,7 +276,7 @@ class ServiceStore:
                     (name,),
                 ).fetchall()
                 columns = ddl[ddl.index("("):]
-                updated = columns.replace("service_id TEXT NOT NULL", "service_id TEXT", 1)
+                updated = columns.replace(f"{field} {kind} NOT NULL", f"{field} {kind}", 1)
                 if updated == columns:
                     raise sqlite3.IntegrityError("Unrecognized verifier table definition.")
                 db.execute(f"CREATE TABLE scoped_{name} {updated}")
@@ -282,7 +286,7 @@ class ServiceStore:
                 for (query,) in extras:
                     db.execute(query)
             if db.execute("PRAGMA foreign_key_check").fetchone():
-                raise sqlite3.IntegrityError("Verifier scope migration found invalid references.")
+                raise sqlite3.IntegrityError("Verifier access migration found invalid references.")
             db.commit()
         except BaseException:
             db.rollback()
@@ -310,7 +314,7 @@ class ServiceStore:
                    AND (a.revoked_at IS NULL OR a.revoked_at>invitations.expires_at-?)
                    ORDER BY a.accepted_at DESC LIMIT 1
                ) WHERE purpose IS NULL""",
-            (INVITATION_SECONDS, INVITATION_SECONDS, INVITATION_SECONDS),
+            (LEGACY_INVITATION_SECONDS,) * 3,
         )
         db.execute(
             """UPDATE invitations SET purpose=CASE WHEN assignment_id IS NULL
@@ -1564,8 +1568,8 @@ class ServiceStore:
             token = secrets.token_urlsafe(32)
             session_key = _digest(token)
             db.execute(
-                "INSERT INTO verifier_sessions VALUES (?,?,?,?,?,NULL)",
-                (session_key, assignment_id, str(uuid4()), now, now + VERIFIER_SESSION_SECONDS),
+                "INSERT INTO verifier_sessions (digest,assignment_id,session_id,created_at) VALUES (?,?,?,?)",
+                (session_key, assignment_id, str(uuid4()), now),
             )
             self._verifier_outbox(db, row["service_id"], "verifier_session", session_key, 1)
             return token, self.verifier_assignment(token, row["service_id"], db)
@@ -1587,8 +1591,8 @@ class ServiceStore:
         row = connection.execute(
             """SELECT a.*,v.name,vs.expires_at FROM verifier_sessions vs JOIN assignments a USING(assignment_id)
             JOIN verifiers v USING(verifier_id)
-            WHERE vs.digest=? AND vs.expires_at>? AND vs.revoked_at IS NULL AND a.revoked_at IS NULL
-                  AND v.archived_at IS NULL""",
+            WHERE vs.digest=? AND (vs.expires_at IS NULL OR vs.expires_at>?)
+                  AND vs.revoked_at IS NULL AND a.revoked_at IS NULL AND v.archived_at IS NULL""",
             (_digest(token), _now()),
         ).fetchone()
         if row is None or (service_id is not None and row["service_id"] not in (None, service_id)):

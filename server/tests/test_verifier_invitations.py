@@ -103,6 +103,7 @@ def test_replace_is_atomic_and_retries_reuse_the_successor(roster):
     assert unavailable.value.status == 503
     assert store.preview_invitation(invite["verification_code"])["verifier_id"] == person
     successor = store.replace_invitation(service, old, **replacement)
+    assert successor["expires_at"] == successor["created_at"] + 200 * 3600
     replay = store.replace_invitation(service, old, **replacement)
     assert successor["invitation_id"] == replay["invitation_id"] != old
     assert successor["verification_code"] == replay["verification_code"]
@@ -148,6 +149,7 @@ def test_legacy_issued_codes_can_be_spent_and_first_accept_closes_siblings(roste
     migrated = _legacy_invites(store, service, person)
     listed = migrated.invitations(service)["invitations"]
     assert len(listed) == 2
+    assert all(row["created_at"] == row["expires_at"] - 20 * 60 for row in listed)
     assert all(row["legacy"] and row["pending_count"] == 2 and not row["revealable"] for row in listed)
     same = migrated.invite(service, person, purpose="first_access")
     assert same["invitation_id"] in {"legacy-0", "legacy-1"}
@@ -222,13 +224,17 @@ def test_two_devices_and_a_withdrawal_cannot_spend_the_same_code(roster):
         assert state["invitations"][0]["state"] == "accepted"
 
 
-def test_expiry_prunes_nonce_without_affecting_other_services(roster):
+def test_expiry_prunes_nonce_without_affecting_other_services(roster, monkeypatch):
     store, service, person = roster
     expired = store.invite(service, person)
+    deadline = expired["created_at"] + 200 * 3600
+    assert expired["expires_at"] == deadline
+    monkeypatch.setattr("service_store._now", lambda: deadline - 1)
+    assert store.preview_invitation(expired["verification_code"])["expires_at"] == deadline
     other = store.prepare_service("KU2", run_id="fixture")["service_id"]
     current = store.invite(other, person)
-    with store.transaction() as db:
-        db.execute("UPDATE invitations SET expires_at=0 WHERE invitation_id=?", (expired["invitation_id"],))
+    monkeypatch.setattr("service_store._now", lambda: deadline)
+    _assert_rejected(store, expired["verification_code"])
     row, = store.invitations(service)["invitations"]
     assert row["state"] == "expired"
     assert not row["revealable"]

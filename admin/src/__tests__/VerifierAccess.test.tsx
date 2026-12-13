@@ -9,7 +9,7 @@ const maya: Verifier = { verifier_id: 'v1', name: 'Maya', version: 0 };
 const now = 1797124200;
 const pending: Invitation = {
     ...maya, invitation_id: 'i1', version: 0, state: 'pending', purpose: 'first_access',
-    expires_at: now + 1200, pending_count: 1, revealable: true, server_time: now,
+    expires_at: now + 200 * 3600, pending_count: 1, revealable: true, server_time: now,
 };
 const privateCode = 'ABCD-EFGH-JKLM';
 const accessUrl = '/api/admin/verifier-access';
@@ -25,6 +25,7 @@ function harness() {
     };
     const reply = vi.fn((path: string, options?: RequestInit): unknown => {
         if (path === rosterUrl && options?.method === 'POST') return { ...maya, created: false };
+        if (path === `${rosterUrl}/v1/usage`) return { ...maya, can_delete: false, can_archive: false, services: [] };
         if (path === accessUrl) return { verifiers: roster, ...access };
         if (path === revealUrl) return { ...pending, verification_code: privateCode };
         throw new Error(`Unexpected request ${path}`);
@@ -45,7 +46,7 @@ afterEach(() => {
 
 describe('Verifier access', () => {
     it('reopens the same invitation after returning to the dashboard and uses the configured Verifier site', async () => {
-        const { mount, request } = harness();
+        const { mount, request, access } = harness();
         const first = mount();
         await within(await screen.findByRole('table')).findByText('Invited');
         expect(within(screen.getByRole('region', { name: 'Verifiers' })).getByRole('link', { name: 'Open verifier view' }))
@@ -56,6 +57,13 @@ describe('Verifier access', () => {
         mount();
         fireEvent.click(await screen.findByRole('button', { name: 'View invitation' }));
         const handoff = await screen.findByRole('dialog', { name: 'Invitation for Maya' });
+        expect(handoff).toHaveTextContent('200 hours left');
+        access.server_time = pending.expires_at - 75 * 60;
+        await act(async () => { window.dispatchEvent(new Event('focus')); });
+        expect(handoff).toHaveTextContent('1 hour 15 min left');
+        access.server_time = pending.expires_at - 30;
+        await act(async () => { window.dispatchEvent(new Event('focus')); });
+        expect(handoff).toHaveTextContent('1 min left');
         expect(within(handoff).getByText(privateCode)).toBeInTheDocument();
         expect(within(handoff).getByRole('link')).toHaveAttribute('href', `https://verifier.example.test/#invite=${privateCode}`);
         expect(await within(handoff).findByRole('img', { name: /private verifier invitation/ })).toBeInTheDocument();
@@ -87,6 +95,21 @@ describe('Verifier access', () => {
         expect(screen.queryByRole('button', { name: 'Revoke this device' })).not.toBeInTheDocument();
         expect(screen.queryByText(privateCode)).not.toBeInTheDocument();
         expect(request.mock.calls.filter(([path]) => path === revealUrl)).toHaveLength(1);
+
+        access.assignments[0].devices!.push(
+            { session_id: 'd2', created_at: now - 240, expires_at: null, revoked_at: now - 60 },
+            { session_id: 'd3', created_at: now - 120, expires_at: null },
+        );
+        await act(async () => { window.dispatchEvent(new Event('focus')); });
+        expect(within(screen.getByRole('table')).getByText('Signed in')).toBeInTheDocument();
+        expect(screen.getByText('1 active device')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Invite another device' })).toBeEnabled();
+        fireEvent.click(screen.getByRole('button', { name: 'Manage Maya' }));
+        const details = await screen.findByRole('region', { name: 'Manage Maya' });
+        expect(within(details).getByText(/· Expired$/)).toBeInTheDocument();
+        expect(within(details).getByText(/· Revoked$/)).toBeInTheDocument();
+        expect(within(details).getByText(/· Active$/)).toBeInTheDocument();
+        expect(within(details).getByRole('button', { name: 'Revoke this device' })).toBeEnabled();
     });
 
 

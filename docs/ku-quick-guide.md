@@ -14,10 +14,10 @@ The action buttons disappear while Harmoni starts or stops. The timeline stays v
 
 ## Manage verifier access
 
-- Open **View invitation** on a pending row to see its link, QR and code again. Use **Copy link** from the row to share it with the same person. The accept-by time stays the same when you reopen or copy the invitation.
+- Open **View invitation** on a pending row to see its link, QR and code again. Use **Copy link** from the row to share it with the same person. New invitations work once and expire after 200 hours. Reopening or copying one keeps the original deadline.
 - Open **Manage** on the person’s row. Use **Replace invitation** to issue a fresh link, QR and code when the original needs to be invalidated. An older invitation may require replacement before you can copy it again. **Withdraw invitation** cancels an unused invitation.
 - After withdrawal, **Manage** offers **Delete verifier** for a never-used roster entry. For a former verifier whose work needs to stay in the history, revoke their access and choose **Archive verifier**. Use the **Access status** filter to find archived names.
-- Use **Invite another device** or **Get sign-in code** for an existing verifier. Under **Manage**, choose **Revoke this device** for a lost or shared device, or **Revoke access across services** to sign out every device on this invitation. If **Earlier service-specific access** appears, check it separately and choose **End earlier access** where needed.
+- Use **Invite another device** or **Get sign-in code** for an existing verifier. Each device stays signed in until sign-out or revocation. Under **Manage**, choose **Revoke this device** for a lost or shared device, or **Revoke access across services** to sign out every device on this assignment. If **Earlier service-specific access** appears, check it separately and choose **End earlier access** where needed.
 
 For a special service, confirm the actual name before starting. A service can run past midnight. For an interruption, use [Troubleshooting](troubleshooting.md).
 

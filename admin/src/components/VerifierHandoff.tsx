@@ -14,13 +14,20 @@ interface VerifierHandoffProps {
     onClose: () => void;
 }
 
+function timeRemaining(seconds: number) {
+    const minutes = Math.ceil(Math.max(0, seconds) / 60);
+    if (minutes < 60) return `${minutes} min`;
+    const hours = Math.floor(minutes / 60);
+    const remainder = minutes % 60;
+    return `${hours} ${hours === 1 ? 'hour' : 'hours'}${remainder ? ` ${remainder} min` : ''}`;
+}
+
 export default function VerifierHandoff({ handoff, origin, serviceLabel, now, pending, notice, onCopy, onClose }: VerifierHandoffProps) {
     const heading = useId();
     const dialog = useRef<HTMLDialogElement>(null);
     const close = useRef<HTMLButtonElement>(null);
     const [qr, setQr] = useState<{ link: string; src: string }>();
     const link = inviteLink(origin, handoff.verification_code);
-    const minutes = Math.ceil(Math.max(0, handoff.expires_at - now) / 60);
 
     useEffect(() => {
         const element = dialog.current;
@@ -47,7 +54,7 @@ export default function VerifierHandoff({ handoff, origin, serviceLabel, now, pe
             <button ref={close} type="button" className={ACTION} onClick={onClose}>Close</button>
         </div>
         <p className="mt-1 break-words text-sm text-harmoni-muted">{serviceLabel}</p>
-        <p className="mt-3 text-sm">Accept invitation by <strong>{formatSingaporeTime(handoff.expires_at)}</strong> <span className="text-harmoni-muted">· {minutes} min left</span></p>
+        <p className="mt-3 text-sm">Accept invitation by <strong>{formatSingaporeTime(handoff.expires_at)}</strong> <span className="text-harmoni-muted">· {timeRemaining(handoff.expires_at - now)} left</span></p>
         <div className="mt-4 grid gap-3 rounded-lg border border-harmoni-border bg-harmoni-inset p-3">
             {qr?.link === link && (qr.src
                 ? <img src={qr.src} alt="QR code for this private verifier invitation" width="184" height="184" className="max-w-full rounded-lg" />

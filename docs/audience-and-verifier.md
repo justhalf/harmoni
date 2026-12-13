@@ -18,7 +18,9 @@ Open your private link, scan the QR or enter the manual code on the Verifier pag
 
 If no service is ready, leave the page open. It checks every ten seconds. When multiple services are available, choose the name and date in the header to switch between them. Check the selected service before editing.
 
-An invitation is valid for 20 minutes and works once. If it has expired, was withdrawn or has already been used, ask AV for a fresh code. If you already signed in here, choose **Return to my existing session**. A device sign-in lasts up to 12 hours. Ask AV for a new sign-in code for another device or after expiry.
+Each new invitation works once and expires after **200 hours** (8 days and 8 hours). The link, QR and manual code all use the same invitation. If it expires or AV withdraws it, ask AV for a new one. If you already signed in here, choose **Return to my existing session**.
+
+You stay signed in until you sign out or AV revokes access. Ask AV for a fresh invitation for each additional device or if your browser clears the sign-in cookie. Sign out when you finish on a shared device.
 
 1. Select a settled passage to pause following. Play its short source clip when useful. If no audio is available, flag uncertain wording for later.
 2. Change only the incorrect language. Correct *Jangan putus asaa* to *Jangan putus asa* for an Indonesian-only edit. Correct *Lose hope* to *Do not lose hope* for English only. Correct *Filipina / the Philippines* to *Filipi / Philippi* when both are wrong.

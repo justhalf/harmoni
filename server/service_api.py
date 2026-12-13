@@ -16,13 +16,13 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 from starlette.concurrency import run_in_threadpool
 
 from clip_result import PassageClip
-from service_store import (
-    DomainError, Language, Record, ServiceStore, SuggestionResolver, VERIFIER_SESSION_SECONDS,
-)
+from service_store import DomainError, Language, Record, ServiceStore, SuggestionResolver
 
 
 READER_COOKIE = "harmoni_reader"
 VERIFIER_COOKIE = "harmoni_verifier"
+# Browsers cap persistent cookies. Renew on each successful session check, independently of the grant.
+VERIFIER_COOKIE_SECONDS = 400 * 86400
 VERIFIER_BASE_URL = "https://harmoni-verifier-gpbb.justhalf.page/"
 ActionId = Annotated[str, StringConstraints(min_length=1, max_length=100)]
 PassageText = Annotated[str, StringConstraints(max_length=20000)]
@@ -477,12 +477,16 @@ def make_service_router(
             if error.status_code == 404:
                 verifier_attempts.check(request)
             raise
-        _set_cookie(request, response, VERIFIER_COOKIE, token, VERIFIER_SESSION_SECONDS)
+        _set_cookie(request, response, VERIFIER_COOKIE, token, VERIFIER_COOKIE_SECONDS)
         return assignment
 
     @router.get("/api/verifier/session")
-    def verifier_session(request: Request) -> object:
-        return _call(store.verifier_assignment, verifier_identity(request))
+    def verifier_session(request: Request, response: Response) -> object:
+        token = verifier_identity(request)
+        assignment = _call(store.verifier_assignment, token)
+        if token and assignment["expires_at"] is None:
+            _set_cookie(request, response, VERIFIER_COOKIE, token, VERIFIER_COOKIE_SECONDS)
+        return assignment
 
     @router.post("/api/verifier/logout", status_code=204)
     def logout(request: Request, response: Response) -> None:

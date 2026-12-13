@@ -95,6 +95,9 @@ describe('Verifier assignment', () => {
         const accept = await screen.findByRole('button', { name: 'Accept as Maya · KU1' });
         expect(fetcher.mock.calls.map(([path]) => path)).not.toContain(acceptPath);
         expect(screen.getByText('Awaiting invitation acceptance')).toBeInTheDocument();
+        expect(screen.getByText(/Accept this unused invitation by/)).toHaveTextContent(
+            'You stay signed in on this device until you sign out or AV revokes your access.',
+        );
         fireEvent.click(accept);
         expect(await screen.findByRole('button', { name: /Paulus menulis/ })).toBeInTheDocument();
         const acceptRequest = fetcher.mock.calls.find(([path]) => path === acceptPath);

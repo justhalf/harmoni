@@ -390,7 +390,8 @@ def test_roster_grant_and_revocation_sync_across_archived_services(setup):
         end(booth, service_id)
         sender.queue_service(service_id)
         transfer(sender, archive, key)
-        assert app.state.services.verifier_assignment(token, service_id)["all_services"]
+        synced = app.state.services.verifier_assignment(token, service_id)
+        assert synced["all_services"] and synced["expires_at"] is None
     assert {s["service_id"] for s in app.state.services.verifier_assignment(token)["services"]} == set(services)
     booth.revoke_assignment(None, grant["assignment_id"])
     assert booth.invitations(None)["archive_sync_pending"]

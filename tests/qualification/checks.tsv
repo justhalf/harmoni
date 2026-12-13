@@ -244,6 +244,7 @@ server	tests.test_verifier_roster / test_withdrawn_row_can_be_dismissed_and_dele
 server	tests.test_verifier_roster / test_dismissal_is_service_scoped_and_archive_preserves_used_identity	C12
 server	tests.test_verifier_roster / test_private_reveal_requires_admin_and_the_right_service	C12
 server	tests.test_verifier_roster / test_invite_once_before_first_service_and_manage_all_devices	C12
+server	tests.test_verifier_roster / test_device_sign_ins_persist_until_logout_or_revocation	C12
 server	tests.test_verifier_roster / test_legacy_invites_cannot_cross_scope_and_new_grants_cover_existing_services	G09
 server	tests.test_verifier_roster / test_scope_upgrade_preserves_earlier_assignment_and_its_device	G09
 client	src/__tests__/Viewer.test.tsx / service-aware Viewer > keeps both panes live when reflow emits scroll before the resize observer	D07

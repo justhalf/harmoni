@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from service_api import make_service_router
-from service_store import SCHEMA, DomainError, ServiceStore
+from service_store import SCHEMA, DomainError, ServiceStore, _digest, _now
 
 
 @pytest.fixture
@@ -156,7 +156,9 @@ def test_invite_once_before_first_service_and_manage_all_devices(admin, roster_s
     path = f"{access}/assignments/{grant['assignment_id']}"
     device = grant["devices"][0]["session_id"]
     assert admin.delete(f"{path}/sessions/{device}").status_code == 204
-    assert admin.get("/api/verifier/session").status_code == 401
+    rejected = admin.get("/api/verifier/session")
+    assert rejected.status_code == 401
+    assert "set-cookie" not in rejected.headers
     signin = {**invite, "purpose": "device_sign_in", "action_id": "sign-in-again"}
     new_code = admin.post(f"{access}/invitations", json=signin).json()["verification_code"]
     assert admin.post(accept, json={"code": new_code}).json()["assignment_id"] == grant["assignment_id"]
@@ -164,6 +166,36 @@ def test_invite_once_before_first_service_and_manage_all_devices(admin, roster_s
     assert admin.get("/api/verifier/session").status_code == 401
     assert roster_store.verifier_usage(person)["can_archive"]
     assert not roster_store.verifier_usage(person)["can_delete"]
+
+
+def test_device_sign_ins_persist_until_logout_or_revocation(admin, roster_store, monkeypatch):
+    person = roster_store.add_verifier("Maya")["verifier_id"]
+    issued = roster_store.invite(None, person, purpose="first_access")
+    deadline = issued["created_at"] + 200 * 3600
+    monkeypatch.setattr("service_store._now", lambda: deadline - 1)
+    accepted = admin.post("/api/verifier/invitations/accept", json={"code": issued["verification_code"]})
+    assert accepted.json()["expires_at"] is None
+    cookie = accepted.headers["set-cookie"]
+    assert all(flag in cookie for flag in ("HttpOnly", "Secure", "SameSite=strict", f"Max-Age={400 * 86400}"))
+    first = admin.cookies["harmoni_verifier"]
+    invitation = roster_store.invite(None, person, purpose="device_sign_in")
+    assert invitation["expires_at"] == invitation["created_at"] + 200 * 3600
+    second, grant = roster_store.accept_invitation(invitation["verification_code"])
+
+    monkeypatch.setattr("service_store._now", lambda: deadline + 5 * 365 * 86400)
+    renewed = admin.get("/api/verifier/session")
+    assert renewed.json()["assignment_id"] == grant["assignment_id"]
+    assert renewed.headers["set-cookie"] == cookie
+    devices = roster_store.invitations(None)["assignments"][0]["devices"]
+    assert len(devices) == 2 and all(device["expires_at"] is None for device in devices)
+    assert admin.post("/api/verifier/logout").status_code == 204
+    assert "harmoni_verifier" not in admin.cookies
+    with pytest.raises(DomainError):
+        roster_store.verifier_assignment(first)
+    assert roster_store.verifier_assignment(second)["assignment_id"] == grant["assignment_id"]
+    roster_store.revoke_assignment(None, grant["assignment_id"])
+    with pytest.raises(DomainError):
+        roster_store.verifier_assignment(second)
 
 
 def test_legacy_invites_cannot_cross_scope_and_new_grants_cover_existing_services(admin, roster_store):
@@ -191,7 +223,8 @@ def test_legacy_invites_cannot_cross_scope_and_new_grants_cover_existing_service
 
 def test_scope_upgrade_preserves_earlier_assignment_and_its_device(tmp_path):
     database = tmp_path / "previous.sqlite3"
-    schema = SCHEMA
+    schema = SCHEMA.replace("expires_at REAL, revoked_at", "expires_at REAL NOT NULL, revoked_at")
+    deadline = _now() + 60
     for table_id in ("assignment_id", "invitation_id"):
         prefix = f"{table_id} TEXT PRIMARY KEY, service_id TEXT"
         schema = schema.replace(prefix + " REFERENCES", prefix + " NOT NULL REFERENCES")
@@ -203,13 +236,18 @@ def test_scope_upgrade_preserves_earlier_assignment_and_its_device(tmp_path):
         db.execute("""INSERT INTO services(service_id,day,run_id,name,state,edition_id,created_at)
                       VALUES ('ku1','2026-12-13','run','KU1','ended','edition',0)""")
         db.execute("INSERT INTO assignments VALUES ('past','ku1','v',1,NULL)")
-        db.execute("INSERT INTO verifier_sessions VALUES ('digest','past','session',1,2,NULL)")
+        db.execute("INSERT INTO verifier_sessions VALUES (?,'past','session',1,?,NULL)", (_digest("old"), deadline))
+        db.execute("INSERT INTO verifier_sessions VALUES (?,'past','expired',1,2,NULL)", (_digest("expired"),))
         db.execute("INSERT INTO invitations VALUES ('invite','ku1','v','digest',2,1,NULL)")
     store = ServiceStore(database, invitation_keys={"test": b"i" * 32}, invitation_key_id="test")
+    assert store.verifier_assignment("old", "ku1")["expires_at"] == deadline
+    with pytest.raises(DomainError):
+        store.verifier_assignment("expired", "ku1")
     code = store.invite(None, "v")["verification_code"]
-    store.accept_invitation(code)
-    with ServiceStore(database).connection() as db:
+    token, _ = store.accept_invitation(code)
+    assert ServiceStore(database).verifier_assignment(token)["expires_at"] is None
+    with store.connection() as db:
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
         assert db.execute("SELECT service_id FROM assignments WHERE assignment_id='past'").fetchone()[0] == "ku1"
         assert db.execute("SELECT service_id FROM invitations WHERE invitation_id='invite'").fetchone()[0] == "ku1"
-        assert db.execute("SELECT assignment_id FROM verifier_sessions WHERE digest='digest'").fetchone()[0] == "past"
+        assert db.execute("SELECT assignment_id FROM verifier_sessions WHERE session_id='session'").fetchone()[0] == "past"

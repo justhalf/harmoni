@@ -28,7 +28,7 @@ export interface Handoff extends Invitation {
 export interface Device {
     session_id: string;
     created_at: number;
-    expires_at: number;
+    expires_at: number | null;
     revoked_at?: number | null;
 }
 export interface Assignment extends Verifier {
@@ -87,6 +87,10 @@ export function configuredVerifierUrl(value: string | undefined) {
 
 export function inviteLink(origin: string, code: string) {
     return `${origin}/#invite=${encodeURIComponent(code)}`;
+}
+
+export function isDeviceActive(device: Device, now: number) {
+    return device.revoked_at == null && (device.expires_at === null || device.expires_at > now);
 }
 
 export async function adminResult<T>(request: RequestAdmin, path: string, options?: RequestInit): Promise<T> {

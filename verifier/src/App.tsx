@@ -284,7 +284,7 @@ export default function App() {
                         <p className="text-sm text-[var(--harmoni-secondary)]">{invitation.service?.day ?? 'Access includes current and future services.'}</p>
                     </div>
                     <p>Awaiting invitation acceptance</p>
-                    <p className="text-sm text-[var(--harmoni-secondary)]">Accept this unused invitation by {singaporeTime(invitation.expires_at)}. Your sign-in on this device lasts up to 12 hours.</p>
+                    <p className="text-sm text-[var(--harmoni-secondary)]">Accept this unused invitation by {singaporeTime(invitation.expires_at)}. You stay signed in on this device until you sign out or AV revokes your access.</p>
                     <button className={primary} type="button" disabled={pending} onClick={() => void accept()}>
                         {pending ? 'Accepting…' : `Accept as ${invitation.name} · ${invitation.service?.name ?? 'All services'}`}
                     </button>

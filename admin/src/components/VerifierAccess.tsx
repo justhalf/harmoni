@@ -3,7 +3,7 @@ import Confirmation from './Confirmation';
 import VerifierHandoff from './VerifierHandoff';
 import { ACTION, FIELD, FOCUS, PANEL, PRIMARY, formatSingaporeTime, json, operationId, type RequestAdmin } from '../serviceDesk';
 import {
-    adminResult, configuredVerifierUrl, groupAccess, inviteLink, rosterPath, serviceAccessPath, verifierPath,
+    adminResult, configuredVerifierUrl, groupAccess, inviteLink, isDeviceActive, rosterPath, serviceAccessPath, verifierPath,
     type AccessRecords, type Handoff, type Invitation, type InvitePurpose, type PersonAccess, type Verifier, type VerifierUsage,
 } from '../verifierAccess';
 
@@ -31,7 +31,7 @@ const roleStatus = (row: PersonAccess, now: number, legacy: boolean): keyof type
     if (row.person.archived_at) return 'archived';
     if (row.person.name_conflict) return 'conflict';
     if (row.pending) return 'pending';
-    if (row.assignment) return row.assignment.devices?.some(d => !d.revoked_at && d.expires_at > now) ? 'active' : 'offline';
+    if (row.assignment) return row.assignment.devices?.some(d => isDeviceActive(d, now)) ? 'active' : 'offline';
     return legacy ? 'legacy' : 'eligible';
 };
 const inviteState = {
@@ -400,9 +400,9 @@ export default function VerifierAccess({ verifierOrigin, request }: VerifierAcce
             {item && <div className="grid gap-2">
                 <strong>All services · accepted {formatSingaporeTime(item.accepted_at)}</strong>
                 {item.devices?.map(device => {
-                    const active = !device.revoked_at && device.expires_at > now;
+                    const active = isDeviceActive(device, now);
                     return <div key={device.session_id} className="flex flex-wrap items-center justify-between gap-2">
-                        <span>Signed in {formatSingaporeTime(device.created_at)} · {device.revoked_at ? 'Revoked' : active ? 'Active' : 'Expired'}</span>
+                        <span>Signed in {formatSingaporeTime(device.created_at)} · {device.revoked_at != null ? 'Revoked' : active ? 'Active' : 'Expired'}</span>
                         {active && <button type="button" className={ACTION} disabled={blocked} onClick={() =>
                             endAccess(person, `${path}/assignments/${item.assignment_id}/sessions/${device.session_id}`, 'Revoke this device',
                                 `${person.name} will need a new sign-in code on this device. Other devices keep access.`)}>Revoke this device</button>}
@@ -531,7 +531,7 @@ export default function VerifierAccess({ verifierOrigin, request }: VerifierAcce
                             const { person, pending, assignment } = row;
                             const id = person.verifier_id;
                             const state = status(row);
-                            const devices = assignment?.devices?.filter(d => !d.revoked_at && d.expires_at > now).length ?? 0;
+                            const devices = assignment?.devices?.filter(d => isDeviceActive(d, now)).length ?? 0;
                             const expanded = usage?.verifier_id === id;
                             const tone = state === 'active' ? 'text-harmoni-live' : state === 'conflict' ? 'text-harmoni-fault' : 'text-harmoni-muted';
                             return <Fragment key={id}>
