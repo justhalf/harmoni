@@ -205,7 +205,30 @@ try {
     $config = Join-Path $staging 'test-nginx'
     [void][IO.Directory]::CreateDirectory((Join-Path $config 'state'))
     & (Join-Path $repository 'deploy/windows/nginx/Render-Config.ps1') -InstallRoot $package -RuntimeRoot $config -SiteProfile (Join-Path $repository 'deploy/windows/site-profile.example.json')
-    & (Join-Path $nginx 'nginx.exe') -p "$nginx/" -t -q -c (Join-Path $config 'nginx.conf') -e (Join-Path $config 'state/error.log')
+    # On Windows even nginx -t binds the listeners. Use free loopback ports
+    # in the syntax check only. tunnel-ports.ps1 checks the exact production
+    # listeners and host maps, and setup validates them on the booth PC.
+    $rendered = [IO.File]::ReadAllText((Join-Path $config 'nginx.conf'))
+    $checkConfig = Join-Path $config 'nginx-check.conf'
+    $reservations = [Collections.Generic.List[Net.Sockets.Socket]]::new()
+    try {
+        $listen = '(?m)^([ \t]*listen (127\.0\.0\.1|\[::1\]):)\d+(?=;\r?$)'
+        $isolated = [regex]::Replace($rendered, $listen, {
+            param($line)
+            $address = [Net.IPAddress]::Parse($line.Groups[2].Value.Trim('[', ']'))
+            $socket = [Net.Sockets.Socket]::new($address.AddressFamily, 'Stream', 'Tcp')
+            $reservations.Add($socket)
+            $socket.Bind([Net.IPEndPoint]::new($address, 0))
+            $line.Groups[1].Value + $socket.LocalEndPoint.Port
+        })
+        if ($reservations.Count -ne 12 -or [regex]::Matches($rendered, '(?m)^\s*listen\b').Count -ne $reservations.Count) {
+            throw 'Expected four loopback listeners for each of the three sites.'
+        }
+        [IO.File]::WriteAllText($checkConfig, $isolated, $utf8)
+    } finally {
+        foreach ($socket in $reservations) { $socket.Dispose() }
+    }
+    & (Join-Path $nginx 'nginx.exe') -p "$nginx/" -t -q -c $checkConfig -e (Join-Path $config 'state/error.log')
     Check-Exit 'The rendered Windows nginx configuration did not validate.'
 
     $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
