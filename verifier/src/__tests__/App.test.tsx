@@ -224,6 +224,62 @@ describe('Following a live service', () => {
     });
 });
 
+describe('Post-service editing', () => {
+    const ended = { ...service, state: 'ended' };
+    const unavailable = 'Live editing has ended. Post-service editing is unavailable for this service.';
+    const editorialPath = `${rootPath}/editorial`;
+
+    function openEnded(editorial: Response) {
+        mockServer(path => {
+            if (path === '/api/verifier/session') return json({ ...assignment, service: ended });
+            if (path === `${rootPath}/snapshot`) return json({ service: ended, cursor: 1, passages: [passage] });
+            if (path === editorialPath) return editorial.clone();
+        });
+        render(<App />);
+    }
+
+    it.each(['unavailable', undefined])('keeps an ended booth read-only with handoff %s', async handoff => {
+        openEnded(json({ ready: false, handoff, receipts: {}, draft: null, suggestions: [] }));
+        expect(await screen.findByText(unavailable)).toBeVisible();
+        expect(screen.queryByText(/pending|private draft/i)).not.toBeInTheDocument();
+        expect(screen.queryByRole('region', { name: 'Reader edition' })).not.toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: /Paulus menulis/ }));
+        expect(screen.queryByRole('button', { name: 'Edit passage' })).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Back to live' })).not.toBeInTheDocument();
+    });
+
+    it('explains the closure when an open live tab receives the ended snapshot', async () => {
+        mockServer(path => path === `${rootPath}/snapshot` ? json({ service: ended, cursor: 2, passages: [passage] }) : undefined);
+        render(<App />);
+        expect(await screen.findByText(unavailable)).toBeVisible();
+        expect(screen.queryByRole('button', { name: 'Open private draft' })).not.toBeInTheDocument();
+    });
+
+    it('distinguishes a pending transfer from a ready archive', async () => {
+        openEnded(json({ ready: false, handoff: 'pending', draft: null, suggestions: [] }));
+        expect(await screen.findByText(/Waiting for the archive/)).toBeVisible();
+        expect(screen.queryByText(/private draft/i)).not.toBeInTheDocument();
+    });
+
+    it('does not authorize a draft on an acknowledged booth', async () => {
+        openEnded(json({ ready: false, handoff: 'received', draft: null, suggestions: [] }));
+        expect(await screen.findByText(/The archive received this service/)).toBeVisible();
+        expect(screen.queryByText(/private draft/i)).not.toBeInTheDocument();
+    });
+
+    it('offers drafts when this archive confirms review is ready', async () => {
+        openEnded(json({ ready: true, receipts: { transcript: 1, eligibility: 1 }, draft: null, suggestions: [] }));
+        expect(await screen.findByRole('button', { name: 'Open private draft' })).toBeEnabled();
+        expect(screen.getByRole('region', { name: 'Reader edition' })).toBeVisible();
+    });
+
+    it('distinguishes a failed review check from a pending transfer', async () => {
+        openEnded(json({}, 503));
+        expect(await screen.findByText(/could not be checked/)).toBeVisible();
+        expect(screen.queryByText(/pending|private draft/i)).not.toBeInTheDocument();
+    });
+});
+
 describe('Live corrections', () => {
     it('keeps a local draft and pauses publication while the booth saves captions', async () => {
         const fetcher = mockServer((path) => path === `${rootPath}/live-status`

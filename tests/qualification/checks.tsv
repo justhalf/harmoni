@@ -246,3 +246,12 @@ server	tests.test_verifier_roster / test_private_reveal_requires_admin_and_the_r
 server	tests.test_verifier_roster / test_invite_once_before_first_service_and_manage_all_devices	C12
 server	tests.test_verifier_roster / test_legacy_invites_cannot_cross_scope_and_new_grants_cover_existing_services	G09
 server	tests.test_verifier_roster / test_scope_upgrade_preserves_earlier_assignment_and_its_device	G09
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > keeps both panes live when reflow emits scroll before the resize observer	D07
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > keeps a deliberately selected reading position when resizing rewraps earlier lines	D07
+verifier	src/__tests__/App.test.tsx / Post-service editing > keeps an ended booth read-only with handoff unavailable	H03 H04
+verifier	src/__tests__/App.test.tsx / Post-service editing > keeps an ended booth read-only with handoff undefined	H03 H04
+verifier	src/__tests__/App.test.tsx / Post-service editing > explains the closure when an open live tab receives the ended snapshot	H03 H04
+verifier	src/__tests__/App.test.tsx / Post-service editing > distinguishes a pending transfer from a ready archive	H03 H04
+verifier	src/__tests__/App.test.tsx / Post-service editing > does not authorize a draft on an acknowledged booth	H03 H04
+verifier	src/__tests__/App.test.tsx / Post-service editing > offers drafts when this archive confirms review is ready	H03 H04
+verifier	src/__tests__/App.test.tsx / Post-service editing > distinguishes a failed review check from a pending transfer	H03 H04

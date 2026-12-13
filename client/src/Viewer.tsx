@@ -71,6 +71,14 @@ function paneAnchor(pane: HTMLElement | null): ReadingAnchor | null {
     return first?.dataset.passage ? { id: first.dataset.passage, offset: first.getBoundingClientRect().top - top } : null;
 }
 
+function panePosition(pane: HTMLElement, beforeMove?: number) {
+    const top = pane.scrollTop;
+    return {
+        top, width: pane.clientWidth, height: pane.clientHeight, anchor: paneAnchor(pane),
+        scripted: beforeMove !== undefined && beforeMove !== top ? top : undefined,
+    };
+}
+
 function findPassage(pane: HTMLElement | null, passageId: string) {
     if (!pane) return null;
     return Array.from(pane.querySelectorAll<HTMLElement>('[data-passage]')).find(item => item.dataset.passage === passageId) ?? null;
@@ -128,7 +136,7 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
     const pin = useRef(pinnedService());
     const activeRequest = useRef<AbortController | null>(null);
     const resolutionRef = useRef<Resolution | null>(null);
-    const trackScroll = useRef(new WeakMap<HTMLDivElement, { top: number; scripted?: number; anchor: ReadingAnchor | null }>());
+    const trackScroll = useRef(new WeakMap<HTMLDivElement, ReturnType<typeof panePosition>>());
     const savedReturn = useRef<{ anchor: ReadingAnchor | null; top: number; following: boolean } | null>(null);
     const followingRef = useRef(true);
 
@@ -297,9 +305,7 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
         if (!pane) return;
         const previous = pane.scrollTop;
         pane.scrollTop = top;
-        trackScroll.current.set(pane, {
-            top: pane.scrollTop, scripted: previous !== pane.scrollTop ? pane.scrollTop : undefined, anchor: paneAnchor(pane),
-        });
+        trackScroll.current.set(pane, panePosition(pane, previous));
     }, []);
 
     const anchorScroll = useCallback((pane: HTMLDivElement | null, anchor: ReadingAnchor | null) => {
@@ -348,26 +354,37 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [transcript.passages, transcript.draft, reports.flags, showOriginal, size, isLive, followLive, anchorScroll]);
 
+    const resizePane = useCallback((pane: HTMLDivElement) => {
+        const saved = trackScroll.current.get(pane);
+        if (!panel && isLive && followingRef.current) moveScroll(pane, pane.scrollHeight);
+        else if (saved?.anchor) anchorScroll(pane, saved.anchor);
+        else trackScroll.current.set(pane, panePosition(pane));
+    }, [panel, isLive, moveScroll, anchorScroll]);
+
     useLayoutEffect(() => {
         if (typeof ResizeObserver === 'undefined') return;
         const observer = new ResizeObserver(() => {
             for (const pane of [english.current, indonesian.current]) {
-                if (!pane) continue;
-                if (!panel && isLive && followingRef.current) moveScroll(pane, pane.scrollHeight);
-                else anchorScroll(pane, trackScroll.current.get(pane)?.anchor ?? null);
+                if (pane) resizePane(pane);
             }
         });
         if (english.current) observer.observe(english.current);
         if (showOriginal && indonesian.current) observer.observe(indonesian.current);
         return () => observer.disconnect();
-    }, [hasContent, panel, isLive, moveScroll, anchorScroll, showOriginal]);
+    }, [hasContent, resizePane, showOriginal]);
 
     const handleScroll = (event: UIEvent<HTMLDivElement>) => {
         const pane = event.currentTarget;
         const stored = trackScroll.current.get(pane);
-        const anchor = paneAnchor(pane);
-        const top = pane.scrollTop;
-        trackScroll.current.set(pane, { anchor, top });
+        // The browser may clamp scrollTop during reflow and fire scroll before
+        // ResizeObserver runs. Preserve the previous live or reading position.
+        if (stored && (pane.clientWidth !== stored.width || pane.clientHeight !== stored.height)) {
+            resizePane(pane);
+            return;
+        }
+        const position = panePosition(pane);
+        trackScroll.current.set(pane, position);
+        const { anchor, top } = position;
         if (stored?.scripted === top) return;
         // Compare with the live edge, not the size of one wheel or touch event.
         const remaining = pane.scrollHeight - top - pane.clientHeight;

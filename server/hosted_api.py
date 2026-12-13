@@ -193,6 +193,7 @@ def make_hosted_router(
     hosted: HostedStore,
     *,
     archive: ArchiveTransfer | None = None,
+    booth_handoff: Callable[[str], dict[str, str]] | None = None,
     transfer_key: bytes | None = None,
     producer_grants: ProducerGrants | None = None,
     reader_flags: bool = False,
@@ -244,7 +245,17 @@ def make_hosted_router(
 
     @router.get(editorial)
     def review(service_id: str, request: Request) -> dict[str, Any]:
-        return hosted.editorial(service_id, verifier_identity(request))
+        review = hosted.editorial(service_id, verifier_identity(request))
+        # Only the archive's own receipts can authorize a draft. An outbound
+        # acknowledgement means the booth sent the data, not that it can edit it.
+        if not review["ready"] and booth_handoff is not None:
+            handoff = booth_handoff(service_id)
+            required = {handoff["text"], handoff["eligibility"]}
+            review["handoff"] = ("unavailable" if "unavailable" in required else
+                                 "pending" if "pending" in required else "received")
+        elif not review["ready"] and hosted.archive_authority:
+            review["handoff"] = "pending"
+        return review
 
     @router.post(editorial + "/drafts")
     def open_draft(service_id: str, content: Action, request: Request) -> dict[str, Any]:

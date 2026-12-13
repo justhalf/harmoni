@@ -186,6 +186,19 @@ class MailProvider(Protocol):
     def reconcile(self, *, idempotency_key: str, provider_receipt: str | None) -> DeliveryResult: ...
 
 
+def archive_upload_configured() -> bool:
+    """The maintenance endpoint and a local outbox alone cannot deliver a service."""
+    try:
+        target = urlsplit(os.getenv("HARMONI_ARCHIVE_URL", ""))
+        loopback = target.scheme == "http" and target.hostname in {"127.0.0.1", "::1", "localhost"}
+        _ = target.port  # Reject malformed ports.
+        return bool((target.scheme == "https" or loopback) and target.hostname and not target.username
+                    and not target.password and target.path in ("", "/") and not target.query
+                    and not target.fragment and len(os.getenv("HARMONI_ARCHIVE_KEY", "").encode()) >= 32)
+    except ValueError:
+        return False
+
+
 class HostedStore:
     def __init__(self, services: ServiceStore, *, archive_authority: bool = False) -> None:
         self.services = services
@@ -466,15 +479,7 @@ class HostedStore:
             return "ready" if configured else "disabled"
 
         # The booth can prove eligibility handoff, not mail-worker health.
-        try:
-            target = urlsplit(os.getenv("HARMONI_ARCHIVE_URL", ""))
-            loopback = target.scheme == "http" and target.hostname in {"127.0.0.1", "::1", "localhost"}
-            if ((target.scheme != "https" and not loopback) or not target.hostname or target.username
-                    or target.password or target.path not in ("", "/") or target.query or target.fragment
-                    or len(os.getenv("HARMONI_ARCHIVE_KEY", "").encode()) < 32):
-                return "disabled"
-            _ = target.port  # Reject a malformed port before accepting contact details.
-        except ValueError:
+        if not archive_upload_configured():
             return "disabled"
         if connection.execute(
             "SELECT 1 FROM transfer_outbox WHERE service_id=? AND acknowledged_at IS NULL LIMIT 1",

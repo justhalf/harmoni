@@ -282,6 +282,9 @@ def check_end(first: Page, second: Page, reader: Page, main: ModuleType) -> dict
     assert state.value.json()["ready"] is False
     review = second.get_by_role("region", name="Post-service errata")
     expect(review).to_be_visible()
+    # Allow the availability request to settle before inspecting either the
+    # original RC16 failure or its corrected read-only explanation.
+    expect(review.get_by_role("status")).not_to_contain_text("Checking post-service")
     expect(button(second, "Open private draft")).to_have_count(0)
     capture(second, "verifier-ended-phone")
     findings = {}
@@ -289,6 +292,14 @@ def check_end(first: Page, second: Page, reader: Page, main: ModuleType) -> dict
         findings["H03"] = "Reloaded Verifier directs the reviewer to open an unavailable private draft."
     if review.get_by_text("Sealed transcript or eligibility handoff pending.").is_visible():
         findings["H04"] = "Verifier reports a pending handoff when this booth has no archive."
+    if not findings:
+        ended = "Live editing has ended. Post-service editing is unavailable for this service."
+        expect(first.get_by_text(ended, exact=True)).to_be_visible()
+        expect(review.get_by_text(ended, exact=True)).to_be_visible()
+        expect(second.get_by_role("region", name="Reader edition")).to_have_count(0)
+        second.get_by_role("button", name=re.compile("Let us pray")).click()
+        expect(button(second, "Edit passage")).to_have_count(0)
+        expect(button(second, "Publish correction")).to_have_count(0)
     return findings
 
 
@@ -367,8 +378,8 @@ def check_shutdown(browser: Browser, reader: Page, verifier: Page) -> dict[str, 
     expect(button(verifier, "Publish correction")).to_have_count(0)
     capture(verifier, "verifier-after-shutdown-desktop")
     findings = {}
-    if "Publishing resumes after reconnection." in disclosure.inner_text():
-        findings["H12"] = "Offline Verifier promises publishing will resume for a service that already ended."
+    if "Live publication is closed" not in disclosure.inner_text() or "read-only" not in disclosure.inner_text():
+        findings["H12"] = "Offline Verifier no longer explains that the ended service is read-only."
     for page in (reader, verifier):
         new_page = browser.new_page()
         try:

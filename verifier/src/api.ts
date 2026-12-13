@@ -123,6 +123,7 @@ export interface EditorialState {
     draft: EditorialDraft | null;
     suggestions: Suggestion[];
     ready?: boolean;
+    handoff?: 'unavailable' | 'pending' | 'received';
     receipts?: Record<string, number>;
     delivery?: ReleaseReceipt['delivery'] | null;
 }

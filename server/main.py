@@ -1039,10 +1039,7 @@ def _booth_snapshot(include_passages: bool) -> dict:
 
     receipts = {"text": "unavailable", "eligibility": "unavailable", "audio": "unavailable"}
     if service_id and current["state"] == "ended":
-        archive_status = archive_transfer.status(service_id)
-        for kind, external in (("text", "transcript"), ("eligibility", "eligibility"), ("audio", "audio")):
-            receipt_state = archive_status[external]["state"]
-            receipts[kind] = {"acknowledged": "received", "pending": "pending", "not_queued": "unavailable"}[receipt_state]
+        receipts = archive_transfer.booth_handoff(service_id)
 
     now = time.time()
     service_day = snapshot.get("service_day") or {}
@@ -1199,7 +1196,8 @@ app.include_router(make_service_router(
     invitation_authority=invitation_authority.request, verifier_base_url=verifier_origin,
     on_reader_resolved=lambda identity, phase: manager.reader_resolved(identity, phase),
 ))
-app.include_router(make_hosted_router(hosted_store, producer_grants=load_producer_grants()))
+app.include_router(make_hosted_router(hosted_store, producer_grants=load_producer_grants(),
+                                      booth_handoff=archive_transfer.booth_handoff))
 
 
 async def recover_service_day_recordings(service_id: str | None) -> None:

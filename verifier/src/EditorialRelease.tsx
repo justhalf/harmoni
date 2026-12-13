@@ -101,7 +101,7 @@ export default function EditorialRelease({ service, editorial, enabled, onReleas
             {receipt?.number && <span className="text-sm">Edition {receipt.number}</span>}
             {delivery && <p className="text-sm">Subscriber delivery · {delivery.queued} queued, {delivery.sent} sent, {delivery.failed} failed, {delivery.uncertain} awaiting confirmation</p>}
         </div>}
-        {!draft && !receipt && !editorial.current_edition_id && <p className="text-sm">Open a private draft to preview the reader edition.</p>}
+        {enabled && !draft && !receipt && !editorial.current_edition_id && <p className="text-sm">Open a private draft to preview the reader edition.</p>}
         {preview && <dialog ref={dialog} aria-labelledby="edition-preview-title" onCancel={(event) => { event.preventDefault(); close(); }}
             className="max-h-[85dvh] w-[min(92vw,56rem)] max-w-none rounded-lg border border-[var(--harmoni-boundary)] bg-[var(--harmoni-surface)] p-0 text-[var(--harmoni-text)] backdrop:bg-black/50">
             <div className="grid gap-4 p-4">

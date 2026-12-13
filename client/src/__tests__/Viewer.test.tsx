@@ -79,6 +79,21 @@ function stream(frame: object) {
     act(() => socket.onmessage?.({ data: JSON.stringify(frame) }));
 }
 
+function transcriptLayout(pane: HTMLElement) {
+    const layout = { width: 390, height: 300, content: 1_300 };
+    let top = 0;
+    Object.defineProperties(pane, {
+        clientWidth: { get: () => layout.width },
+        clientHeight: { get: () => layout.height },
+        scrollHeight: { get: () => layout.content },
+        scrollTop: {
+            get: () => top,
+            set: (value: number) => { top = Math.max(0, Math.min(value, layout.content - layout.height)); },
+        },
+    });
+    return layout;
+}
+
 describe('service-aware Viewer', () => {
     beforeEach(() => {
         vi.stubGlobal('WebSocket', ReaderSocket);
@@ -178,31 +193,75 @@ describe('service-aware Viewer', () => {
         expect(fetcher.mock.calls.some(([, init]) => String(init?.body).includes('"join":true'))).toBe(false);
     });
 
+    it('keeps both panes live when reflow emits scroll before the resize observer', async () => {
+        fixture();
+        render(<Viewer />);
+        await screen.findByRole('button', { name: passage.en });
+        await waitFor(() => expect(ReaderSocket.connections[0]?.send).toHaveBeenCalled());
+        fireEvent.click(screen.getByRole('switch', { name: 'Original' }));
+        const panes = screen.getAllByRole('region', { name: /transcript$/ });
+        expect(panes).toHaveLength(2);
+        const layouts = panes.map(transcriptLayout);
+        stream({ type: 'interim', status: 'live', en: 'Live translation' });
+        panes.forEach((pane, index) => {
+            expect(pane.scrollTop).toBe(1_000);
+            // The browser clamps to an intermediate bottom. The final layout
+            // has 124 px more content below that position when scroll arrives.
+            layouts[index].width = 600;
+            layouts[index].height = 650;
+            pane.scrollTop = pane.scrollTop;
+            layouts[index].content += 124;
+            fireEvent.scroll(pane);
+            expect(pane.scrollTop).toBe(774);
+        });
+        expect(screen.queryByRole('button', { name: 'Jump to live' })).toBeNull();
+        layouts.forEach(layout => { layout.content += 50; });
+        stream({ type: 'interim', status: 'live', en: 'Next translation' });
+        panes.forEach(pane => expect(pane.scrollTop).toBe(824));
+    });
+
+    it('keeps a deliberately selected reading position when resizing rewraps earlier lines', async () => {
+        fixture();
+        render(<Viewer />);
+        const text = await screen.findByRole('button', { name: passage.en });
+        await waitFor(() => expect(ReaderSocket.connections[0]?.send).toHaveBeenCalled());
+        const pane = screen.getByRole('region', { name: 'English caption transcript' });
+        const layout = transcriptLayout(pane);
+        let passageTop = 290;
+        vi.spyOn(text.closest('[data-passage]')!, 'getBoundingClientRect')
+            .mockImplementation(() => new DOMRect(0, passageTop - pane.scrollTop, layout.width, 60));
+        stream({ type: 'interim', status: 'live', en: 'Live translation' });
+        pane.scrollTop = 300;
+        fireEvent.scroll(pane);
+        layout.width = 720;
+        passageTop = 260;
+        fireEvent.scroll(pane);
+        expect(pane.scrollTop).toBe(270);
+        stream({ type: 'interim', status: 'live', en: 'Next translation' });
+        expect(pane.scrollTop).toBe(270);
+        fireEvent.click(screen.getByRole('button', { name: 'Jump to live' }));
+        expect(pane.scrollTop).toBe(1_000);
+    });
+
     it.each([1, 30])('holds a 60 px upward scroll in %i steps while a new caption arrives', async steps => {
         fixture();
         render(<Viewer />);
         await screen.findByRole('button', { name: passage.en });
         await waitFor(() => expect(ReaderSocket.connections[0]?.send).toHaveBeenCalled());
         const pane = screen.getByRole('region', { name: 'English caption transcript' });
-        let position = 0;
-        let height = 1_300;
-        Object.defineProperties(pane, {
-            scrollHeight: { get: () => height },
-            clientHeight: { get: () => 300 },
-            scrollTop: { get: () => position, set: (value: number) => { position = Math.min(value, height - 300); } },
-        });
+        const layout = transcriptLayout(pane);
         stream({ type: 'interim', status: 'live', en: 'Current sentence' });
-        expect(position).toBe(1_000);
+        expect(pane.scrollTop).toBe(1_000);
         for (let index = 0; index < steps; index++) {
             pane.scrollTop -= 60 / steps;
             fireEvent.scroll(pane);
         }
-        height += 100;
+        layout.content += 100;
         stream({ type: 'passage.added', cursor: 4, passage: { ...passage, passage_id: 'later', order: 2, en: 'Current sentence' } });
-        expect(position).toBe(940);
+        expect(pane.scrollTop).toBe(940);
         expect(screen.getByText('1 new passage')).toBeVisible();
         fireEvent.click(screen.getByRole('button', { name: 'Jump to live' }));
-        expect(position).toBe(1_100);
+        expect(pane.scrollTop).toBe(1_100);
     });
 
     it('opens the original for the newest English line above the persistent dock', async () => {

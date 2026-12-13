@@ -10,7 +10,7 @@ from collections.abc import Callable
 from typing import Any
 
 from clip_result import PassageClip
-from hosted_editorial import HostedError, HostedStore, canonical_json, digest
+from hosted_editorial import HostedError, HostedStore, archive_upload_configured, canonical_json, digest
 
 TRANSFER_SCHEMA = """
 CREATE TABLE IF NOT EXISTS hosted_transfer_messages (
@@ -473,6 +473,16 @@ class ArchiveTransfer:
                 "SELECT 1 FROM hosted_receipts WHERE service_id=? AND component='audio'", (service_id,),
             ).fetchone()
             return None if complete else (b"", "pending")
+
+    def booth_handoff(self, service_id: str) -> dict[str, str]:
+        """Only describe a queued item as pending if this booth can upload it."""
+        configured = archive_upload_configured()
+        states = {"acknowledged": "received", "not_queued": "unavailable",
+                  "pending": "pending" if configured else "unavailable"}
+        status = self.status(service_id)
+        return {"text": states[status["transcript"]["state"]],
+                "eligibility": states[status["eligibility"]["state"]],
+                "audio": states[status["audio"]["state"]]}
 
     def status(self, service_id: str) -> dict[str, dict[str, Any]]:
         result = {}

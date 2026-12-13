@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react';
-import { changedFields, formatPosition, languageLabels, languages, mutation, type Assignment, type Service, type Passage, type ReviewCase, type Suggestion } from './api';
+import { changedFields, formatPosition, languageLabels, languages, mutation, type Assignment, type EditorialState, type Service, type Passage, type ReviewCase, type Suggestion } from './api';
 import type { Appearance } from './appearance';
 import { AppearanceSelect, Brand, UpdateNotice } from './Identity';
 import EditorialRelease from './EditorialRelease';
@@ -12,7 +12,7 @@ import { hasOtherDrafts, useVerifierWork } from './useVerifierWork';
 
 const statuses = {
     connecting: ['Connecting', 'Checking this verifier assignment.'],
-    offline: ['Offline', 'The last confirmed passages remain visible. Publishing resumes after reconnection.'],
+    offline: ['Offline', 'The last confirmed passages remain visible. Reconnect to check the service status.'],
     prepared: ['Waiting', 'Waiting for AV to start the assigned service.'],
     standby: ['Starting', 'The operator has started this service. Captions are not yet confirmed.'],
     starting: ['Starting', 'Waiting for the translation stream to connect.'],
@@ -26,10 +26,23 @@ const statuses = {
 } as const;
 
 function stateLabel(feed: ReturnType<typeof useServiceFeed>) {
+    if (feed.state === 'offline' && (feed.service.state === 'ended' || feed.service.state === 'interrupted')) {
+        return ['Offline', 'Live publication is closed for this service. The last confirmed passages are read-only.'];
+    }
     if (feed.state !== 'ready') return statuses[feed.state];
     if (feed.service.state !== 'live') return statuses[feed.service.state];
     if (feed.live?.storage_pending) return ['Saving captions', 'Publication is paused until the booth saves the pending captions.'];
     return statuses[feed.live?.status ?? 'unconfirmed'];
+}
+
+function reviewStatus(editorial: EditorialState | undefined, failed: boolean, offline: boolean): string {
+    if (offline) return 'You can read the last confirmed passages offline.';
+    if (failed) return 'Post-service editing status could not be checked. Retrying automatically.';
+    if (!editorial) return 'Checking post-service editing availability…';
+    if (editorial.ready) return 'Post-service editing is available.';
+    if (editorial.handoff === 'pending') return 'Waiting for the archive to receive the transcript and reader access details.';
+    if (editorial.handoff === 'received') return 'The archive received this service. Post-service editing is available only on the archive.';
+    return 'Post-service editing is unavailable for this service.';
 }
 
 export default function Workspace({ assignment, services, onSwitch, appearance, onAppearance, onLeave }: {
@@ -71,9 +84,13 @@ export default function Workspace({ assignment, services, onSwitch, appearance, 
     const selected = passages.find((item) => item.passage_id === selectedId) ?? report?.current;
     const ready = feed.state === 'ready';
     const hasEnded = service.state === 'ended' || service.state === 'interrupted';
+    const editorialReady = hasEnded && ready && !work.suggestionError && work.editorial?.ready;
+    const endMessage = hasEnded && <p role="status" className="text-sm">
+        Live editing has ended. {reviewStatus(work.editorial, work.suggestionError, feed.state === 'offline')}
+    </p>;
     const liveWritable = service.state === 'live' && Boolean(feed.live) && !feed.live?.storage_pending;
-    const canWrite = ready && (inEditorial ? Boolean(work.editorial?.draft) : liveWritable);
-    const canAdjudicate = ready && (inEditorial ? Boolean(work.editorial?.ready) : liveWritable);
+    const canWrite = inEditorial ? Boolean(editorialReady && work.editorial?.draft) : ready && liveWritable;
+    const canAdjudicate = inEditorial ? Boolean(editorialReady) : ready && liveWritable;
     const latestOrder = feed.passages[feed.passages.length - 1]?.order ?? 0;
     const { attachList, follow, pausedAt, pause, resume } = usePassageScroll(latestOrder, inEditorial, inQueue);
     const unread = pausedAt === undefined ? 0 : feed.passages.filter((passage) => passage.order > pausedAt).length;
@@ -85,7 +102,7 @@ export default function Workspace({ assignment, services, onSwitch, appearance, 
     const liveText = inEditorial ? feed.passages.find((passage) => passage.passage_id === selectedId) : undefined;
     const [status, explanation] = stateLabel(feed);
 
-    const refreshPrivate = useEffectEvent((signal: AbortSignal) => work.refreshPrivate(true, signal, inEditorial || inQueue));
+    const refreshPrivate = useEffectEvent((signal: AbortSignal) => work.refreshPrivate(true, signal, hasEnded || inEditorial || inQueue));
     useEffect(() => {
         if (!ready) return;
         const controller = new AbortController();
@@ -260,7 +277,7 @@ export default function Workspace({ assignment, services, onSwitch, appearance, 
                 report={report?.state === 'open' ? report : undefined} suggestion={suggestion}
                 onNextReport={view === 'queue' && nextReport ? () => chooseReport(nextReport) : undefined}
                 receipt={publication?.text} undoAvailable={Boolean(!inEditorial && publication && selected.revision === publication.receipt.passage.revision)}
-                backToLive={!inEditorial ? { unread, follow: backToLive } : undefined}
+                backToLive={!inEditorial && !hasEnded ? { unread, follow: backToLive } : undefined}
                 onClose={() => close()} onEdit={() => edit(selected)} onUpdate={work.putDraft}
                 onReconcileReport={(keep) => {
                     if (!selectedDraft) return;
@@ -320,7 +337,7 @@ export default function Workspace({ assignment, services, onSwitch, appearance, 
                     <button className="verifier-switch" type="button" aria-pressed={view === 'passages'} onClick={() => changeView('passages')}>All passages</button>
                     <button ref={queueTab} className="verifier-switch" type="button" aria-pressed={view === 'queue'} onClick={() => changeView('queue')}>Review queue ({openFlagCount ?? '—'}){flagsStale && (work.flagsChecked ? ' · Stale' : work.queueMessage ? ' · Unavailable' : '')}</button>
                 </div>
-                {!inEditorial && !selected && pausedAt !== undefined && <button type="button" className={secondary} onClick={backToLive}>
+                {!inEditorial && !hasEnded && !selected && pausedAt !== undefined && <button type="button" className={secondary} onClick={backToLive}>
                     Back to live{unread > 0 && ` · ${unread} new`}
                 </button>}
                 <button type="button" className={quiet} aria-expanded={workspaceExpanded} aria-controls="workspace-options" onClick={() => setWorkspaceExpanded(!workspaceExpanded)}>Workspace</button>
@@ -334,17 +351,24 @@ export default function Workspace({ assignment, services, onSwitch, appearance, 
                     <button type="button" className={secondary} aria-expanded={accessExpanded} onClick={() => setAccessExpanded(!accessExpanded)}>Verifier access</button>
                     <button type="button" className={secondary} disabled={leaving} onClick={() => void signOut()}>Sign out</button>
                 </div>
-                {accessExpanded && <p className="text-sm">{services ? 'Your invitation covers current and future services.' : `Your accepted assignment is for ${service.name}.`} Live correction is available during this service. For post-service access on a new device, ask AV for a fresh sign-in code. AV can revoke your assignment.</p>}
+                {accessExpanded && <p className="text-sm">{services ? 'Your invitation covers current and future services.' : `Your accepted assignment is for ${service.name}.`} Live corrections are available only during the service. Ask AV for a new code to sign in on another device. AV can revoke your assignment.</p>}
                 <AppearanceSelect value={appearance} onChange={onAppearance} />
             </section>}
+            {!inEditorial && hasEnded && <div className={`${card} flex shrink-0 flex-wrap items-center justify-between gap-2 p-3`}>
+                {endMessage}
+                {editorialReady && <button type="button" className={secondary} onClick={() => changeMode('editorial')}>Review after service</button>}
+            </div>}
             {inEditorial && <section className={`${card} grid max-h-[40dvh] shrink-0 gap-2 overflow-y-auto p-3`} aria-label="Post-service errata">
                 <h1 className="font-semibold">Post-service errata · {service.name}</h1>
                 <p className="text-sm text-[var(--harmoni-secondary)]">{service.day} · Singapore</p>
-                {!hasEnded && <p className="text-sm">Review opens after this service ends and its sealed transcript is received.</p>}
-                {hasEnded && !work.editorial?.ready && <p role="status" className="text-sm">Sealed transcript or eligibility handoff pending.</p>}
-                {hasEnded && work.editorial?.ready && <p className="text-sm text-[var(--harmoni-secondary)]">{work.editorial.receipts?.audio ? 'Transcript and audio received.' : 'Transcript received. Audio may still be pending.'}</p>}
-                {hasEnded && work.editorial?.ready && !work.editorial.draft && <button type="button" className={`${primary} justify-self-start`} disabled={!ready || work.busy} onClick={work.startEditorial}>Open private draft</button>}
-                {hasEnded && work.editorial && <EditorialRelease service={service} editorial={work.editorial} enabled={ready} onReleased={() => void work.refreshPrivate(true)} />}
+                {!hasEnded && <p className="text-sm">Post-service editing requires an archived service. You can make live corrections during the service.</p>}
+                {endMessage}
+                {editorialReady && work.editorial && <>
+                    <p className="text-sm text-[var(--harmoni-secondary)]">{work.editorial.receipts?.audio ? 'Transcript and audio received.' : 'Transcript received. Audio may still be pending.'}</p>
+                    {!work.editorial.draft && <button type="button" className={`${primary} justify-self-start`} disabled={work.busy} onClick={work.startEditorial}>Open private draft</button>}
+                </>}
+                {hasEnded && work.editorial?.ready && <EditorialRelease service={service} editorial={work.editorial}
+                    enabled={Boolean(editorialReady) && !work.busy} onReleased={() => void work.refreshPrivate(true)} />}
             </section>}
             {inQueue && reviewNotice && <p role="status" className="shrink-0 px-2 text-sm">{reviewNotice.text}</p>}
             {work.notice && !editor && <p role="status" className="shrink-0 px-2 text-sm">{work.notice}</p>}

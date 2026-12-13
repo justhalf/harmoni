@@ -54,13 +54,12 @@ function clipExplanation(headers: Headers) {
     return reason === 'missing_audio' ? 'Some of the original recording is missing.' : 'Only part of this clip is available.';
 }
 
-function ClipPlayer({ serviceId, passage, onEdit, onFlag, allowFlag, editing }: {
+function ClipPlayer({ serviceId, passage, onEdit, onFlag, allowFlag }: {
     serviceId: string;
     passage: Passage;
-    onEdit: () => void;
+    onEdit?: () => void;
     onFlag: () => void;
     allowFlag: boolean;
-    editing: boolean;
 }) {
     const [clip, setClip] = useState<Clip>({ state: 'idle' });
     const [ended, setEnded] = useState(false);
@@ -149,8 +148,8 @@ function ClipPlayer({ serviceId, passage, onEdit, onFlag, allowFlag, editing }: 
                     {clip.context === 1 ? 'More context' : 'Less context'}
                 </button>}
             </>}
-            {!editing && <button className={primary} type="button" onClick={onEdit}>Edit passage</button>}
-            {allowFlag && !editing && <button className={quiet} type="button" onClick={onFlag}>Flag for later</button>}
+            {onEdit && <button className={primary} type="button" onClick={onEdit}>Edit passage</button>}
+            {allowFlag && <button className={quiet} type="button" onClick={onFlag}>Flag for later</button>}
         </div>
         {clip.state === 'loading' && <p role="status" className="text-sm">Loading Indonesian clip…</p>}
         {clip.state === 'pending' && <p role="status" className="text-sm">This clip is pending. Try again or continue with text.</p>}
@@ -210,6 +209,7 @@ export default function PassageEditor({ serviceId, inline, passage, liveText, dr
     const firstField = useRef<HTMLTextAreaElement>(null);
     const focusEditOnMount = useRef(false);
     const isEditing = Boolean(draft);
+    const canStartEdit = !isEditing && (livePaused || canWrite);
 
     function focusEditor() {
         const node = firstField.current;
@@ -319,8 +319,8 @@ export default function PassageEditor({ serviceId, inline, passage, liveText, dr
                 <summary className="min-h-11 cursor-pointer content-center font-semibold">Live wording before private review</summary>
                 <BilingualText text={liveText} labelled />
             </details>}
-            <ClipPlayer serviceId={serviceId} passage={passage} onEdit={() => revealEditor(onEdit)} onFlag={onFlag}
-                allowFlag={!report && canWrite && !busy && !editorial} editing={Boolean(draft)} />
+            <ClipPlayer serviceId={serviceId} passage={passage} onEdit={canStartEdit ? () => revealEditor(onEdit) : undefined} onFlag={onFlag}
+                allowFlag={!draft && !report && canWrite && !busy && !editorial} />
             {report && <section className="grid gap-2 rounded-md border border-[var(--harmoni-divider)] p-3" aria-label="Private flag details">
                 <h3 className="font-semibold">{report.source === 'audience' ? 'Audience flag' : 'Verifier flag'}</h3>
                 <p className="text-sm">Reported revision {report.observed_revision} · Current revision {passage.revision}</p>
@@ -356,7 +356,7 @@ export default function PassageEditor({ serviceId, inline, passage, liveText, dr
                 <div className="flex flex-wrap gap-2">
                     <button className={primary} type="button" disabled={!canWrite || busy || suggestion.base_revision !== passage.revision}
                         onClick={() => onUseSuggestion(true)}>{editorial ? 'Accept into private draft' : 'Accept and publish'}</button>
-                    <button className={secondary} type="button" disabled={busy} onClick={() => revealEditor(() => onUseSuggestion(false))}>Edit first</button>
+                    {canStartEdit && <button className={secondary} type="button" disabled={busy} onClick={() => revealEditor(() => onUseSuggestion(false))}>Edit first</button>}
                     <button className={secondary} type="button" disabled={!canAdjudicate || busy} onClick={() => onDisposition('dismissed')}>Dismiss suggestion</button>
                 </div>
             </section>}
@@ -369,7 +369,7 @@ export default function PassageEditor({ serviceId, inline, passage, liveText, dr
             {draft && !ready && <p role="status" className="text-sm">Draft in this tab. Reconnect to check the current revision.</p>}
             {draft && ready && !canWrite && <p role="status" className="text-sm">{livePaused
                 ? 'Publishing is paused. Your draft stays in this tab until the booth is ready.'
-                : 'Live publishing is closed. Your draft is in this tab for post-service review.'}</p>}
+                : 'Live publishing is closed. Your unsent changes remain in this tab.'}</p>}
         </div>
         {draft && <div className="flex max-h-[45%] shrink-0 flex-wrap items-center gap-x-2 overflow-y-auto border-t border-[var(--harmoni-divider)] px-2 py-1 pb-[max(.25rem,env(safe-area-inset-bottom))]">
             {report?.state === 'open' && !draft.pending && !changedReport && <label className="flex min-h-11 w-full cursor-pointer items-center gap-2 text-sm font-semibold">

@@ -181,6 +181,7 @@ def test_ku1_and_ku2_eligibility_and_private_audio(setup):
         assert denied.status_code == 403
         seed = transfer(sender, client, key, component="transcript")
         assert len(seed) == 2
+        assert sender.booth_handoff(ku1) == {"text": "received", "eligibility": "pending", "audio": "pending"}
         client.cookies.set("harmoni_reader", reader)
         assert client.get(f"/api/viewer/services/{ku1}/snapshot").status_code in (401, 404)
         transfer(sender, client, key)
@@ -194,6 +195,10 @@ def test_ku1_and_ku2_eligibility_and_private_audio(setup):
         clip = f'/api/verifier/services/{ku1}/passages/{passage["passage_id"]}/clip'
         assert client.get(clip).status_code == 401
         client.cookies.set("harmoni_verifier", maya)
+        assert client.get(f"/api/verifier/services/{ku1}/editorial").json()["ready"] is True
+        assert sender.booth_handoff(ku1)["eligibility"] == "received"
+        with pytest.raises(DomainError, match="archived service"):
+            source.editorial(ku1, maya)
         response = client.get(clip)
         assert response.content[:4] == b"RIFF"
         assert response.headers["X-Clip-Context-Available"] == "false"

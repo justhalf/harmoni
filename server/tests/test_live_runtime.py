@@ -188,6 +188,20 @@ def test_live_correction_replays_to_same_service_and_local_controls_keep_scope(m
             subtitle = admin.get(subtitle_path, headers=credentials)
             assert subtitle.status_code == 200 and "00:00:00,100" in subtitle.text and wording in subtitle.text
         snapshot = admin.get("/api/local/status", headers=local).json()
+        # A normal End queues durable snapshots even on a booth with no archive.
+        # The operator and verifier should see the same availability.
+        editorial = f"/api/verifier/services/{sid}/editorial"
+        assert main.archive_transfer.status(sid)["transcript"]["state"] == "pending"
+        assert set(snapshot["handoff"].values()) == {"unavailable"}
+        assert verifier.get(editorial).json()["handoff"] == "unavailable"
+        with monkeypatch.context() as configured:
+            configured.setenv("HARMONI_ARCHIVE_URL", "https://archive.example.org")
+            configured.setenv("HARMONI_ARCHIVE_KEY", "incomplete")
+            assert verifier.get(editorial).json()["handoff"] == "unavailable"
+            configured.setenv("HARMONI_ARCHIVE_KEY", "k" * 32)
+            assert admin.get("/api/local/status", headers=local).json()["handoff"]["text"] == "pending"
+            review = verifier.get(editorial).json()
+            assert review["handoff"] == "pending" and not review["ready"]
         first_export, = tmp_path.rglob("*.wav")
         expected_audio = first_export.read_bytes()
         second = admin.post("/api/admin/services", json={"name": "KU2"}, headers=credentials).json()["service_id"]
