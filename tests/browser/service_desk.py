@@ -11,7 +11,8 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 from time import monotonic, sleep
-from typing import Iterator
+from types import ModuleType
+from typing import Callable, Iterator
 from unittest.mock import patch
 
 from fastapi import HTTPException, Request
@@ -25,32 +26,39 @@ sys.path.insert(0, str(ROOT / "server"))
 ROLES = {"admin": "admin", "reader": "client", "verifier": "verifier"}
 
 
+def prepared_sermon(main: ModuleType) -> str:
+    """Seed a settled transcript for reviewing and reading without a real provider."""
+    service = main.store.prepare_service("KU Browser", run_id=main.RUN_ID)
+    sid = service["service_id"]
+    main.store.start_service(sid, run_id=main.RUN_ID, action_id="start")
+    main.session_state.current_service_id = sid
+    main.session_state.current_session_name = service["name"]
+    main.session_state.soniox_activated = main.session_state.soniox_connected = True
+    person = main.store.add_verifier("Browser Reviewer")
+    code = main.store.invite(None, person["verifier_id"])["verification_code"]
+    for i in range(1, 46):
+        main.store.append_passage(sid, f"Kasih dan damai {i}.", f"Peace and love {i}.", start_ms=2000 * i)
+    return code
+
+
 @contextmanager
-def booth() -> Iterator[tuple[int, str]]:
+def booth(*, prepare: Callable[[ModuleType], str] = prepared_sermon) -> Iterator[tuple[int, str]]:
     for folder in ROLES.values():
         if not (ROOT / folder / "dist/index.html").exists():
             raise RuntimeError(f"Run npm run build in {folder} before the browser check.")
-    with TemporaryDirectory() as directory, socket.socket() as listener:
+    with TemporaryDirectory() as directory, socket.socket() as listener, patch.dict(os.environ):
         # The service under test runs in this process with an isolated database.
         os.environ.update(HARMONI_DATA_DIR=directory, HARMONI_RECORDINGS_DIR=directory,
                           ADMIN_PASSWORD="browser-fixture", HARMONI_RUN_ID="browser-fixture")
         for key in ("HARMONI_AUDIENCE_PASSPHRASE", "HARMONI_INVITATION_KEYS", "HARMONI_INVITATION_KEY_ID",
-                    "HARMONI_REVOKED_INVITATION_KEY_IDS", "HARMONI_ARCHIVE_URL", "HARMONI_ARCHIVE_MAINTENANCE_URL"):
+                    "HARMONI_REVOKED_INVITATION_KEY_IDS", "HARMONI_ARCHIVE_URL", "HARMONI_ARCHIVE_MAINTENANCE_URL",
+                    "HARMONI_VERIFIER_ORIGIN", "SONIOX_API_KEY"):
             os.environ.pop(key, None)
         os.environ["HARMONI_INVITATION_KEY"] = base64.b64encode(secrets.token_bytes(32)).decode()
         import main
 
-        service = main.store.prepare_service("KU Browser", run_id=main.RUN_ID)
-        sid = service["service_id"]
-        main.store.start_service(sid, run_id=main.RUN_ID, action_id="start")
-        main.session_state.current_service_id = sid
-        main.session_state.current_session_name = service["name"]
-        main.session_state.soniox_activated = main.session_state.soniox_connected = True
         main.app.state.hosting_draining = False
-        person = main.store.add_verifier("Browser Reviewer")
-        code = main.store.invite(None, person["verifier_id"])["verification_code"]
-        for i in range(1, 46):
-            main.store.append_passage(sid, f"Kasih dan damai {i}.", f"Peace and love {i}.", start_ms=2000 * i)
+        code = prepare(main)
 
         @main.app.get("/{path:path}")
         async def screen(path: str, request: Request):

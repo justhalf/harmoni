@@ -1,5 +1,8 @@
 # Admin Dashboard qualification
 
+For the full RC16 service day, use the [three-role qualification kit](../tests/qualification/README.md).
+It links the automated evidence to the installed booth checks and the unassisted rehearsal.
+
 The following paths exercise a service from booth setup to private review. Use separate browser contexts for the three roles so that each one has its own credentials.
 
 | Path to exercise | Expected result | Regression coverage |

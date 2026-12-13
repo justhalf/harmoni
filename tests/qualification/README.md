@@ -1,0 +1,56 @@
+# RC16 booth qualification
+
+This is the acceptance kit for the Windows RC16 candidate based on `09dfaed9433ca54b2211ec50974deff757f6dfad`. It exercises the AV operator, audience and verifier through setup, startup, KU1, KU2, closure and recovery. Keep Verifier on the live bilingual transcript while reports arrive. Archive operation, post-service publishing and email delivery are outside acceptance. Accurate unavailable states are required.
+
+## Collect isolated evidence
+
+Use a clean Windows test checkout with the same application sources and this test kit. Keep any real booth profile, secrets and local .env files out of it. The collector reads the default installed manifest, runs the candidate setup with its verification-only switch, then uses independent fixtures. It does not install, enroll, start or stop the installed booth. Use a test machine for the Windows scripts. They launch transient local processes and exercise disposable data.
+
+1. Activate the project Conda environment. Use Python 3.12 with the server requirements, pytest, pytest-asyncio, Playwright 1.56 and qrcode 8.2, plus FFmpeg on PATH. Install Playwright Chromium or point `CHROMIUM_PATH` at local Chrome. Use Windows PowerShell 5.1 with desktop components and a working user profile for DPAPI.
+2. Run `npm ci` in admin, client and verifier for Vitest. If using a separate dependency checkout, use the same source revision and pass its root to `--ui-root`.
+3. Collect the locally built RC16 setup, the versioned web and nginx ZIPs and their SHA-256 sidecars under a sibling directory named candidate. Check their hashes against the trusted release record. Use a new workspace with empty dist directories. Avoid rebuilding the websites for this check.
+4. In PowerShell from the project root, prepare and run the following. The collector refuses changed packaged pages, extra files, wrong roles, a different installer digest, optimized Python or reused output directories.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$web = Get-Item ../candidate/GPBB-Harmoni-Web-0.1.0-rc.16-*.zip
+$proxy = Get-Item ../candidate/GPBB-Harmoni-Part-nginx-0.1.0-rc.16-*.zip
+$setup = Get-Item ../candidate/GPBB-Harmoni-Setup-0.1.0-rc.16-win-x64.exe
+foreach ($asset in $web,$proxy,$setup) {
+    $expected = ((Get-Content -Raw -LiteralPath ($asset.FullName + '.sha256')) -split '\s+')[0]
+    if ((Get-FileHash -LiteralPath $asset.FullName).Hash -ne $expected) { throw 'Checksum mismatch' }
+}
+Expand-Archive -LiteralPath $proxy.FullName -DestinationPath ../proxy16
+Expand-Archive -LiteralPath $web.FullName -DestinationPath ../sites16
+Copy-Item ../sites16/admin admin/dist -Recurse
+Copy-Item ../sites16/viewer client/dist -Recurse
+Copy-Item ../sites16/verifier verifier/dist -Recurse
+python tests/qualification/run.py --setup $setup.FullName --web $web.FullName --nginx ../proxy16/nginx --out ../run16
+$testExit = $LASTEXITCODE
+python tests/qualification/report.py ../run16 ../report16
+if ($LASTEXITCODE -ne 0 -or $testExit -ne 0) { throw 'Review the run before sign-off' }
+```
+
+A nonzero suite exit is meaningful. The collector continues independent suites, capturing per-process logs, JUnit files, screenshots and runs.json. Report generation remains available after a completed run with failures. Do not publish raw logs, application directories or credentials. Review screenshots before distribution. Tests use nonproduction identities and mask access fields.
+
+## Check the installed candidate separately
+
+After an operator has installed RC16 and started the test host, run `python tests/qualification/probe.py` on that PC. Use `--root` for a nondefault installation. With a different or missing version or revision the probe exits 2 before making requests. It checks the role and revision from each site's build metadata over localhost and loopback. Add `--public` followed by the three approved test HTTPS origins in Viewer, Admin, Verifier order. No login, cookies or redirects are used. A blocked access challenge needs investigation using an authorized browser. A successful probe does not verify external cellular access, a full login or speech.
+
+Use the installed checklist and rehearse on real devices. Avoid failure injection on an operating booth. Treat a fresh safe-shutdown result, both recordings and one complete uninterrupted KU1-to-KU2 run as required evidence. Use separate runs for KU1-only, a custom service and disruptive recovery. Preserve before-and-after references and participant counts.
+
+## Interpret the evidence
+
+- `cases.tsv` records task, acceptance criteria, primary cue and related suites for A01–H12. A means automated, H requires a person, A+H requires both. A supporting test may check only a component. Real occupied ports, shortcut activation and cancelling the actual skip dialog remain installed checks.
+- `checks.tsv` maps each JUnit identity to related scenarios. Keep it synchronized when tests change. A related unit check never signs off the human task. The report also maps each browser journey and Windows script. Use `Coverage.csv` to trace an individual check.
+- `service_desk.py` covers sign-in, layout, contrast samples, passphrase rotation, re-entry and a live correction. `service_day.py` covers standby, duplicate tabs, day progression, fresh and returning readers, restricted access, skip and custom closure. It drives Admin actions and the local closure API using synthetic capture and speech.
+- `live_review.py` checks independent reviewers, draft focus, conflict resolution, playback, undo, lost responses, reconnect and shutdown. The explicit H03, H04 and H12 checks run after the other steps. `reader_resize.py` checks live following versus accidental scrollback. Both scripts return a failing exit status on reproduced defects.
+- `role_screens.py` checks 17 states at 1366 × 768, 900 × 720, 390 × 844 and 844 × 390 in both themes. The recoverable recording response is injected. `booth-journey.ps1` exercises panel controls and request progress with fixture replies at both widths in both themes. `booth-guards.ps1` isolates port checks and duplicate launch handling. These are simulated conditions.
+- `findings.tsv` holds editorial observations specific to this RC16 candidate. The additional Viewer diagnostic repeated 20 cycles per condition. The shorter automated test checks both directions once per condition. Refresh findings and the editorial overview when evaluating a different candidate. For exact PNG differences pass `--baseline ../older-run/screens` to report.py. Timestamps and test data can change pixels, so review changed, missing and new images manually.
+- Open `Harmoni-RC16.html` locally. It includes the original run and all images. The Rehearsal tab gives unassisted prompts. Use Screens for timed first impressions. Record one observation per participant and attempt. Export CSV at the end of every sitting. Browser storage for local files varies by browser and location. Observations are separate from the fixed run snapshot. Use the blank CSV if storage is unavailable.
+
+## Acceptance
+
+Assess each role before, during and after KU. Record current-state recognition within 3 seconds, next action within 5 and recovery within 10. Count participants and attempts. Require at least 90% of routine attempts unaided, all critical operations unaided, and zero accidental broadcasts or terminations. Every reader must recognize English first, every verifier must notice a flag without losing live context, and every AV operator must recognize safe shutdown. Verify keyboard access, visible focus, touch reach, zoom, scaling, contrast, overflow, disabled controls, readability and intentional scrollback on real devices.
+
+Keep release on hold for any incomplete P0, unresolved critical defect, wrong transition, duplicate command, access leak, recording uncertainty or unclear hosted limitation. Resolve or document each lower-priority risk with a workaround and retest. Never infer a human success from automation.
