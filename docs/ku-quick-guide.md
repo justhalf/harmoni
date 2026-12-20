@@ -12,6 +12,8 @@
 
 The action buttons disappear while Harmoni starts or stops. The timeline stays visible. Dimmed site results show the last check. If an amber notice appears, select the underlined **Retry** to check progress. This leaves the original request in place. If the panel still gets no reply, keep the PC on and choose **Help → Report a problem**.
 
+If **Shutdown needs attention** appears, keep the PC on. Choose **Continue recovery** when available and wait for **Safe to shut down**. If shutdown remains unconfirmed, choose **Help → Report a problem**.
+
 ## Manage verifier access
 
 - Open **View invitation** on a pending row to see its link, QR and code again. Use **Copy link** from the row to share it with the same person. New invitations work once and expire after 200 hours. Reopening or copying one keeps the original deadline.

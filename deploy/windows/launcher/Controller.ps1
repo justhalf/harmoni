@@ -69,7 +69,7 @@ try {
             backend = $backendIdentity
             updated_at = [DateTime]::UtcNow.ToString('o')
             owned_services = @($profile.nginx_service, $profile.connector_service)
-            pending_command = $pendingCommand
+            pending_command = if ($State -eq 'complete') { $null } else { $pendingCommand }
         }
         Write-HealthLog "Host $State"
     }
@@ -258,12 +258,15 @@ try {
     }
 
     function Stop-OwnedService([string]$Name) {
-        $service = Get-Service -Name $Name
-        if ($service.Status -ne [ServiceProcess.ServiceControllerStatus]::Stopped) {
-            $label = if ($Name -eq $profile.nginx_service) { 'nginx' } else { 'the Cloudflare connector' }
+        $label = if ($Name -eq $profile.nginx_service) { 'nginx' } else { 'the Cloudflare connector' }
+        try {
+            $service = Get-Service -Name $Name -ErrorAction Stop
+            if ($service.Status -eq 'Stopped') { return }
             Write-ControllerStep "Waiting for $label to stop..."
-            $service.Stop()
-            $service.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(20))
+            Stop-HarmoniService $service
+        } catch {
+            Write-HealthLog "Stop unconfirmed for $label"
+            throw "Could not confirm that $label stopped. Keep this PC on."
         }
     }
 
@@ -485,8 +488,16 @@ try {
         }
     }
 
+    function Test-CommandReceipt($Request, $Receipt) {
+        # Export receipts identify the target service but omit the run snapshot.
+        return $Receipt.command_id -ceq $Request.command_id -and $Receipt.service_id -ceq $Request.service_id -and
+            ($Request.command -eq 'retry_export' -or $Receipt.run_id -ceq $Request.run_id) -and
+            ($Receipt.status -ceq 'acknowledged' -or
+                ($Request.command -eq 'emergency_end' -and $Receipt.status -ceq 'accepted' -and $Receipt.requires_drain))
+    }
+
     function Resolve-Command($Request) {
-        try { return Read-Local 'commands' $Request }
+        try { $receipt = Read-Local 'commands' $Request }
         catch {
             if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -in @(400, 403, 404, 409, 422)) {
                 if ($pendingCommand.command_id -eq $Request.command_id) { $script:pendingCommand = $null }
@@ -495,11 +506,11 @@ try {
             # A missing response is not consent to issue another command.
             try { $receipt = Read-Local ("commands/" + $Request.command_id) }
             catch { $receipt = $null }
-            if ($receipt.status -in @('acknowledged', 'accepted')) { return $receipt }
-            $script:unconfirmed = $Request
-            $script:missingReceipts = 0
-            throw 'Checking the command outcome. Keep this PC on.'
         }
+        if (Test-CommandReceipt $Request $receipt) { return $receipt }
+        $script:unconfirmed = $Request
+        $script:missingReceipts = 0
+        throw 'Checking the command outcome. Keep this PC on.'
     }
 
     function Request-Export($Payload) {
@@ -519,13 +530,26 @@ try {
         if ($response.status -notin @('acknowledged', 'accepted')) { throw 'Check the recording before retrying export.' }
     }
 
+    function Assert-ShutdownRecordings {
+        Write-ControllerStep 'Verifying saved recordings...'
+        if (-not (Read-Status) -or $confirmed.service_id -cne $pendingCommand.service_id -or
+            $confirmed.local_safe -isnot [bool] -or -not $confirmed.local_safe) {
+            throw 'Recording export is pending or needs recovery. Keep the booth PC on.'
+        }
+    }
+
     function Confirm-Stop($Payload, [string]$Command) {
         Write-ControllerStep 'Checking the current service...'
+        if ($phase -eq 'recovery' -and $pendingCommand -and $Command -ne 'drain') {
+            throw 'A shutdown is already pending. Continue recovery for the original request.'
+        }
         if (-not (Read-Status) -or $Payload.run_id -cne $runId -or
             [long]$Payload.expected_sequence -ne [long]$confirmed.sequence) {
             throw 'The host or service changed while this dialog was open. Review fresh status and try again.'
         }
-        if ($Command -in @('skip_ku2', 'close_day') -and $Payload.service_id -cne $confirmed.service_id) {
+        if ($Payload.service_id -cne $confirmed.service_id -or
+            ($Command -eq 'drain' -and $pendingCommand -and
+                ($pendingCommand.run_id -cne $runId -or $pendingCommand.service_id -cne $confirmed.service_id))) {
             throw 'The host or service changed while this dialog was open. Review fresh status and try again.'
         }
         $resumeEmergency = $Command -eq 'drain' -and $pendingCommand.command -eq 'emergency_end'
@@ -542,6 +566,9 @@ try {
         if ($resumeEmergency) {
             Write-ControllerStep 'Checking the interrupted service...'
             $outcome = Read-Local ("commands/" + $pendingCommand.command_id)
+            if (-not (Test-CommandReceipt $pendingCommand $outcome)) {
+                throw 'The stop receipt did not match this request. Keep this PC on.'
+            }
         } else {
             $request = @{
                 command = $Command
@@ -587,20 +614,40 @@ try {
         }
         if ($outcome.status -cne 'acknowledged') { throw 'The stop command outcome is pending. Verify fresh status before retrying.' }
         $script:phase = 'saving'
-        Stop-OwnedService $profile.connector_service
-        Write-ControllerStep 'Verifying saved recordings...'
-        if (-not (Read-Status) -or -not $confirmed.local_safe) {
+        try {
+            # The controller talks directly to the runtime. Keep it available
+            # for an explicit drain if either wrapper cannot confirm its stop.
+            $failures = @()
+            try { Stop-OwnedService $profile.connector_service } catch { $failures += $_.Exception.Message }
+            Assert-ShutdownRecordings
+            try { Stop-OwnedService $profile.nginx_service } catch { $failures += $_.Exception.Message }
+            if ($failures) { throw ($failures -join ' ') }
+            Assert-ShutdownRecordings
+            if (-not $backendProcess -or $backendProcess.HasExited) {
+                throw 'The audio server exited before shutdown was requested. Keep this PC on.'
+            }
+            Stop-OwnedRuntime
+            if (-not $backendProcess.HasExited -or $backendProcess.ExitCode -ne 0) {
+                throw 'The audio server did not shut down cleanly. Keep this PC on.'
+            }
+            Write-ControllerStep 'Checking that all Harmoni connections have closed...'
+            foreach ($name in @($profile.connector_service, $profile.nginx_service)) {
+                if ((Get-Service -Name $name -ErrorAction Stop).Status -ne 'Stopped') {
+                    throw 'A Harmoni Windows service is still running. Keep this PC on.'
+                }
+            }
+            if (@(Get-PortOwners).Count -ne 0) { throw 'A port is still listening. Check component status before shutting down.' }
+            Set-ResourceJournal 'complete'
+        } catch {
+            # Preserve the original closure identity. An exited runtime can
+            # no longer supply a fresh recording check and must fail closed.
             $script:phase = 'recovery'
-            Set-ResourceJournal 'recovery'
-            throw 'Recording export is pending or needs recovery. Keep the booth PC on.'
+            if ($backendProcess -and $backendProcess.HasExited) { Check-ExitedRuntime }
+            else { Set-ResourceJournal 'recovery' }
+            throw
         }
-        Stop-OwnedRuntime
-        Stop-OwnedService $profile.nginx_service
-        Write-ControllerStep 'Checking that all Harmoni connections have closed...'
-        if (@(Get-PortOwners).Count -ne 0) { throw 'A port is still listening. Check component status before shutting down.' }
         $script:completedCommand = $pendingCommand.command
         $script:pendingCommand = $null
-        Set-ResourceJournal 'complete'
         $script:phase = 'complete'
         $script:runId = $null
     }
@@ -631,7 +678,7 @@ try {
             try {
                 $receipt = Read-Local ("commands/" + $unconfirmed.command_id)
                 $script:missingReceipts = 0
-                if ($receipt.status -in @('acknowledged', 'accepted')) {
+                if (Test-CommandReceipt $unconfirmed $receipt) {
                     # Keep an interrupted shutdown visible for explicit completion.
                     if ($unconfirmed.command -ne 'retry_export') {
                         $script:phase = 'recovery'

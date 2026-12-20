@@ -140,6 +140,21 @@ try {
     if ($choices.Count -ne 1 -or $choices[0] -ne $wizardType.GetField('openPanel',$flags).GetValue($wizard)) {
         throw 'Setup should only ask whether to open the Control Panel.'
     }
+    foreach ($action in 'Install','Repair','Uninstall') {
+        $flow = [Activator]::CreateInstance($wizardType, @($action,$repo,$icon,$mark))
+        try {
+            $choice = $wizardType.GetField('openPanel',$flags).GetValue($flow)
+            # The parent stays hidden. Check the checkbox's own visibility setting.
+            $visibility = [ComponentModel.TypeDescriptor]::GetProperties($choice)['Visible']
+            foreach ($page in [Enum]::GetValues($pageType)) {
+                $showPage.Invoke($flow, @($page))
+                $expected = $page -eq 'Complete' -and $action -ne 'Uninstall'
+                if ((-not $visibility.ShouldSerializeValue($choice)) -ne $expected) {
+                    throw "Unexpected Control Panel launch choice on $action / $page."
+                }
+            }
+        } finally { $flow.Dispose() }
+    }
     $typedPath = Join-Path $env:ProgramFiles 'Harmoni Custom Location'
     $folder.Text = $typedPath
     $showPage.Invoke($wizard, @([Enum]::Parse($pageType,'Options')))

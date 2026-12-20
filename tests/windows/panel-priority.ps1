@@ -254,6 +254,11 @@ try {
             throw 'A stopped controller blocked first-run setup.'
         }
     }
+    $ui.setup.canStart = $true
+    Show-Status
+    if ($primary.Tag -ne 'setup' -or (Test-VisibleInPanel $secondary) -or $alternate.Tag -ne 'guide') {
+        throw 'Saving access exposed Start Harmoni before the setup checks finished.'
+    }
     $id = [Guid]::NewGuid().ToString('N')
     foreach ($command in @('close_day','retry_export')) {
         $expected = if ($command -eq 'retry_export') { 'Checking export outcome...' } else { 'Checking stop outcome...' }
@@ -318,12 +323,12 @@ try {
     [void]$worker.AddScript({ param($routes) @{ phase = 'stopped'; routes = $routes } }).AddArgument($checks)
     $ui.job = @{ action = 'local_routes'; worker = $worker; result = $worker.BeginInvoke() }
     Complete-PanelRequest
-    $ui.setup = @{ rows = @(@{ name = 'Local sites'; result = 'All three sites passed'; action = 'local_routes'; check = 'passed' }); complete = $true }
+    $ui.setup = @{ rows = @(@{ name = 'Local sites'; result = 'All three sites passed'; action = 'local_routes'; check = 'passed' }); complete = $true; canStart = $true }
     foreach ($appearance in @('Day','Night')) {
         Show-Status
         if ($routeFeedback.Text -notlike '*Local check passed*' -or $routeFeedback.ForeColor -ne (Get-BoothCheck passed -Dark:($appearance -eq 'Night')).color -or
             $summaryRows[0].dot.AccessibleName -notlike 'Passed*' -or $primary.Tag -ne 'start' -or -not $primary.Enabled -or
-            $statusHeading.Text -ne 'Harmoni setup complete!') {
+            -not (Test-VisibleInPanel $primary) -or (Test-VisibleInPanel $secondary) -or $statusHeading.Text -ne 'Harmoni setup complete!') {
             throw "A successful local retry failed to return to Start Harmoni in $appearance mode."
         }
     }
@@ -485,6 +490,20 @@ try {
             $snapshot.service_name = 'KU2'
             Show-Status
             if ($primary.Tag -ne 'close_day' -or $stageList[5].Tag.flag -ne 'Now') { throw 'Ending KU2 must offer shutdown.' }
+            $ui.status.phase = 'recovery'
+            $ui.status.last_command_error = 'Could not confirm that the Cloudflare connector stopped. Keep this PC on.'
+            $snapshot.local_safe = $true
+            Show-Status
+            $report = New-SupportReport 'close_day' $ui.status.last_command_error
+            if ($statusHeading.Text -ne 'Shutdown needs attention' -or $primary.Tag -ne 'drain' -or
+                $primary.Text -ne 'Continue recovery' -or $feedback.Text -notlike '*Cloudflare connector*' -or
+                $report.message -notlike '*Cloudflare connector*' -or $feedback.Bottom -gt $primary.Top) {
+                throw 'A timed out connector needs a shutdown recovery action and a specific support message.'
+            }
+            $ui.status.fresh = $false
+            Show-Status
+            if ($primary.Tag -ne 'report' -or $secondary.Tag -ne 'details') { throw 'Stale safety allowed recovery.' }
+            $ui.status.last_command_error = $null
             $ui.status.phase = 'complete'
             Show-Status
             if ($primary.Text -cne 'Close Harmoni Control Panel' -or $primary.Tag -ne 'close_panel' -or

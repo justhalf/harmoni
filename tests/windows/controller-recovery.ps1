@@ -2,8 +2,8 @@
 $ErrorActionPreference = 'Stop'
 $launcher = Join-Path $PSScriptRoot '../../deploy/windows/launcher'
 $tested = @('Start-PublicConnector', 'Check-ExitedRuntime', 'Get-ControllerStatus', 'New-SupportReport', 'Confirm-Stop', 'Check-Routes', 'Save-LocalCheck', 'Write-HealthLog', 'Get-Palette', 'Test-IdleController')
-$tested += 'Write-ControllerStep', 'Stop-OwnedService'
-foreach ($file in @('Controller', 'ControlPanel')) {
+$tested += 'Write-ControllerStep', 'Stop-OwnedService', 'Stop-HarmoniService', 'Assert-ShutdownRecordings', 'Test-CommandReceipt'
+foreach ($file in @('Common', 'Controller', 'ControlPanel')) {
     $scriptPath = (Resolve-Path (Join-Path $launcher "$file.ps1")).Path
     $ast = [Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$null, [ref]$null)
     foreach ($node in $ast.FindAll({
@@ -111,18 +111,19 @@ if ($report.message -notmatch 'SGT' -or $report.message -notmatch 'admin local r
 $runId = 'fixture-run'
 $phase = 'recovery'
 $confirmed = @{ sequence = 3; service_id = 'second'; state = 'interrupted'; local_safe = $false }
-$pendingCommand = @{ command = 'emergency_end'; command_id = 'original'; service_id = 'second' }
+$pendingCommand = @{ command = 'emergency_end'; command_id = 'original'; service_id = 'second'; run_id = $runId }
+$backendProcess = @{ HasExited = $false; ExitCode = 0 }
 function Read-Status { return $true }
 function Read-Local($Path) {
     if ($Path -cne 'commands/original') { throw 'The controller read a different command receipt.' }
-    return @{ status = 'acknowledged' }
+    return @{ status = 'acknowledged'; command_id = 'original'; run_id = $runId; service_id = 'second' }
 }
 function Resolve-Command($Request) {
     if ($Request.resume_command_id -cne 'original' -or $Request.command -ne 'drain') { throw 'The original emergency drain was not resumed.' }
     $confirmed.local_safe = $true
-    return @{ status = 'acknowledged' }
+    return @{ status = 'acknowledged'; command_id = $Request.command_id; run_id = $runId }
 }
-function Stop-OwnedRuntime {}
+function Stop-OwnedRuntime { $backendProcess.HasExited = $true }
 function Get-PortOwners {}
 Confirm-Stop @{ run_id = $runId; expected_sequence = 3; command_id = [Guid]::NewGuid().ToString('N'); service_id = 'second' } 'drain'
 if ($phase -ne 'complete' -or $completedCommand -ne 'emergency_end') { throw 'Recording recovery did not complete.' }

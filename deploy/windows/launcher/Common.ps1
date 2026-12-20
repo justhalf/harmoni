@@ -40,6 +40,20 @@ function Test-ProcessIdentity($Identity) {
     return $null -ne $current -and $current.started -ceq $Identity.started
 }
 
+function Stop-HarmoniService($Service) {
+    if ($Service.Status -eq 'Stopped') { return }
+    # WinSW can spend 20 seconds stopping its child before SCM reports Stopped.
+    # Allow the wrapper to finish, including when an earlier stop is still pending.
+    try {
+        if ($Service.Status -ne 'StopPending') { $Service.Stop() }
+        $Service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+    } catch {
+        # The service can finish as the wait expires. Only trust a fresh SCM read.
+        $Service.Refresh()
+        if ($Service.Status -ne 'Stopped') { throw }
+    }
+}
+
 function ConvertFrom-PrivateValue([string]$Cipher) {
     if (-not $Cipher) { return '' }
     $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR((ConvertTo-SecureString $Cipher))

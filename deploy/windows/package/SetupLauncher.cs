@@ -306,7 +306,7 @@ internal static class SetupLauncher
             guide.Visible = finished && !removing;
             folder.Visible = folderHint.Visible = page == Page.Options;
             browse.Visible = page == Page.Options && action == "Install";
-            openPanel.Visible = !removing && (page == Page.Options || finished);
+            openPanel.Visible = finished && !removing;
             progress.Visible = working;
             status.Visible = working;
             ApplyPageLayout();

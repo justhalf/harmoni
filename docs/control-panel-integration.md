@@ -6,6 +6,8 @@ During startup and shutdown the panel keeps the workflow timeline and status sum
 
 The amber notice is timed from the last change of step. **Retry** checks the original controller process while the command owns the pipe. After a lost reply it requests status and checks any outstanding shutdown receipt. It never submits a second start or stop. A process check alone cannot confirm completion.
 
+The Windows service wrapper allows 20 seconds for its child to stop. The controller waits up to 30 seconds per service and checks Windows again if the wait fails. It waits for a pending stop without sending it twice. After the host acknowledges closure, the controller keeps the local audio server available while stopping the connector and nginx. If either stop fails, **Continue recovery** requests a recording check for the same run and retains the original closure command. Shutdown requires fresh recording confirmation, audio server exit, both Windows services stopped and all Harmoni ports clear. If the audio server exits before the checks can finish, the panel reports an interrupted run.
+
 | Contract | Scope and authority |
 | --- | --- |
 | `GET /health/probe` | Unauthenticated run identity and protocol probe. Fetch with an uncached query, then check the web build and versioned asset for the intended role. |

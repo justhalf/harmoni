@@ -298,7 +298,7 @@ function Get-ProgressText([string]$Action) {
         'skip_ku2' { 'Checking the KU1 finish request...' }
         'close_day' { 'Stopping Harmoni...' }
         'emergency_end' { 'Ending the service and saving audio...' }
-        'drain' { 'Retrying recording export...' }
+        'drain' { if ($ui.status.snapshot.local_safe) { 'Continuing shutdown...' } else { 'Retrying recording export...' } }
         'retry_export' { "Retrying $($ui.exportName) export..." }
         'reconcile' {
             if ($ui.reconcile.action -eq 'retry_export') { 'Checking export outcome...' }
@@ -689,7 +689,7 @@ function Add-HealthLogLine($View, [string]$Line) {
     $entry = $Line -replace '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d SGT  ', ''
     $state = switch -Regex ($entry) {
         '^(admin|viewer|verifier) local ready(, public ready)?$' { 'passed'; break }
-        '^(admin|viewer|verifier) local |^Host (recovery|interrupted)$|^Local check failed$| unavailable$' { 'failed'; break }
+        '^(admin|viewer|verifier) local |^Host (recovery|interrupted)$|^Stop unconfirmed for |^Local check failed$| unavailable$' { 'failed'; break }
         '^Host (running|complete)$' { 'passed'; break }
         '^Host (starting|saving)$|^Runtime ready\.' { 'checking'; break }
     }
@@ -740,6 +740,9 @@ function New-SupportReport([string]$Action, [string]$Failure) {
     $reason = switch -Regex ($Failure) {
         '^An existing listener owns' { 'A required port already has a listener.'; break }
         '^The public connector could not start' { 'The public connector could not start.'; break }
+        '^Could not confirm that (the Cloudflare connector|nginx) stopped\.' { "Shutdown unconfirmed for $($Matches[1]). Keep this PC on."; break }
+        '^A Harmoni Windows service is still running' { 'Windows service shutdown is unconfirmed. Keep this PC on.'; break }
+        '^A port is still listening' { 'A Harmoni port is still in use. Keep this PC on.'; break }
         '^Recording export is pending' { 'Recording export needs recovery. Keep the booth PC on.'; break }
         '^The host or service changed' { 'The service changed before the command was confirmed.'; break }
         '^The previous runtime is still closing' { 'The previous runtime is still saving audio.'; break }
@@ -1350,7 +1353,16 @@ function Update-PanelLayout {
     }
     if ($phase -eq 'recovery') {
         $emergencyLive = $ui.status.pending_command.command -eq 'emergency_end' -and $state.state -in @('starting','live','reconnecting','ending')
-        if ($state.local_safe -or $emergencyLive) {
+        if ($state.local_safe -is [bool] -and $state.local_safe -and -not $failed -and -not $retry) {
+            $head = 'Shutdown needs attention'
+            $next = 'Keep this PC on. Continue recovery to recheck recordings and finish stopping Harmoni.'
+            if ($ui.status.fresh) { $main = 'Continue recovery'; $mainAction = 'drain' }
+            else {
+                $next = 'Keep this PC on. Wait for fresh host status before continuing recovery.'
+                $main = 'Report a problem'; $mainAction = 'report'
+                $second = 'Recording details'; $secondAction = 'details'
+            }
+        } elseif ($emergencyLive) {
             $main = 'Continue recovery'; $mainAction = 'drain'
         } elseif (-not $retry) {
             $main = 'Report a problem'; $mainAction = 'report'
@@ -1379,12 +1391,11 @@ function Update-PanelLayout {
         $tunnelMenu.Text = if ($setup.tunnel) { 'Replace Cloudflare tunnel token' } else { 'Configure tunnel' }
         if ($setup.complete -and $phase -eq 'stopped') {
             $head = 'Harmoni setup complete!'
-            $next = 'Start Harmoni to connect the tunnel and check the public sites.'
+            $next = 'Hosting connects the tunnel and checks the public sites.'
         } elseif ($phase -eq 'stopped') {
             $head = 'Continue setting up this PC'
             $next = 'Hosting is stopped. Resume the remaining checks here or return from the Start menu.'
             $main = 'Continue setup'; $mainAction = 'setup'
-            if ($setup.canStart) { $second = 'Start Harmoni'; $secondAction = 'start' }
             $third = 'Windows setup guide'; $thirdAction = 'guide'
         }
     }
@@ -1413,6 +1424,7 @@ function Update-PanelLayout {
     $messages = @()
     if ($fault) { $messages += $fault }
     if ($ui.error) { $messages += $ui.error }
+    elseif ($phase -eq 'recovery' -and $ui.status.last_command_error) { $messages += $ui.status.last_command_error }
     if ($phase -eq 'running' -and $ui.status.error) { $messages += $ui.status.error }
     $feedback.ForeColor = if ($messages.Count) { $palette.fault } else { $palette.secondary }
     if ($messages.Count) { $messages[0] = [string][char]0x2717 + ' ' + $messages[0] }
