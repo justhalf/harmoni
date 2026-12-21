@@ -160,7 +160,7 @@ function Test-Screen([string]$Name, [string]$Heading, [int]$Stage, [int]$Seconds
                 $viewport.AutoScroll -or $content.Bottom -gt $viewport.ClientSize.Height + 2 -or
                 $content.Right -gt $viewport.ClientSize.Width + 2 -or -not $area.Contains($pane.Bounds) -or
                 -not $area.Contains($detailsToggle.Bounds) -or -not (Test-VisibleInPanel $detailsToggle) -or
-                $ui.detailsOpen -or (Test-VisibleInPanel $summary) -or (Test-VisibleInPanel $publicLinks) -ne $showLinks) {
+                $form.DetailsOpen -or (Test-VisibleInPanel $summary) -or (Test-VisibleInPanel $publicLinks) -ne $showLinks) {
                 throw "Incorrect $Name layout at $width."
             }
             if ($ui.transition -and ($operation.Bounds.IntersectsWith($timeline.Bounds) -or $primary.Enabled -or
@@ -230,17 +230,19 @@ try {
     Send-FixtureStatus $status
     Test-Screen ku1 'Check KU1 in the Admin Dashboard' 2
     # Keep an operator's open diagnostics in place across a real status poll.
-    $ui.detailsOpen = $true
-    Show-Status
+    $closedBounds = $form.Bounds
+    Switch-PanelDetails
+    $openedBounds = $form.Bounds
     $status.routes.admin.public = 'unavailable'
     Send-FixtureStatus $status
-    if (-not $ui.detailsOpen -or -not (Test-VisibleInPanel $summary) -or
+    if ($openedBounds.Height -le $closedBounds.Height -or $form.Bounds -ne $openedBounds -or
+        -not $form.DetailsOpen -or -not (Test-VisibleInPanel $summary) -or
         $summary.Bounds.IntersectsWith($card.Bounds) -or $summary.Bounds.IntersectsWith($detailsToggle.Bounds) -or
         $summary.Bottom -gt $content.ClientSize.Height + 2 -or $summary.Right -gt $content.ClientSize.Width + 2) {
         throw 'A public route change closed Details or obscured the current action.'
     }
-    $ui.detailsOpen = $false
-    Show-Status
+    Switch-PanelDetails
+    if ($form.Bounds -ne $closedBounds) { throw 'Details did not restore the original booth window.' }
     if ($openLocal.Tag -ne 'local' -or -not $openLocal.Enabled -or $ui.status.snapshot.service_id -ne 'KU1') {
         throw 'A lost public route did not offer local control of KU1.'
     }

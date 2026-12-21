@@ -121,7 +121,7 @@ This document catalogs all significant bugs, edge cases, and their resolutions e
 ### Keep the next action in view
 Give the operator's next action the most emphasis. Keep controls for the same task in the same place during setup, startup, live services, shutdown and recovery. Derive those positions from the space below the Windows menu. Avoid resizing the window or moving the main actions when status text changes.
 
-Keep diagnostics closed on launch. Use the same Details control throughout, preserve the operator's choice across refreshes and page extra checks inside the available space. Keep urgent warnings visible with Details closed. Check the full window at the booth's display scale as well as narrow widths.
+Keep **Details** closed on launch and reserve no space for hidden checks. Expand the window downward when the operator opens **Details** and restore its previous height on collapse. Preserve that choice across refreshes and stage changes. Keep urgent warnings visible and page extra checks when space is limited. Test repeated toggles at the booth's display scale, near the screen edge and while maximized.
 
 ### Let people check the password they type
 Mask new passwords by default. Put a keyboard-accessible eye button beside the field and label its current action **Show password** or **Hide password**. Preserve text and selection when toggling. Hide the password again on save or when the window loses focus.

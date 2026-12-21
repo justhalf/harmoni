@@ -71,14 +71,21 @@ function Set-PanelHeader($Title, $Phase, $Palette, [int]$Width) {
     return $h + 10
 }
 
+function Switch-PanelDetails {
+    $ui.detailsPage = 0
+    $request = if ($form.DetailsOpen) { 0 } else { $ui.detailsRequest }
+    $form.SetDetailsHeight($request)
+    Show-Status
+}
+
 function Set-PanelFrame {
     # Only the available client area determines these edges. Never derive a
     # button position from the length of a status, error or progress message.
     $timelineHeight = Set-Timeline $stages $workflow $current $servicePosition $palette $availableWidth
     Set-BoothBounds $timeline 16 0 $availableWidth $timelineHeight
     $top = $timelineHeight + 6
-    $footerHeight = if ($narrow) { 129 } else { 99 }
-    $footer = $viewHeight - $footerHeight
+    $indicatorHeight = if ($narrow) { 68 } else { 54 }
+    $footer = $viewHeight - $indicatorHeight - 5
     return @{
         top = $top
         height = $footer - $top
@@ -86,6 +93,7 @@ function Set-PanelFrame {
         centerInset = [Math]::Max(0, [int](($footer - $top - 380) / 2))
         inset = if ($narrow) { 12 } else { 22 }
         footer = $footer
+        indicatorHeight = $indicatorHeight
     }
 }
 
@@ -276,12 +284,12 @@ function Set-PanelFooter($Rows, [string]$Stamp = '') {
     $width = $availableWidth - $rail
     $y = $frame.footer
     $detailsToggle.Text = 'Details'
-    $detailsToggle.AccessibleName = if ($ui.detailsOpen) { 'Details, expanded' } else { 'Details, collapsed' }
-    $detailsToggle.Symbol = if ($ui.detailsOpen) { 'details-open' } else { 'details-closed' }
+    $detailsToggle.AccessibleName = if ($form.DetailsOpen) { 'Details, expanded' } else { 'Details, collapsed' }
+    $detailsToggle.Symbol = if ($form.DetailsOpen) { 'details-open' } else { 'details-closed' }
     $detailsToggle.BackColor = $detailsToggle.SurfaceColor = $detailsToggle.FlatAppearance.BorderColor = $palette.surface
     $detailsToggle.ForeColor = $palette.link
     $detailsToggle.Font = $form.Typeface('Segoe UI Semibold', $(if ($narrow) { 10 } else { 13 }))
-    $height = if ($narrow) { 68 } else { 54 }
+    $height = $frame.indicatorHeight
     $cell = [int][Math]::Floor($width / $items.Count)
     Set-BoothBounds $indicators 16 $Y $width $height
     Set-BoothBounds $detailsToggle (16 + $width) ($Y + 5) $rail 48
@@ -311,7 +319,7 @@ function Set-PanelFooter($Rows, [string]$Stamp = '') {
             Set-BoothBounds $value $x 28 ($cell - 10) ($height - 28)
         }
     }
-    Set-PanelSummary $Rows $palette 16 ($Y + $height) $width $Stamp
+    Set-PanelSummary $Rows $palette 16 ($Y + $height + 2) $width $Stamp
 }
 
 function Set-ProgressCard {

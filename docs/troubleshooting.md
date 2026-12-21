@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Open **Details** at the bottom of the panel for recent checks. Use **Previous** and **Next** if there are more results. Details stays open until you collapse it or close the panel. Urgent faults and recovery actions stay visible either way.
+Choose **Details** to expand the panel and see recent checks. Use **Previous** and **Next** for extra results. Choose **Details** again to restore the previous height. Urgent faults and recovery actions stay visible either way.
 
 | What you see | First action | Recovery evidence |
 | --- | --- | --- |

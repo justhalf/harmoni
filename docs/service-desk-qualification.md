@@ -43,13 +43,14 @@ The first check starts an isolated local service, joins all three roles at phone
 
 Run these checks outside worship using a test installation. Use the booth display scale, Day and Night appearances, Windows high contrast, keyboard and pointer. Check the active step, focus and spoken button descriptions at every transition. Double clicks must produce only one command.
 
-At 200% Windows scaling, capture the panel with a **1024 × 560** client area. Compare setup, all six steps, progress, errors, repair and completion with **Details** open and closed. Check for stable control positions, readable labels and no clipping, overlaps or panel scrolling.
+At 200% Windows scaling, start with a **1024 × 560** client area and **Details** closed. Compare setup, all six steps, progress, errors, repair and completion. Check both heights for readable labels and no clipping, overlaps or panel scrolling.
 
 | Exercise | Required result |
 | --- | --- |
 | Install on a clean PC. Choose **Finish** at **Installation complete**. Open each shortcut twice. | One panel opens with hosting off and **Details** collapsed even before setup is complete. **Continue setup** leads to the remaining checks. |
 | In **Set access**, toggle the eye by mouse and keyboard. Switch windows, save, then reopen. | The eye reveals only new input. Switching away or saving masks it. Saving with a blank field retains the existing password. |
-| Open **Details**. Page through extra checks. Keep it open through progress, shutdown and repair, then close and reopen the panel. | The footer stays fixed. **Previous** and **Next** reach all rows. The drawer stays open until collapsed or the panel closes. Reopening starts collapsed. |
+| Leave room below the window. Open **Details** and keep it open through status updates and stage changes. Collapse it and repeat. | The window grows down once. The main actions and indicators stay in place. The height stays steady until collapse restores the original height with no blank space for checks. |
+| Repeat near the bottom of a small screen and with the window maximized. Reopen the panel. | The panel stays within the desktop work area. **Previous** and **Next** reach any extra checks without scrolling. Reopening starts collapsed. |
 | After setup passes, press **Start server** twice quickly. Test with the browser open and closed, then repeat after repair. | One host starts and public Admin opens once when ready. Record the launch time. No live session starts. |
 | At step 2, dismiss shutdown, then confirm it. Repeat with a failed stop and with KU1 starting on another device during confirmation. | Dismissal keeps hosting. Only a verified stop returns to step 1, including after reopen. Neither service is completed or skipped. A stale confirmation cannot end KU1. |
 | During KU1 and KU2, inspect the header and locked actions. Interrupt a public route with **Details** closed. | The underlined **See public links** sits to the left of the read-only server status at the top right. The lock names the service. Restricted settings explain why they are disabled. Urgent recovery stays visible and the service stays current. |

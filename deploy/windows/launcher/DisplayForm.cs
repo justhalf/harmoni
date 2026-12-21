@@ -315,6 +315,9 @@ namespace Harmoni
         private bool applying;
         private bool initialized;
         private Rectangle lastWorkArea;
+        private Rectangle collapsedBounds, expandedBounds;
+        public int DetailsHeight { get; private set; }
+        public bool DetailsOpen { get { return DetailsHeight > 0; } }
         public double LayoutScale { get; private set; }
         public bool Responsive { get; set; }
         public event EventHandler LayoutScaleChanged;
@@ -369,6 +372,42 @@ namespace Harmoni
             base.OnLoad(e);
         }
 
+        // Only the operator's Details command can change the window height.
+        // Keep the space allocated on that click until the next click, even
+        // when a poll changes the number of checks or the current KU step.
+        public void SetDetailsHeight(int units)
+        {
+            if (!Responsive || DetailsOpen == (units > 0)) return;
+            Rectangle work = lastWorkArea.IsEmpty ? Screen.FromControl(this).WorkingArea : lastWorkArea;
+            if (units > 0) {
+                collapsedBounds = Bounds;
+                int space = Math.Max(0, work.Height - Height);
+                // At least one result plus a possible last-known-status line.
+                // A maximized panel can use its existing space without moving.
+                DetailsHeight = WindowState == FormWindowState.Normal
+                    ? Math.Min(units, Math.Max(52, (int)Math.Floor(space / LayoutScale)))
+                    : units;
+                if (WindowState == FormWindowState.Normal) {
+                    int height = Math.Min(work.Height, Height + Pixels(DetailsHeight));
+                    int top = Math.Max(work.Top, Math.Min(Top, work.Bottom - height));
+                    SetBounds(Left, top, Width, height);
+                }
+                expandedBounds = Bounds;
+            } else {
+                DetailsHeight = 0;
+                if (WindowState == FormWindowState.Normal) {
+                    // Undo exactly the pixels we added. Keep manual moves and
+                    // resizes made while the checks were open.
+                    int growth = expandedBounds.Height - collapsedBounds.Height;
+                    int height = Math.Max(MinimumSize.Height, Height - growth);
+                    int top = Top == expandedBounds.Top ? collapsedBounds.Top : Top;
+                    top = Math.Max(work.Top, Math.Min(top, work.Bottom - height));
+                    SetBounds(Left, top, Width, height);
+                }
+            }
+            ApplyPanelScale(false);
+        }
+
         // Fit either the two-column or stacked panel below the native menu.
         // Snap down to a small set of scales so dragging a window doesn't
         // leave a cached set of fonts for every pixel of its height.
@@ -376,8 +415,8 @@ namespace Harmoni
         {
             int width = ClientSize.Width;
             int height = ClientSize.Height - (MainMenuStrip == null ? 0 : MainMenuStrip.Height);
-            double wide = Math.Min(width / 720.0, height / 500.0);
-            double stacked = Math.Min(width / 350.0, height / 600.0);
+            double wide = Math.Min(width / 720.0, height / (460.0 + DetailsHeight));
+            double stacked = Math.Min(width / 350.0, height / (545.0 + DetailsHeight));
             double fit = Math.Floor(Math.Max(wide, stacked) * 32) / 32;
             return Math.Min(requestedScale, Math.Max(0.5, fit));
         }
@@ -431,7 +470,7 @@ namespace Harmoni
                     Size previous = first ? designClient : ClientSize;
                     double ratio = requested / (first ? designScale : LayoutScale);
                     desired = new Size((int)Math.Round(previous.Width * ratio), (int)Math.Round(previous.Height * ratio));
-                    MinimumSize = new Size(Math.Min(work.Width, 350), Math.Min(work.Height, 530));
+                    MinimumSize = new Size(Math.Min(work.Width, 350), Math.Min(work.Height, 490));
                 } else {
                     // Preserve the preferred zoom when it fits. Very small screens
                     // can scroll the original 100% layout, including the footer.

@@ -60,8 +60,8 @@ $form.AutoScroll = $false
 $form.Text = 'GPBB Harmoni Control Panel'
 $form.AutoScaleMode = 'None'
 $form.StartPosition = 'CenterScreen'
-$form.ClientSize = New-BoothSize 1040 560
-$form.MinimumSize = New-BoothSize 350 530
+$form.ClientSize = New-BoothSize 1040 520
+$form.MinimumSize = New-BoothSize 350 490
 $form.Font = $form.Typeface('Segoe UI', 12)
 if (Test-Path -LiteralPath $iconPath) { $form.Icon = [Drawing.Icon]::new($iconPath, 64, 64) }
 $menu = [Windows.Forms.MenuStrip]::new()
@@ -122,7 +122,6 @@ $ui = @{
     nextDraw = [DateTime]::MinValue
     notice = ''
     error = ''
-    detailsOpen = $false
     detailsPage = 0
     report = $null
 }
@@ -177,11 +176,7 @@ $alternate = [Harmoni.ActionButton]::new()
 $openLocal = [Harmoni.ActionButton]::new()
 $recoveryLink = [Harmoni.ActionButton]::new()
 $detailsToggle = [Harmoni.ActionButton]::new()
-$detailsToggle.Add_Click({
-    $ui.detailsOpen = -not $ui.detailsOpen
-    $ui.detailsPage = 0
-    Show-Status
-})
+$detailsToggle.Add_Click({ Switch-PanelDetails })
 $detailPrev = [Windows.Forms.Button]::new()
 $detailNext = [Windows.Forms.Button]::new()
 $detailPage = [Windows.Forms.Label]::new()
@@ -990,9 +985,6 @@ function Set-PanelSummary($Rows, $Palette, [int]$X, [int]$Y, [int]$Width, [strin
         $summary.Controls.Add($value)
         $summaryRows.Add(@{ key = $key; dot = $dot; value = $value })
     }
-    # The footer always leaves room for an extra strip. Pages are bounded by
-    # the strip, not the number of results returned by the controller.
-    $height = $viewHeight - $Y - 3
     $stampHeight = if ($Stamp) { 20 } else { 0 }
     $summaryStamp.Visible = [bool]$Stamp
     $summaryStamp.Font = $form.Typeface('Segoe UI', $(if ($narrow) { 9 } else { 10 }))
@@ -1005,7 +997,13 @@ function Set-PanelSummary($Rows, $Palette, [int]$X, [int]$Y, [int]$Width, [strin
         $columns = [Math]::Max(1, [int][Math]::Floor($Width / 400))
     }
     $cell = [int][Math]::Floor($Width / $columns)
-    $lines = if ($Stamp -or $phase -eq 'stopped' -or $narrow) { 1 } else { 2 }
+    # Measure the current checks for the next explicit expansion. While open,
+    # fit new results into the existing area so polls and paging never resize it.
+    $rowHeight = if ($narrow -or ($phase -eq 'stopped' -and -not $ui.transition)) { 44 } else { 26 }
+    $needed = [int][Math]::Ceiling($Rows.Count / $columns)
+    $ui.detailsRequest = [Math]::Max(52, $stampHeight + [Math]::Min(4, $needed) * $rowHeight)
+    $height = if ($form.DetailsOpen) { $form.DetailsHeight } else { $ui.detailsRequest }
+    $lines = [Math]::Max(1, [int][Math]::Floor(($height - $stampHeight) / $rowHeight))
     $perPage = $columns * $lines
     $pages = [int][Math]::Ceiling($Rows.Count / $perPage)
     $section = if ($ui.transition) { $ui.transition.action } else { $phase }
@@ -1015,8 +1013,8 @@ function Set-PanelSummary($Rows, $Palette, [int]$X, [int]$Y, [int]$Width, [strin
     }
     $ui.detailsPage = [Math]::Max(0, [Math]::Min([int]$ui.detailsPage, $pages - 1))
     $first = $ui.detailsPage * $perPage
-    $lineHeight = [int][Math]::Floor(($height - $stampHeight) / $lines)
-    $summary.Visible = $ui.detailsOpen
+    $lineHeight = [Math]::Min(52, [int][Math]::Floor(($height - $stampHeight) / [Math]::Min($lines, $needed)))
+    $summary.Visible = $form.DetailsOpen
     $summary.BackColor = $palette.field
     Set-BoothBounds $summary $X $Y $Width $height
     $detailPage.Text = "$($ui.detailsPage + 1)/$pages"
@@ -1032,7 +1030,7 @@ function Set-PanelSummary($Rows, $Palette, [int]$X, [int]$Y, [int]$Width, [strin
         $button.BackColor = $palette.field
         $button.ForeColor = $button.FlatAppearance.BorderColor = $palette.link
     }
-    $detailPrev.Visible = $detailPage.Visible = $detailNext.Visible = $ui.detailsOpen -and $pages -gt 1
+    $detailPrev.Visible = $detailPage.Visible = $detailNext.Visible = $form.DetailsOpen -and $pages -gt 1
     Set-BoothBounds $detailPrev ($X + $Width + 4) $top $size $size
     Set-BoothBounds $detailPage ($X + $Width + 4 + $size) $top ($availableWidth - $Width - 4 - 2 * $size) $size
     Set-BoothBounds $detailNext ($right - $size) $top $size $size
@@ -1228,7 +1226,9 @@ function Update-PanelLayout {
     if ($workflow -ne 'KU workflow') { $stages = @('Start server', 'Audio input', $workflow, 'Finish') }
     $servicePosition = if ($name -eq 'KU2' -and $stages.Count -eq 6) { 4 } else { 2 }
     $availableWidth = [Math]::Max(318, [int][Math]::Floor($viewport.ClientSize.Width / $boothScale) - 32)
-    $viewHeight = [int][Math]::Floor($viewport.ClientSize.Height / $boothScale)
+    # Subtract the actual pixel allocation before converting back to logical
+    # units. This keeps the card still at fractional display scaling.
+    $viewHeight = [int][Math]::Floor(($viewport.ClientSize.Height - $form.Pixels($form.DetailsHeight)) / $boothScale)
     $narrow = $availableWidth -lt 688
     $viewport.BackColor = $content.BackColor = $palette.surface
     $viewport.ForeColor = $palette.text

@@ -64,7 +64,7 @@ Between services, leave the server running and choose **Go to Admin Dashboard** 
 
 ![Windows Control Panel between services with Go to Admin Dashboard highlighted and the KU1 recording status visible](.github/images/control-panel.png)
 
-[Startup](.github/images/control-panel-starting.png) · [KU1 in night mode](.github/images/control-panel-night.png) · [KU2 with Details open](.github/images/control-panel-details.png)
+[Startup](.github/images/control-panel-starting.png) · [KU1 in night mode](.github/images/control-panel-night.png) · [KU2](.github/images/control-panel-ku2.png) · [KU2 with Details open](.github/images/control-panel-details.png)
 
 Panel previews use simulated service data. Fonts and window styling vary by system.
 

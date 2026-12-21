@@ -4,7 +4,7 @@ The signed-in AV user's controller supervises one private Uvicorn worker, dedica
 
 The desktop and Start menu shortcuts open or focus the panel. **Start server** starts hosting. The panel sends the configured public Admin URL to the default browser once when ready and again for each **Go to Admin Dashboard** request. It passes no credentials. Reopening the panel and changing KU stages leave the browser alone. **Start session** in Admin begins live captions.
 
-The header keeps **See public links** to the left of the read-only server status. The **Details** footer starts collapsed on every open, even during setup. Its position and expanded state persist through status updates, startup, shutdown and repair. Extra diagnostic rows use pages so the panel never needs scrolling.
+The header keeps **See public links** to the left of the read-only server status. The panel opens with **Details** collapsed, ending just below the indicators. Choosing **Details** extends the window downward for the checks. Choosing it again restores the previous height. Status updates and stage changes preserve the window height and the operator’s choice. On a small or maximized screen, extra checks appear on separate pages so the main controls stay in view.
 
 During startup and shutdown, the current step and elapsed time replace the action buttons. Dimmed results reflect the last known status. The controller reports steps over the command pipe as it checks the sites, waits for services and verifies recordings. Each step carries the same identity and nonce as the final reply. A step cannot confirm shutdown or extend the request deadline. Closing the panel does not cancel cleanup.
 

@@ -157,7 +157,7 @@ function Assert-DetailsPage {
 $panelReference = @{}
 function Assert-DetailsLayout {
     $mainPane = if ($ui.transition) { $operation } else { $card }
-    if ($ui.detailsOpen -or (Test-VisibleInPanel $summary) -or -not (Test-VisibleInPanel $detailsToggle) -or
+    if ($form.DetailsOpen -or (Test-VisibleInPanel $summary) -or -not (Test-VisibleInPanel $detailsToggle) -or
         -not $detailsToggle.Enabled -or $detailsToggle.AccessibleName -notlike '*collapsed') {
         throw "Details must start collapsed and remain available during $($ui.status.phase)."
     }
@@ -173,8 +173,13 @@ function Assert-DetailsLayout {
             Assert-StableBounds $parts[$key] $panelReference[$key]
         }
     }
+    $closed = $form.Bounds
+    $pad = $content.Height - [Math]::Max($indicators.Bottom, $detailsToggle.Bottom)
+    if ($pad -lt -1 -or $pad -gt $form.Pixels(8)) {
+        throw "Collapsed Details left $pad pixels below the indicators."
+    }
     $before = @{}
-    foreach ($control in $content, $timeline, $mainPane, $primary, $secondary, $alternate, $openLocal,
+    foreach ($control in $timeline, $mainPane, $primary, $secondary, $alternate, $openLocal,
         $startHint, $skipHint, $recoveryLink, $indicators, $detailsToggle, $serverLamp, $publicLinks) {
         if (Test-VisibleInPanel $control) {
             Assert-FitsParent $control
@@ -182,8 +187,14 @@ function Assert-DetailsLayout {
         }
     }
     Invoke-DetailsClick $detailsToggle
+    $opened = $form.Bounds
     Show-Status
-    if (-not $ui.detailsOpen -or -not (Test-VisibleInPanel $summary) -or
+    if ($opened.Height -le $closed.Height -or $opened.Width -ne $closed.Width -or
+        $opened -ne $form.Bounds -or $summary.Bottom -gt $content.Height -or
+        $summary.Top -lt $indicators.Bottom - 1) {
+        throw "Details did not grow the window just once, from $closed to $opened."
+    }
+    if (-not $form.DetailsOpen -or -not (Test-VisibleInPanel $summary) -or
         -not (Test-VisibleInPanel $summaryRows[0].value) -or $detailsToggle.AccessibleName -notlike '*expanded' -or
         ($ui.transition -and -not (Test-VisibleInPanel $summaryStamp))) {
         throw "Details did not show current information after refresh during $($ui.status.phase)."
@@ -209,8 +220,11 @@ function Assert-DetailsLayout {
             throw "Details obscured $($control.Text) at $($form.ClientSize)."
         }
     }
+    if ($form.Bounds -ne $opened) { throw 'Paging resized the panel.' }
     Invoke-DetailsClick $detailsToggle
-    if ($ui.detailsOpen -or (Test-VisibleInPanel $summary)) { throw 'Details failed to close.' }
+    if ($form.DetailsOpen -or (Test-VisibleInPanel $summary) -or $form.Bounds -ne $closed) {
+        throw "Closing Details failed to restore $closed, got $($form.Bounds)."
+    }
 }
 function Assert-TransitionLayout([bool]$Start, [bool]$Delayed) {
     foreach ($item in $operationStep, $operationTitle, $operationTime, $timelineHeading, $detailsToggle) {
@@ -259,7 +273,7 @@ function Assert-StatusOnlyRetry {
 }
 try {
     # Logical sizes must agree with native pixel bounds, including child dialogs.
-    if ($boothScale -le 0 -or $form.ClientSize -ne (New-BoothSize 1040 560) -or
+    if ($boothScale -le 0 -or $form.ClientSize -ne (New-BoothSize 1040 520) -or
         $boothScale -ne [Harmoni.DisplayForm]::SystemScale()) {
         throw 'The Control Panel did not retain its logical width at the desktop DPI.'
     }
@@ -327,6 +341,30 @@ try {
     if ($ui.queued -or $ui.transition) { throw 'A disconnected panel must not invent a startup.' }
     Assert-DetailsLayout
     if (-not $panelReference.card) { throw 'The Control Panel could not fit a 1024 x 560 client area.' }
+
+    # Keep the bottom edge inside the work area, then undo any temporary
+    # shift when closing. A full-height window must fit the checks in place.
+    $work = [Drawing.Rectangle]::new(0,0,1366,720)
+    $form.Top = $work.Bottom - $form.Height
+    $bottomAligned = $form.Bounds
+    Invoke-DetailsClick $detailsToggle
+    if ($form.Height -le $bottomAligned.Height -or -not $work.Contains($form.Bounds)) {
+        throw 'Details failed to expand within the monitor at the bottom edge.'
+    }
+    Invoke-DetailsClick $detailsToggle
+    if ($form.Bounds -ne $bottomAligned) { throw 'Details did not restore the bottom-aligned window.' }
+    $form.Top = 0
+    $form.Height = $work.Height
+    $fullHeight = $form.Bounds
+    Invoke-DetailsClick $detailsToggle
+    Assert-DetailsPage
+    if ($form.Bounds -ne $fullHeight -or $summary.Bounds.IntersectsWith($card.Bounds)) {
+        throw 'Details moved a full-height window or covered the action card.'
+    }
+    Invoke-DetailsClick $detailsToggle
+    $form.ClientSize = [Drawing.Size]::new(1024,560)
+    $form.PerformLayout()
+    Show-Status
     $ui.setup = @{ complete = $false; canStart = $false; rows = @(
         @{ name = 'Installed'; result = 'Ready'; action = 'guide' }
         @{ name = 'Example'; result = 'Choose a folder'; issue = $true; action = 'recordings' }
@@ -433,7 +471,19 @@ try {
             $instruction.Bottom -gt $primary.Top -or $summaryRows[0].dot.Right -gt $summaryRows[0].value.Left) {
             throw "Control Panel layout did not reflow at $dpi DPI."
         }
+        $beforeDetails = $form.Bounds
+        Invoke-DetailsClick $detailsToggle
+        Assert-DetailsPage
+        if (-not $work.Contains($form.Bounds)) { throw "Details left the work area at $dpi DPI." }
+        $openDetails = $form.Bounds
         $ui.job = @{ action = 'start'; progress = @{ step = 'Waiting for the audio server to respond...' } }
+        Show-Status
+        if ($form.Bounds -ne $openDetails -or -not $form.DetailsOpen -or
+            $summary.Bounds.IntersectsWith($operation.Bounds)) {
+            throw "Starting the server changed the Details layout at $dpi DPI."
+        }
+        Invoke-DetailsClick $detailsToggle
+        if ($form.Bounds -ne $beforeDetails) { throw "Details height drifted at $dpi DPI." }
         Show-Status
         $ui.transition.since = -12
         Show-Status
@@ -444,6 +494,9 @@ try {
         $ui.job = $null
         Show-Status
     }
+    # With room to grow, toggling should keep every control above the new
+    # content in place, even when the panel is taller than its default size.
+    $form.FitDisplay(96,[Drawing.Rectangle]::new(0,0,1366,720),[Drawing.Point]::Empty)
     foreach ($width in 350,1024,1060) {
         $appearance = if ($width -eq 350) { 'Night' } else { 'Day' }
         $height = if ($width -eq 1024) { 560 } else { 600 }
@@ -562,7 +615,7 @@ try {
     foreach ($view in @('Day', 'Night')) {
         $appearance = $view
         foreach ($width in @(350,1024,1060)) {
-            $height = if ($width -eq 1024) { 560 } else { 680 }
+            $height = if ($width -eq 1024) { 560 } else { 590 }
             $form.ClientSize = [Drawing.Size]::new($width,$height)
             $form.PerformLayout()
             $snapshot = @{ state = 'standby'; handoff = @{ text = 'unavailable' } }
