@@ -42,6 +42,8 @@ The screenshots use excerpts from [Pdt. Martus’s sermon on giving](audio_sampl
 
 The AV operator can rehearse privately with the mixer or a recording before starting KU1. During the service, the dashboard shows both languages side by side, the input level, recording status and listener count. The operator can also invite verifiers and share the audience passphrase.
 
+Use one Admin tab per site in each browser profile. Refreshing the active tab keeps it in control. If you close it, the next waiting tab opens automatically. Other devices can still sign in independently.
+
 ![Desktop Admin Dashboard with the sermon recording selected, bilingual captions, an audio meter and the audience passphrase masked](.github/images/admin-desktop.png)
 
 [Run a service](docs/ku-quick-guide.md) · [Check the dashboard before a service](docs/service-desk-qualification.md)
@@ -56,16 +58,18 @@ An invited verifier can replay the Indonesian audio for a passage, review a read
 
 ## Windows Control Panel
 
-The Control Panel starts and stops the booth host. Between services, the operator can confirm that KU1 was saved, check the public sites and keep the host running for KU2. On a single-service day, choose **Finish after KU1**. After stopping Harmoni, wait for **Safe to shut down** before turning off the PC.
+The desktop shortcut opens the Control Panel. Choose **Start server** to host the three websites. Admin opens in the default browser when ready. Start captions there with **Start session**.
 
-![Windows Control Panel waiting for KU2 with the KU1 recording saved and all three public sites ready](.github/images/control-panel.png)
+Between services, leave the server running and choose **Go to Admin Dashboard** to prepare for KU2. If KU1 is the only service, choose **Shut down Harmoni... → Skip KU2 and finish**. After the last service, wait for **Safe to shut down the PC** before turning off the computer.
+
+![Windows Control Panel between services with Go to Admin Dashboard highlighted and the KU1 recording status visible](.github/images/control-panel.png)
 
 ### Install on a Windows booth PC
 
 1. Get the approved x64 installer and matching SHA-256 checksum from [Windows releases](https://github.com/justhalf/harmoni/releases). Use [workflow artifacts](https://github.com/justhalf/harmoni/actions/workflows/windows-package.yml) for qualification testing. Before an upgrade, follow the [backup and rollback guide](docs/releases-and-migration.md).
 2. Sign in to the AV account, verify the installer checksum and run setup. An administrator can approve the Windows prompt.
 3. Open **Continue setup** in the stopped Control Panel. Configure the Cloudflare tunnel, Admin password, Soniox project key and region, recording folder and mixer input.
-4. Run **Test locally**, then **Start Harmoni** and **Public links → Test public links**. Rehearse with a phone on a separate network before the first service.
+4. Run **Test locally**, then **Start server** and **Public links → Test public links**. Rehearse with a phone on a separate network before the first service.
 
 [Windows setup](docs/windows-setup.md) · [Maintainer runbook](docs/maintainer-runbook.md) · [Updates and migration](docs/releases-and-migration.md)
 
@@ -120,7 +124,10 @@ After building all three apps, run the browser check in the same Python environm
 python -m pip install playwright==1.56.0
 python -m playwright install chromium
 python tests/browser/service_desk.py
+python tests/browser/admin_tabs.py
 ```
+
+The second check runs the built Admin app against test responses in Chromium to exercise tab priority, refresh and handover.
 
 See the [browser tests](tests/browser/), [Windows checks](tests/windows/) and [booth qualification guide](tests/qualification/README.md) for additional scenarios.
 

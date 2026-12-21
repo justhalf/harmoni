@@ -61,7 +61,7 @@ foreach ($probe in @('status','routes')) {
     Resolve-PanelReceipt @{ last_command_id = $payload.command_id }
     if ($ui.error -or $ui.reconcile -or $ui.notice -notlike '*confirmed*') { throw 'Missing confirmation after a lost reply.' }
 }
-foreach ($action in @('start','local_routes','routes','retry_connector','close_day','skip_ku2','emergency_end','drain','retry_export','reconcile')) {
+foreach ($action in @('start','local_routes','routes','retry_connector','cancel_start','close_day','skip_ku2','emergency_end','drain','retry_export','reconcile')) {
     if (-not (Get-ProgressText $action)) { throw "No progress text for $action." }
 }
 if ((Get-RouteTime ([DateTimeOffset]::UtcNow.AddMinutes(-3))) -notlike 'Stale*' -or
@@ -224,8 +224,10 @@ try {
 
     # An existing controller can still return the old empty-object value
     # after the panel is updated. Exercise the actual poll and button layout.
-    $tunnelMenu = @{ Text = '' }
-    $commandItems.Add($tunnelMenu)
+    # Exercise the actual menu construction and availability checks.
+    $menuStart = $source.IndexOf('function Add-MenuAction')
+    $menuEnd = $source.IndexOf('function Measure-PanelText')
+    . ([scriptblock]::Create($source.Substring($menuStart, $menuEnd - $menuStart)))
     $ui.status = @{ phase = 'checking' }
     $worker = [PowerShell]::Create()
     [void]$worker.AddScript({ throw 'Waiting for pipe' })
@@ -234,17 +236,7 @@ try {
     Show-Status
     if ($ui.error -or $feedback.Text -or $routeFeedback.AccessibleName -notlike 'Checking*Waiting*' -or
         (Get-ProgressText 'start') -cne 'Starting Harmoni...') { throw 'Waiting for startup must not look like a failed check.' }
-    $ui.firstLaunch = $true
-    Show-Status
-    $ui.transition.since = -35
-    Show-Status
-    Assert-TransitionLayout $true $true
-    Assert-StatusOnlyRetry
-    Complete-FixtureStatus 'null'
-    if (-not $operationRetry.Enabled -or $operationMessage.Text -notlike '*Report a problem*') {
-        throw 'A failed connection check must leave a way to retry and report the issue.'
-    }
-    $ui.firstLaunch = $false
+    if ($ui.queued -or $ui.transition) { throw 'A disconnected panel must not invent a startup.' }
     $ui.setup = @{ rows = @(); complete = $false; canStart = $false }
     $idle = '{"phase":"stopped","checking_command_id":{},"last_command_id":null}'
     foreach ($value in @($idle, '{"phase":"stopped","checking_command_id":null}', '{"phase":"stopped","checking_command_id":"invalid"}')) {
@@ -254,10 +246,13 @@ try {
             throw 'A stopped controller blocked first-run setup.'
         }
     }
+    if ($stoppedItems.Count -ne 7 -or ($stoppedItems | Where-Object { -not $_.Enabled })) {
+        throw 'Stopped maintenance actions failed to unlock.'
+    }
     $ui.setup.canStart = $true
     Show-Status
     if ($primary.Tag -ne 'setup' -or (Test-VisibleInPanel $secondary) -or $alternate.Tag -ne 'guide') {
-        throw 'Saving access exposed Start Harmoni before the setup checks finished.'
+        throw 'Saving access exposed Start server before the setup checks finished.'
     }
     $id = [Guid]::NewGuid().ToString('N')
     foreach ($command in @('close_day','retry_export')) {
@@ -328,8 +323,8 @@ try {
         Show-Status
         if ($routeFeedback.Text -notlike '*Local check passed*' -or $routeFeedback.ForeColor -ne (Get-BoothCheck passed -Dark:($appearance -eq 'Night')).color -or
             $summaryRows[0].dot.AccessibleName -notlike 'Passed*' -or $primary.Tag -ne 'start' -or -not $primary.Enabled -or
-            -not (Test-VisibleInPanel $primary) -or (Test-VisibleInPanel $secondary) -or $statusHeading.Text -ne 'Harmoni setup complete!') {
-            throw "A successful local retry failed to return to Start Harmoni in $appearance mode."
+            -not (Test-VisibleInPanel $primary) -or (Test-VisibleInPanel $secondary) -or $statusHeading.Text -ne 'Turn on the Harmoni server') {
+            throw "A successful local retry failed to return to Start server in $appearance mode."
         }
     }
     $appearance = 'Day'
@@ -343,7 +338,7 @@ try {
         $form.FitDisplay($dpi,$work,[Drawing.Point]::Empty)
         Show-Status
         if (-not $work.Contains($form.Bounds) -or $boothScale -ne $form.LayoutScale -or
-            $primary.Bottom -gt $content.Height -or $summary.Bottom -gt $content.Height -or
+            $primary.Bottom -gt $content.Height -or $detailsToggle.Bottom -gt $content.Height -or
             $instruction.Bottom -gt $primary.Top -or $summaryRows[0].dot.Right -gt $summaryRows[0].value.Left) {
             throw "Control Panel layout did not reflow at $dpi DPI."
         }
@@ -404,13 +399,13 @@ try {
             }
             $ui.job = $null
             Show-Status
-            if ($ui.drawnStep -or -not $tunnelMenu.Enabled -or (Test-VisibleInPanel $operation) -or
+            if ($ui.drawnStep -or ($tunnelMenu.Enabled -ne $starting) -or (Test-VisibleInPanel $operation) -or
                 -not (Test-VisibleInPanel $primary) -or -not (Test-VisibleInPanel $statusHeading) -or
                 (Test-VisibleInPanel $publicLinks) -eq $starting) { throw 'A completed operation leaked into the dashboard.' }
             if (-not $starting -and -not $publicLinks.Enabled) { throw 'Public links stayed disabled after the dashboard returned.' }
         }
     }
-    # After Start Harmoni again, a lost reply must not restore a stale
+    # After Start server again, a lost reply must not restore a stale
     # "Safe to shut down" screen from the previous run.
     $ui.status = @{ phase = 'complete' }
     $worker = [PowerShell]::Create()
@@ -446,11 +441,11 @@ try {
         if ($summaryRows[0].dot.Right -gt $summaryRows[0].value.Left -or $summaryRows[0].dot.AccessibleName -ne 'Needs attention') {
             throw 'A fault indicator overlapped the status or lost its description.'
         }
-        if ($primary.Tag -ne 'admin' -or $openLocal.Tag -ne 'local' -or $publicLinks.Width -ne $summary.Width -or
+        if ($primary.Tag -ne 'admin' -or $openLocal.Tag -ne 'local' -or -not (Test-VisibleInPanel $publicLinks) -or
             $alternate.Tag -ne 'report' -or $summaryRows[0].value.Text -ne 'Missing') {
             throw 'A missing KU1 recording lost visibility during KU2.'
         }
-        if ($width -eq 350 -and $stageList[1].Top -lt $stageList[0].Bottom) { throw 'Compact stages overlap.' }
+        if ($width -eq 350 -and $stageList[3].Top -lt $stageList[0].Bottom) { throw 'Compact stages overlap.' }
         if ($stageList[0].Tag.flag -ne 'Done' -or $stageList[4].Tag.flag -ne 'Now' -or $stageList[5].Tag.flag -ne 'Upcoming' -or
             $stageStatusFont.Size -ge $stageList[0].Font.Size) { throw 'Timeline statuses lost their hierarchy or state.' }
     }
@@ -472,23 +467,68 @@ try {
             $snapshot = @{ state = 'standby'; handoff = @{ text = 'unavailable' } }
             $ui.status = @{ phase = 'running'; fresh = $true; snapshot = $snapshot; routes = @{} }
             Show-Status
-            if ($stageList[1].Text -cne 'Waiting for KU1' -or $statusHeading.Text -cne 'Waiting for KU1' -or
-                $summaryRows[0].value.Text -cne 'Running' -or $summaryRows[4].value.Text -cne 'Unavailable') {
+            if ($stageList[1].Text -cne 'Before KU1' -or $statusHeading.Text -cne 'Go to the Admin Dashboard' -or
+                $summaryRows[0].value.Text -cne 'Running' -or $summaryRows[7].value.Text -cne 'Unavailable') {
                 throw 'Standby lost the KU1 prompt or status capitalization.'
             }
             if (-not [Windows.Forms.SystemInformation]::HighContrast -and $secondary.BackColor.R -le $secondary.BackColor.B) {
                 throw 'Stop Harmoni lost its red tint.'
             }
-            $snapshot.state = 'ended'
+            if ($secondary.Tag -ne 'cancel_start' -or $secondary.Symbol -ne 'power' -or
+                $secondary.Text -cne 'Shut down Harmoni...' -or $primary.Tag -ne 'admin' -or
+                $tunnelMenu.Enabled -or -not $tunnelMenu.AccessibleDescription -or
+                ($stoppedItems | Where-Object { $_.Enabled }) -or (Test-VisibleInPanel $summary)) {
+                throw 'Step 2 did not distinguish cancellation, Admin and locked maintenance.'
+            }
+            $left = $secondary.Location
+            $right = $primary.Location
+            if ($width -gt 600 -and $secondary.Right -ge $primary.Left) { throw 'Shutdown and Admin overlap.' }
+            $ui.detailsOpen = $true
+            Show-Status
+            Show-Status
+            if (-not (Test-VisibleInPanel $summary) -or $detailsToggle.AccessibleName -notlike '*expanded' -or
+                $left -ne $secondary.Location -or $right -ne $primary.Location -or $summary.Top -lt $detailsToggle.Bottom) {
+                throw 'The Details drawer displaced controls or closed on refresh.'
+            }
+            $ui.detailsOpen = $false
             $snapshot.service_name = 'KU1'
+            foreach ($protectedState in 'starting','live','reconnecting','ending') {
+                $snapshot.state = $protectedState
+                Show-Status
+                if ($secondary.Enabled -or $secondary.Symbol -ne 'lock' -or $secondary.Text -notlike '*KU1' -or
+                    -not $primary.Enabled -or $primary.Tag -ne 'admin' -or (Test-VisibleInPanel $summary)) {
+                    throw 'Shutdown available during a protected state.'
+                }
+            }
+            $ui.status.routes.admin = @{ local = 'unavailable'; public = 'origin unavailable' }
+            Show-Status
+            if ($recoveryLink.Tag -ne 'emergency' -or $feedback.Text -notlike '*Admin*') { throw 'Emergency fallback was hidden.' }
+            $ui.status.routes = @{}
+            $snapshot.state = 'ended'
             $snapshot.service_day = @{ closed_at = $null }
             Show-Status
-            if ($statusHeading.Text -cne 'Waiting for KU2' -or $stageList[3].Text -cne $statusHeading.Text -or
+            if ($statusHeading.Text -cne 'Wait for KU2' -or $stageList[3].Text -cne 'Before KU2' -or
+                -not (Test-VisibleInPanel $skipHint) -or $secondary.AccessibleDescription -ne $skipHint.Text -or
+                $primary.Text -ne 'Go to Admin Dashboard' -or $secondary.Text -ne 'Shut down Harmoni...' -or
                 $stageList[3].Tag.flag -ne 'Now' -or $primary.Tag -ne 'admin' -or $secondary.Tag -ne 'skip_ku2') {
                 throw 'Ending KU1 must leave an explicit choice between KU2 and finishing the day.'
             }
-            $snapshot.service_name = 'KU2'
+            if ($width -gt 600 -and ($left -ne $secondary.Location -or $right -ne $primary.Location)) {
+                throw 'KU1 completion moved the main controls.'
+            }
+            $ui.status.fresh = $false
             Show-Status
+            if ($secondary.Enabled -or $feedback.Text -notlike '*locked*') { throw 'Stale state allowed shutdown.' }
+            $ui.status.fresh = $true
+            $snapshot.service_name = 'KU2'
+            $snapshot.state = 'live'
+            Show-Status
+            if ($secondary.Enabled -or $secondary.Text -notlike '*KU2' -or (Test-VisibleInPanel $skipHint)) { throw 'Stale KU1 option during KU2.' }
+            $snapshot.state = 'ended'
+            Show-Status
+            if ($width -gt 600 -and ($left -ne $primary.Location -or $right -ne $secondary.Location)) {
+                throw 'End of KU2 moved the main controls.'
+            }
             if ($primary.Tag -ne 'close_day' -or $stageList[5].Tag.flag -ne 'Now') { throw 'Ending KU2 must offer shutdown.' }
             $ui.status.phase = 'recovery'
             $ui.status.last_command_error = 'Could not confirm that the Cloudflare connector stopped. Keep this PC on.'
@@ -507,11 +547,11 @@ try {
             $ui.status.phase = 'complete'
             Show-Status
             if ($primary.Text -cne 'Close Harmoni Control Panel' -or $primary.Tag -ne 'close_panel' -or
-                $secondary.Text -cne 'Start Harmoni again' -or $secondary.Tag -ne 'start' -or
-                $alternate.Text -cne 'Open Recordings folder' -or $alternate.Tag -ne 'recordings' -or
-                $primary.Bottom -ge $secondary.Top -or $secondary.Top -ne $alternate.Top -or
-                $secondary.Right -ge $alternate.Left -or $alternate.Right -ne $primary.Right) {
-                throw 'The final Close, Start and Recordings actions must fit two rows.'
+                $secondary.Text -cne 'Open Recordings folder' -or $secondary.Tag -ne 'recordings' -or
+                $alternate.Text -cne 'Start server for a new run' -or $alternate.Tag -ne 'start' -or
+                $primary.Bounds.IntersectsWith($secondary.Bounds) -or $secondary.Bottom -ge $alternate.Top -or
+                -not $tunnelMenu.Enabled) {
+                throw 'The verified finish must prioritise closing and recordings, with a separate new run.'
             }
         }
     }

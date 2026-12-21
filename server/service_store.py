@@ -641,6 +641,12 @@ class ServiceStore:
                 ORDER BY (state IN ('live','ending')) DESC,started_at DESC LIMIT 1""", (run["day"],),
             ).fetchone()
             day = db.execute("SELECT * FROM service_days WHERE day=?", (run["day"],)).fetchone()
+            # A fresh run after a verified finish starts on standby even on
+            # the same Singapore date. Keep an unfinished KU1 visible across
+            # restarts, and retain all recording history in services().
+            if (run["sequence"] == 0 and day and day["closed_at"] is not None and service
+                    and service["state"] == "ended" and service["run_id"] != run_id):
+                service = None
             return {**run, "service": dict(service) if service else None, "service_day": dict(day) if day else None}
 
     def sealed_service_ids(self) -> list[str]:

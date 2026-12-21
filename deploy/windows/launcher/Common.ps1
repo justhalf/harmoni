@@ -17,6 +17,25 @@ $script:PipeName = "$LegacyPipeName-v2"
 $script:ControllerMutexName = "Global\$PipeName"
 $script:PythonPath = Join-Path $InstallRoot 'runtime/python.exe'
 
+# The previous component updater finishes with its old script in memory,
+# so it can leave a desktop link behind. The new launcher ignores arguments.
+# Clean up only that link, under the operator's account, on first open.
+function Repair-LegacyStartShortcut([string]$Desktop = [Environment]::GetFolderPath('DesktopDirectory')) {
+    if (-not $Desktop) { return }
+    try {
+        $path = Join-Path $Desktop 'Start Harmoni.lnk'
+        if (-not [IO.File]::Exists($path) -or
+            ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)) { return }
+        $shell = New-Object -ComObject WScript.Shell
+        $link = $shell.CreateShortcut($path)
+        if ($link.TargetPath -ieq (Join-Path $InstallRoot 'deploy/windows/launcher/Open-Harmoni.exe') -and
+            $link.Arguments -ieq '-StartHosting') {
+            $link.Arguments = ''
+            $link.Save()
+        }
+    } catch { Write-Verbose 'Repair installation can refresh the desktop shortcut.' }
+}
+
 function Read-JsonFile([string]$Path) {
     if (Test-Path -LiteralPath $Path) { Get-Content -Raw -Encoding UTF8 -LiteralPath $Path | ConvertFrom-Json }
 }

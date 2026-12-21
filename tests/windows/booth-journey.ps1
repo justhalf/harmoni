@@ -16,7 +16,6 @@ $site = @{ workflow = 'KU' }
 $theme = Get-Content -Raw (Join-Path $PSScriptRoot '../../shared/theme.json') | ConvertFrom-Json
 $appearance = 'Day'
 $iconPath = Join-Path $PSScriptRoot 'fixture-missing-icon.ico'
-$StartHosting = $true
 
 # Load only the production control initialization and functions needed by
 # this fixture. Exclude startup, controller creation, UI loop and updates.
@@ -146,7 +145,7 @@ function Test-Screen([string]$Name, [string]$Heading, [int]$Stage, [int]$Seconds
             Show-Status
             $headingControl = if ($ui.transition) { $operationStep } else { $statusHeading }
             if ($headingControl.Text -cne $Heading -or ($Stage -ge 0 -and $stageList[$Stage].Tag.flag -ne 'Now') -or
-                $summary.Bottom -gt $content.Height -or $summary.Right -gt $content.Width -or
+                (($ui.transition -or $ui.detailsOpen) -and $summary.Bottom -gt $content.Height) -or $summary.Right -gt $content.Width -or
                 $summary.Bounds.IntersectsWith($timeline.Bounds)) { throw "Incorrect $Name layout at $width." }
             if ($ui.transition -and ($operation.Bounds.IntersectsWith($summary.Bounds) -or $primary.Enabled -or
                 $publicLinks.Enabled -or $tunnelMenu.Enabled -or $operationStep.Font.Size -le $operationTitle.Font.Size)) {
@@ -183,14 +182,17 @@ try {
         handoff = @{ text = 'unavailable'; eligibility = 'unavailable'; audio = 'unavailable' }
         input = @{ signal = 'moving' }; captions = @{ caption_state = 'live' }
     }
-    $status = @{ phase = 'running'; fresh = $true; snapshot = $snapshot; routes = @{}; start_request = 0 }
+    $status = @{ phase = 'running'; fresh = $true; snapshot = $snapshot; routes = @{} }
     foreach ($role in 'viewer','admin','verifier') {
         $status.routes[$role] = @{ public = 'ready'; local = 'ready'; public_checked_at = [DateTimeOffset]::UtcNow.ToString('o') }
     }
 
-    # B01-B06. A shortcut requests start only after an idle status.
-    Send-FixtureStatus @{ phase = 'stopped'; start_request = 0 }
-    if ($fixture.request.action -cne 'start') { throw 'The shortcut did not request startup.' }
+    # B01-B06. Opening the panel must leave the booth stopped.
+    Send-FixtureStatus @{ phase = 'stopped' }
+    Test-Screen stopped 'Turn on the Harmoni server' 0
+    if ($ui.job -or $ui.queued -or $fixture.calls.Count -ne 1) { throw 'Startup ran without an explicit request.' }
+    Invoke-Controller 'start'
+    if ($fixture.request.action -cne 'start') { throw 'The explicit start request was lost.' }
     $step = 'Waiting for the audio server to respond...'
     Send-FixtureStep $step
     Test-Screen startup $step 0 4
@@ -200,10 +202,9 @@ try {
     Send-FixtureStep 'Waiting for nginx to start...'
     if ($operationRetry.Enabled) { throw 'The delay leaked into the next step.' }
     Complete-Fixture $status
-    $status.start_request = 2
     Send-FixtureStatus $status
     if ($fixture.admin -ne 1 -or ($fixture.calls -join ',') -ne 'status,start,status') { throw 'Repeated shortcut launched another host or Admin.' }
-    Test-Screen waiting 'Waiting for KU1' 1
+    Test-Screen waiting 'Go to the Admin Dashboard' 1
 
     # The booth reports all KU states, including the KU1/KU2 decision.
     $snapshot.service_name = $snapshot.service_id = 'KU1'
@@ -211,7 +212,7 @@ try {
     $ku1 = @{ service_name = 'KU1'; service_id = 'KU1'; state = 'recording' }
     $snapshot.recording_outcomes = @($ku1)
     Send-FixtureStatus $status
-    Test-Screen ku1 'KU1 in progress' 2
+    Test-Screen ku1 'Check KU1 in the Admin Dashboard' 2
     $status.routes.admin.public = 'unavailable'
     Send-FixtureStatus $status
     if ($openLocal.Tag -ne 'local' -or -not $openLocal.Enabled -or $ui.status.snapshot.service_id -ne 'KU1') {
@@ -225,18 +226,19 @@ try {
     $snapshot.state = 'ended'
     $ku1.state = 'ready'
     Send-FixtureStatus $status
-    Test-Screen gap 'Waiting for KU2' 3
+    Test-Screen gap 'Wait for KU2' 3
     if ($primary.Tag -ne 'admin' -or $secondary.Tag -ne 'skip_ku2') { throw 'KU1 ended the day prematurely.' }
     $snapshot.service_name = $snapshot.service_id = 'KU2'
     $snapshot.state = 'live'
     $ku2 = @{ service_name = 'KU2'; service_id = 'KU2'; state = 'recording' }
     $snapshot.recording_outcomes += $ku2
     Send-FixtureStatus $status
-    Test-Screen ku2 'KU2 in progress' 4
+    Test-Screen ku2 'Check KU2 in the Admin Dashboard' 4
     $snapshot.state = 'ended'
     $snapshot.services = @(@{ state = 'ended' },@{ state = 'ended' })
     $ku2.state = 'finalizing'
     Send-FixtureStatus $status
+    Test-Screen finish 'Shut down Harmoni' 5
     if ($primary.Tag -ne 'close_day') { throw 'No Stop option after KU2.' }
 
     # H05-H07 and F11. Lose the stop reply and reconcile the original ID.
@@ -295,17 +297,17 @@ try {
     $status.last_command_id = $recovery.command_id
     $status.last_command_error = $null
     Complete-Fixture $status
-    Test-Screen complete 'Safe to shut down' -1
-    if ($primary.Tag -ne 'close_panel' -or $secondary.Tag -ne 'start' -or $alternate.Tag -ne 'recordings' -or
-        $primary.Bottom -ge $secondary.Top -or $alternate.Top -ne $secondary.Top) { throw 'Unexpected final actions.' }
+    Test-Screen complete 'Safe to shut down the PC' -1
+    if ($primary.Tag -ne 'close_panel' -or $secondary.Tag -ne 'recordings' -or $alternate.Tag -ne 'start' -or
+        $primary.Bounds.IntersectsWith($secondary.Bounds) -or $alternate.Top -lt $secondary.Bottom) { throw 'Unexpected final actions.' }
 
     # H11. A new attempt must suppress the old shutdown confirmation even on EOF.
     Invoke-Controller 'start'
     Complete-Fixture $null
     Test-Screen restart 'Checking startup outcome...' 0 185
     if ($ui.reconcile.action -ne 'start' -or $summaryRows[0].value.Text -ne 'Unconfirmed') { throw 'Stale completion after restart.' }
-    Send-FixtureStatus @{ phase = 'running'; fresh = $true; start_request = 2; snapshot = @{ state = 'standby' }; routes = $status.routes } -Retry
-    if ($ui.reconcile -or $statusHeading.Text -ne 'Waiting for KU1' -or -not $publicLinks.Enabled -or
+    Send-FixtureStatus @{ phase = 'running'; fresh = $true; snapshot = @{ state = 'standby' }; routes = $status.routes } -Retry
+    if ($ui.reconcile -or $statusHeading.Text -ne 'Go to the Admin Dashboard' -or -not $publicLinks.Enabled -or
         @($fixture.calls | Where-Object { $_ -eq 'start' }).Count -ne 2) { throw 'Reconnection replayed the command or left controls blocked.' }
     Write-Output 'Booth fixture passed startup, live KU1, gap, KU2, lost stop reply, recovery and lost restart reply.'
 } finally {

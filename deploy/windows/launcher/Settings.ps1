@@ -976,7 +976,7 @@ function Update-PublicSitesCheck($Window) {
     # A copy confirmation shares the same space, then yields to the live check.
     if ($result.Tag -and $result.Tag -gt [DateTime]::UtcNow) { return }
     $state = 'pending'
-    if (-not $running) { $text = 'Start Harmoni to test public links.' }
+    if (-not $running) { $text = 'Choose Start server in the Control Panel to test public links.' }
     elseif ($checking) { $state = 'checking'; $text = 'Checking Viewer, Admin and Verifier...' }
     elseif ($ui.routeVerdict -and -not $ui.routeVerdict.localOnly -and -not $ui.routeVerdict.passed) {
         $state = 'failed'

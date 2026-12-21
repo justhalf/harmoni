@@ -1,6 +1,6 @@
 # Maintainer runbook
 
-Open the [offline component fixtures](../shared/component-fixtures.html) to compare loading, reading, editing, retry and completion states in System, Day and Night appearance.
+Open `shared/component-fixtures.html` from a repository checkout to compare loading, reading, editing, retry and completion states in System, Day and Night appearance.
 
 Keep the current booth inventory and recovery credentials in the private GPBB profile. The [sanitized example](../deploy/windows/site-profile.example.json) documents the profile shape. Record the installed revision, Windows account and architecture, capture device/channel map, recording volume, FFmpeg, nginx ownership and routes, Cloudflare tunnel/DNS ownership, Access rules and rollback copy.
 
@@ -17,5 +17,17 @@ Keep the current booth inventory and recovery credentials in the private GPBB pr
 - When a recording fails, preserve the raw capture, recording metadata and service ID together. Restore the volume and permissions, then retry the matching export. Verify duration, sample rate, channels and playback. Reconcile interrupted admission and hosted handoff separately.
 - The connector token is stored for the dedicated connector identity. Replace it from the stopped panel after rotating it in Cloudflare. Two named maintainers keep access through the private handover. Domain/DNS ownership remains with the domain administrator. Reprovision DPAPI-protected AV credentials on replacement Windows profiles.
 - Signing out can interrupt hosting. Session lock and closing either UI leave the capture worker in the AV user session. The scheduled cleanup task is a fallback for orphaned dedicated services.
+
+## Windows checks
+
+- Both installed shortcuts should target **Open-Harmoni.exe** with blank arguments. If a desktop link still passes `-StartHosting`, run **Maintenance → Repair installation** after a verified stop. Check **Start server** with the browser closed and again with it open. Confirm a single launch of the configured public Admin URL per successful start.
+- **Details** shows routine checks. **Diagnostics → View recent logs** shows controller transitions. Match the ID in a WhatsApp message to the file in **Diagnostics → Open saved reports** under `%ProgramData%\GPBB Harmoni\operator\reports`. Check the Singapore timestamp, service name, failed component and corresponding route results.
+- During hosting, use **Maintenance** to check links or open Admin. To change the saved input, access, audience passphrase, recording folder or connector token, or to repair the booth, wait for a verified stop. The live Admin passphrase control keeps its own permissions.
+
+## Verify the Admin browser
+
+1. Check the Windows default browser and its HTTPS association. Try **Go to Admin Dashboard** and **Maintenance → Open public Admin Dashboard**. Compare the destination with **Public links**. If local Admin works, keep it open while checking the public route. Restoring the route should leave local Admin in front.
+2. Use a browser with Web Locks and working site storage. Open tabs A, B and C for the same Admin site in that order. Refresh A while B and C wait. A should retain control. Close A. B should proceed automatically. Close B and check C. A successor reads the latest session, so sign in again if prompted and confirm the host state before issuing a command.
+3. If a tab appears stuck, check other windows and close the unresponsive tab. After a crash, verify the successor reconnects to the original live service. A private rehearsal ends with its connection. If the browser reports limited checks, keep one tab open and verify browser permissions before relying on automatic handover.
 
 [Both Admin addresses are unavailable](troubleshooting.md) · [Release and migration](releases-and-migration.md) · [Control Panel integration](control-panel-integration.md)

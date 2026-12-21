@@ -36,6 +36,37 @@ describe('AdminApp Login', () => {
         expect(screen.getByPlaceholderText(/admin password/i)).toBeInTheDocument();
     });
 
+    it('prevents a departed owner from persisting a late refresh result', async () => {
+        const lifetime = new AbortController();
+        localStorage.setItem('admin_refresh_token', 'original');
+        let finish!: () => void;
+        const response = new Promise(resolve => {
+            finish = () => resolve({ access_token: 'stale-access', refresh_token: 'stale-refresh' });
+        });
+        const json = vi.fn(() => response);
+        mockFetch.mockResolvedValueOnce({ ok: true, json });
+        const app = render(<AdminApp lifetime={lifetime.signal} />);
+        await waitFor(() => expect(json).toHaveBeenCalled());
+        expect(mockFetch.mock.calls[0][1].signal).toBe(lifetime.signal);
+        lifetime.abort();
+        app.unmount();
+        await act(async () => { finish(); });
+        expect(localStorage.getItem('admin_refresh_token')).toBe('original');
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('waits for fresh status before displaying a promoted dashboard', async () => {
+        localStorage.setItem('admin_refresh_token', 'fixture');
+        mockFetch.mockImplementation((path: string) => {
+            if (path === '/api/admin/service-status') return new Promise(() => {});
+            return Promise.resolve({ ok: true, json: async () => ({ access_token: 'fixture' }) });
+        });
+        render(<AdminApp lifetime={new AbortController().signal} />);
+        expect(await screen.findByText('Checking the current service…')).toBeVisible();
+        expect(screen.queryByRole('button', { name: 'Start session' })).toBeNull();
+        expect(screen.queryByRole('button', { name: 'More' })).toBeNull();
+    });
+
     it('shows error on invalid password', async () => {
         mockFetch.mockResolvedValueOnce({
             ok: false,

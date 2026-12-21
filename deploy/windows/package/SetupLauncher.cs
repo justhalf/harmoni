@@ -356,7 +356,7 @@ internal static class SetupLauncher
                     step.Text = "Complete";
                     heading.Text = removing ? "GPBB Harmoni was removed" : "GPBB Harmoni is ready";
                     body.Text = removing ? "Your recordings and preferences were kept."
-                        : "Open the Control Panel to finish setting up your booth. You can also open it later from the Start menu.";
+                        : "Use \"Start Harmoni\" on the desktop or \"Harmoni Control Panel\" in the Start menu.\r\nChoose \"Start server\" in the panel when ready to host.";
                     next.Text = "&Finish";
                     break;
             }

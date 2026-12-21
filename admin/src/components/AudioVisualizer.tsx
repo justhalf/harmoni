@@ -3,6 +3,7 @@
  * Shows the first two channels when the input is multichannel.
  */
 import { useEffect, useRef, useState, type RefObject } from 'react';
+import { browserStorage } from '../browserStorage';
 
 interface VisualizerProps {
     wsEndpoint: string;
@@ -181,7 +182,7 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
                     return;
                 }
 
-                const refreshToken = localStorage.getItem('admin_refresh_token');
+                const refreshToken = browserStorage.getItem('admin_refresh_token');
                 if (authenticationRetried || !refreshToken) {
                     setMeterStatus('signIn');
                     return;

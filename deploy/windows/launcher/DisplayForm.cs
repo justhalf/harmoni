@@ -1,11 +1,255 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace Harmoni
 {
+    // Keep the native button's keyboard, focus and accessibility behaviour.
+    // Icons are strokes rather than characters in the accessible button name.
+    public sealed class ActionButton : Button
+    {
+        private bool hover, mouseDown, keyDown;
+        private object mouseAction, keyAction;
+        private string symbol = "";
+        private double scale = 1;
+
+        public string Symbol
+        {
+            get { return symbol; }
+            set { if (symbol != value) { symbol = value ?? ""; Invalidate(); } }
+        }
+        public double ScaleFactor
+        {
+            get { return scale; }
+            set { if (scale != value) { scale = value; Invalidate(); } }
+        }
+
+        public ActionButton()
+        {
+            FlatStyle = FlatStyle.Flat;
+            UseMnemonic = false;
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.ResizeRedraw, true);
+        }
+
+        // A status poll can change the command between press and release.
+        // Check its identity before allowing WinForms to raise Click.
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left) { mouseDown = true; mouseAction = Tag; }
+            base.OnMouseDown(e);
+        }
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            try { base.OnMouseUp(e); }
+            finally { if (e.Button == MouseButtons.Left) { mouseDown = false; Invalidate(); } }
+        }
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (!keyDown && (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)) {
+                keyDown = true;
+                keyAction = Tag;
+            }
+            base.OnKeyDown(e);
+        }
+        protected override void OnKeyUp(KeyEventArgs e)
+        {
+            try { base.OnKeyUp(e); }
+            finally { if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter) { keyDown = false; Invalidate(); } }
+        }
+        protected override void OnLostFocus(EventArgs e)
+        {
+            mouseDown = keyDown = false;
+            base.OnLostFocus(e);
+        }
+        protected override void OnClick(EventArgs e)
+        {
+            if (!Enabled || (mouseDown && !Equals(mouseAction, Tag)) || (keyDown && !Equals(keyAction, Tag))) return;
+            base.OnClick(e);
+        }
+        protected override void OnMouseEnter(EventArgs e) { hover = true; base.OnMouseEnter(e); Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; base.OnMouseLeave(e); Invalidate(); }
+
+        private void DrawSymbol(Graphics g, float x, float y, Color ink)
+        {
+            GraphicsState state = g.Save();
+            g.TranslateTransform(x, y);
+            g.ScaleTransform((float)scale, (float)scale);
+            using (Pen p = new Pen(ink, 1.8f)) {
+                p.StartCap = p.EndCap = LineCap.Round;
+                p.LineJoin = LineJoin.Round;
+                switch (symbol) {
+                    case "power":
+                        g.DrawArc(p, -10, -10, 20, 20, -57, 294);
+                        g.DrawLine(p, 0, -12, 0, -1);
+                        break;
+                    case "lock":
+                        g.DrawArc(p, -4, -10, 8, 10, 180, 180);
+                        g.DrawLine(p, -4, -5, -4, -2);
+                        g.DrawLine(p, 4, -5, 4, -2);
+                        g.DrawRectangle(p, -7, -2, 14, 11);
+                        g.DrawLine(p, 0, 2, 0, 5);
+                        break;
+                    case "admin":
+                        g.DrawLine(p, -9, 0, 9, 0);
+                        g.DrawLine(p, 2, -7, 9, 0);
+                        g.DrawLine(p, 2, 7, 9, 0);
+                        break;
+                    case "details-open":
+                    case "details-closed":
+                        if (symbol == "details-open") g.RotateTransform(90);
+                        g.DrawLine(p, -3, -6, 3, 0);
+                        g.DrawLine(p, -3, 6, 3, 0);
+                        break;
+                }
+            }
+            g.Restore(state);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            float s = (float)scale;
+            if (Width <= 4 * s || Height <= 4 * s) return;
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Color fill = BackColor, ink = ForeColor, border = FlatAppearance.BorderColor;
+            if (!Enabled) {
+                bool dark = Parent != null && Parent.BackColor.GetBrightness() < 0.5;
+                fill = SystemInformation.HighContrast ? SystemColors.Control :
+                    (dark ? Color.FromArgb(54,60,68) : Color.FromArgb(230,232,235));
+                ink = SystemInformation.HighContrast ? SystemColors.GrayText :
+                    (dark ? Color.FromArgb(201,209,219) : Color.FromArgb(70,83,99));
+                border = SystemInformation.HighContrast ? ink : fill;
+            }
+            g.Clear(Parent == null ? fill : Parent.BackColor);
+            float d = Math.Min(16 * s, Math.Min(Width, Height) - 2 * s);
+            float right = Width - s - d, bottom = Height - s - d;
+            using (GraphicsPath path = new GraphicsPath())
+            using (SolidBrush brush = new SolidBrush(fill))
+            using (Pen pen = new Pen(border, 1.3f * s)) {
+                path.AddArc(s, s, d, d, 180, 90);
+                path.AddArc(right, s, d, d, 270, 90);
+                path.AddArc(right, bottom, d, d, 0, 90);
+                path.AddArc(s, bottom, d, d, 90, 90);
+                path.CloseFigure();
+                g.FillPath(brush, path);
+                if (Enabled && (hover || keyDown)) {
+                    if (SystemInformation.HighContrast) pen.Width = 2 * s;
+                    else {
+                        brush.Color = Color.FromArgb((mouseDown || keyDown) ? 34 : 17, ink);
+                        g.FillPath(brush, path);
+                    }
+                }
+                g.DrawPath(pen, path);
+            }
+            const TextFormatFlags flags = TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix |
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPadding;
+            int gap = (int)Math.Round((symbol == "" ? 0 : 32) * scale);
+            int available = Math.Max(1, Width - gap - (int)Math.Round(16 * scale));
+            Size size = TextRenderer.MeasureText(g, Text, Font, new Size(available, Int32.MaxValue), flags);
+            int width = Math.Min(available, size.Width);
+            int left = (Width - width - gap) / 2;
+            if (gap > 0) {
+                bool before = symbol == "power" || symbol == "lock";
+                DrawSymbol(g, before ? left + 11*s : left + width + gap - 11*s, Height / 2f, ink);
+                if (before) left += gap;
+            }
+            TextRenderer.DrawText(g, Text, Font, new Rectangle(left, (Height - size.Height) / 2, width, size.Height), ink, flags);
+            if (Focused && ShowFocusCues) {
+                int inset = (int)Math.Round(5 * scale);
+                ControlPaint.DrawFocusRectangle(g, Rectangle.Inflate(ClientRectangle, -inset, -inset), ink, fill);
+            }
+        }
+    }
+
+    public sealed class StageLabel : Label
+    {
+        private string flag;
+        private double scale = 1;
+        private int number;
+        private bool connectLeft, connectRight;
+        public string Flag
+        {
+            get { return flag; }
+            set { if (flag != value) { flag = value; Invalidate(); } }
+        }
+        public double ScaleFactor
+        {
+            get { return scale; }
+            set { if (scale != value) { scale = value; Invalidate(); } }
+        }
+        public int Number
+        {
+            get { return number; }
+            set { if (number != value) { number = value; Invalidate(); } }
+        }
+        public bool ConnectLeft
+        {
+            get { return connectLeft; }
+            set { if (connectLeft != value) { connectLeft = value; Invalidate(); } }
+        }
+        public bool ConnectRight
+        {
+            get { return connectRight; }
+            set { if (connectRight != value) { connectRight = value; Invalidate(); } }
+        }
+
+        public StageLabel()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.ResizeRedraw, true);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            bool high = SystemInformation.HighContrast, dark = BackColor.GetBrightness() < 0.5;
+            bool current = flag == "Now", done = flag == "Done";
+            bool special = flag == "Skipped" || flag == "Unrun" || flag == "Interrupted";
+            float s = (float)scale, x = Width / 2f, y = 16 * s, radius = 15 * s;
+            Color line = high ? ForeColor : (dark ? Color.FromArgb(70,87,106) : Color.FromArgb(192,201,208));
+            Color edge = high ? ForeColor : (dark ? Color.FromArgb(148,169,191) : Color.FromArgb(118,141,161));
+            Color accent = high ? SystemColors.Highlight : Color.FromArgb(242,201,100);
+            Color check = high ? ForeColor : (dark ? Color.FromArgb(149,233,200) : Color.FromArgb(0,102,79));
+            const TextFormatFlags center = TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+            float gap = radius + 5*s;
+            if (special) gap = TextRenderer.MeasureText(g, flag, Font, Size.Empty, center).Width / 2f + 5*s;
+            using (Pen pen = new Pen(line, 2*s)) {
+                if (connectLeft && x > gap) g.DrawLine(pen, 0, y, x-gap, y);
+                if (connectRight && x > gap) g.DrawLine(pen, x+gap, y, Width, y);
+            }
+            if (!special) {
+                if (current || done) {
+                    Color fill = current ? accent : (high ? BackColor :
+                        (dark ? Color.FromArgb(25,64,57) : Color.FromArgb(230,244,236)));
+                    using (SolidBrush brush = new SolidBrush(fill)) g.FillEllipse(brush, x-radius, y-radius, 2*radius, 2*radius);
+                }
+                if ((!done && !current) || high) {
+                    using (Pen pen = new Pen(edge, 1.3f*s)) g.DrawEllipse(pen, x-radius, y-radius, 2*radius, 2*radius);
+                }
+            }
+            if (done) {
+                using (Pen pen = new Pen(check, 1.9f*s)) {
+                    pen.LineJoin = LineJoin.Round;
+                    g.DrawLines(pen, new[] { new PointF(x-6*s,y), new PointF(x-2*s,y+4*s), new PointF(x+6*s,y-5*s) });
+                }
+            } else {
+                Color ink = current ? (high ? SystemColors.HighlightText : Color.FromArgb(29,49,72)) : ForeColor;
+                TextRenderer.DrawText(g, special ? flag : number.ToString(), Font, new Rectangle(0,0,Width,(int)(32*s)),
+                    ink, center | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+            }
+            int top = (int)Math.Round(39*scale), inset = (int)Math.Round(4*scale);
+            if (Height > top && Width > 2*inset) {
+                TextRenderer.DrawText(g, Text, Font, new Rectangle(inset,top,Width-2*inset,Height-top),
+                    ForeColor, center | TextFormatFlags.WordBreak);
+            }
+        }
+    }
+
     // PowerShell hosts WinForms on .NET Framework, where DeviceDpi and GDI+
     // can both stay at 96 on a 200% display. Keep geometry in logical units.
     public class DisplayForm : Form

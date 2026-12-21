@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$StartHosting)
+param()
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Common.ps1')
 Add-Type -AssemblyName System.Windows.Forms
@@ -29,15 +29,13 @@ $uiMutex = [Threading.Mutex]::new($false, "$MutexName-Panel")
 try { $ownsPanel = $uiMutex.WaitOne(0) }
 catch [Threading.AbandonedMutexException] { $ownsPanel = $true }
 if (-not $ownsPanel) {
-    try { [void](Send-ControlRequest 'focus' @{ start = [bool]$StartHosting } 1500) }
-    catch {
-        if ($StartHosting) {
-            [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'GPBB Harmoni', 'OK', 'Error')
-        }
-    } finally { $uiMutex.Dispose() }
+    try { [void](Send-ControlRequest 'focus' $null 1500) }
+    catch { [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'GPBB Harmoni', 'OK', 'Error') }
+    finally { $uiMutex.Dispose() }
     return
 }
 
+Repair-LegacyStartShortcut
 $iconPath = Join-Path $InstallRoot 'shared/brand/assets/harmoni.ico'
 $theme = Read-JsonFile (Join-Path $InstallRoot 'shared/theme.json')
 $appearancePath = Join-Path $OperatorRoot 'appearance.json'
@@ -52,6 +50,7 @@ $previousDpi = [IntPtr]::Zero
 if (-not ('Harmoni.DisplayForm' -as [type])) {
     Add-Type -Path $boothDisplayFile -ReferencedAssemblies 'System.Drawing','System.Windows.Forms'
 }
+. (Join-Path (Split-Path -Parent $boothDisplayFile) 'PanelLayout.ps1')
 $previousDpi = [Harmoni.DisplayForm]::EnableDisplayScaling()
 [void][Harmoni.DisplayForm]::SetCurrentProcessExplicitAppUserModelID('GPBB.Harmoni.ControlPanel')
 [Windows.Forms.Application]::EnableVisualStyles()
@@ -115,7 +114,6 @@ $commandItems = [Collections.Generic.List[object]]::new()
 $ui = @{
     status = @{ phase = 'checking' }
     focus = 0
-    start_request = $null
     job = $null
     queued = $null
     reconcile = $null
@@ -125,16 +123,33 @@ $ui = @{
     nextDraw = [DateTime]::MinValue
     notice = ''
     error = ''
-    firstLaunch = [bool]$StartHosting
+    detailsOpen = $false
     report = $null
 }
+$stoppedItems = [Collections.Generic.List[object]]::new()
+$card = [Windows.Forms.Panel]::new()
+$content.Controls.Add($card)
 $timeline = [Windows.Forms.Panel]::new()
 $timeline.AccessibleName = 'KU workflow'
 $timeline.AccessibleRole = 'List'
 $content.Controls.Add($timeline)
+$header = [Windows.Forms.Panel]::new()
+$timeline.Controls.Add($header)
+$brand = [Windows.Forms.PictureBox]::new()
+$brand.SizeMode = 'Zoom'
+$brand.AccessibleName = 'Harmoni'
+$brandFile = Join-Path (Split-Path -Parent $boothDisplayFile) '../../../shared/brand/assets/harmoni-lockup-night.png'
+if (Test-Path -LiteralPath $brandFile) {
+    $logo = [Drawing.Image]::FromFile($brandFile)
+    try { $brand.Image = [Drawing.Bitmap]::new($logo) } finally { $logo.Dispose() }
+}
+$serverLamp = [Windows.Forms.Label]::new()
+$serverLamp.TextAlign = 'MiddleLeft'
+$serverLamp.AccessibleRole = 'StatusBar'
 $timelineHeading = [Windows.Forms.Label]::new()
 $timelineHeading.AutoSize = $false
-$timeline.Controls.Add($timelineHeading)
+$timelineHeading.TextAlign = 'MiddleLeft'
+$header.Controls.AddRange(@($brand,$timelineHeading,$serverLamp))
 $statusHeading = [Windows.Forms.Label]::new()
 $statusHeading.AccessibleRole = 'StaticText'
 $content.Controls.Add($statusHeading)
@@ -150,78 +165,63 @@ $summary.Controls.Add($summaryStamp)
 $summaryRows = [Collections.Generic.List[object]]::new()
 foreach ($label in @($instruction, $statusHeading, $feedback, $timelineHeading)) { $label.UseMnemonic = $false }
 $content.Controls.Add($summary)
-$primary = [Windows.Forms.Button]::new()
-$secondary = [Windows.Forms.Button]::new()
-$alternate = [Windows.Forms.Button]::new()
-$publicLinks = [Windows.Forms.Button]::new()
-$openLocal = [Windows.Forms.Button]::new()
-foreach ($button in @($primary, $secondary, $alternate, $publicLinks, $openLocal)) {
+$startHint = [Windows.Forms.Label]::new()
+$skipHint = [Windows.Forms.Label]::new()
+$startHint.TextAlign = $skipHint.TextAlign = 'MiddleCenter'
+$startHint.Text = 'Admin opens when the server is ready.'
+$skipHint.Text = "Only if there$([char]0x2019)s no KU2 today."
+$content.Controls.AddRange(@($startHint,$skipHint))
+$primary = [Harmoni.ActionButton]::new()
+$secondary = [Harmoni.ActionButton]::new()
+$alternate = [Harmoni.ActionButton]::new()
+$openLocal = [Harmoni.ActionButton]::new()
+$recoveryLink = [Harmoni.ActionButton]::new()
+$detailsToggle = [Harmoni.ActionButton]::new()
+$detailsToggle.Add_Click({ $ui.detailsOpen = -not $ui.detailsOpen; Show-Status })
+$indicators = [Windows.Forms.Panel]::new()
+$content.Controls.Add($indicators)
+$indicatorList = foreach ($index in 0..2) {
+    $key = [Windows.Forms.Label]::new()
+    $value = [Windows.Forms.Label]::new()
+    $value.AccessibleRole = 'StatusBar'
+    $key.UseMnemonic = $value.UseMnemonic = $false
+    $indicators.Controls.AddRange(@($key,$value))
+    @{ key = $key; value = $value }
+}
+foreach ($button in @($primary, $secondary, $alternate, $openLocal, $recoveryLink, $detailsToggle)) {
     $button.FlatStyle = 'Flat'
-    Add-DisabledButtonStyle $button
+    $button.UseMnemonic = $false
     $content.Controls.Add($button)
 }
+$card.SendToBack()
+$publicLinks = [Windows.Forms.Button]::new()
+$publicLinks.FlatStyle = 'Flat'
+$publicLinks.FlatAppearance.BorderSize = 0
+$header.Controls.Add($publicLinks)
 $publicLinks.Text = 'Public links'
 $publicLinks.Add_Click({ Show-PublicSites })
 $stageList = [Collections.Generic.List[object]]::new()
-$arrowList = [Collections.Generic.List[object]]::new()
 for ($stageIndex = 0; $stageIndex -lt 6; $stageIndex++) {
-    $stage = [Windows.Forms.Label]::new()
-    $stage.UseMnemonic = $false
-    $stage.Add_Paint({
-        param($Sender, $Event)
-        if ($null -eq $Sender.Tag) { return }
-        $info = $Sender.Tag
-        $outline = [Drawing.Pen]::new($Sender.ForeColor, (2 * $boothScale))
-        $ring = [Drawing.Pen]::new($info.color, (1.4 * $boothScale))
-        $marker = [Drawing.SolidBrush]::new($info.color)
-        try {
-            $inset = [int][Math]::Ceiling($boothScale)
-            if ($info.flag -eq 'Now') {
-                $Event.Graphics.DrawRectangle($outline, $inset, $inset, ($Sender.Width - 2 * $inset - 1), ($Sender.Height - 2 * $inset - 1))
-            }
-            $Event.Graphics.SmoothingMode = 'AntiAlias'
-            $radius = [int](4.5 * $boothScale)
-            $circle = [Drawing.Rectangle]::new([int]($Sender.Width / 2 - $radius), [int](7 * $boothScale), (2 * $radius), (2 * $radius))
-            if ($info.flag -in @('Now','Done','Interrupted')) { $Event.Graphics.FillEllipse($marker, $circle) }
-            if ($info.flag -eq 'Now') { $Event.Graphics.DrawEllipse($outline, $circle) }
-            else { $Event.Graphics.DrawEllipse($ring, $circle) }
-            $rect = [Drawing.Rectangle]::new(0, [int](17 * $boothScale), $Sender.Width, [int](19 * $boothScale))
-            [Windows.Forms.TextRenderer]::DrawText($Event.Graphics, $info.flag, $stageStatusFont, $rect,
-                $info.text, [Windows.Forms.TextFormatFlags]'HorizontalCenter, VerticalCenter, SingleLine, NoPadding')
-        } finally { $outline.Dispose(); $marker.Dispose(); $ring.Dispose() }
-    })
-    $stage.TextAlign = 'MiddleCenter'
+    $stage = [Harmoni.StageLabel]::new()
+    $stage.Number = $stageIndex + 1
     $stage.AccessibleRole = 'ListItem'
     $timeline.Controls.Add($stage)
     $stageList.Add($stage)
-    if ($stageIndex -lt 5) {
-        $arrow = [Windows.Forms.Label]::new()
-        $arrow.TextAlign = 'MiddleCenter'
-        $arrow.AccessibleRole = 'None'
-        $arrow.Add_Paint({
-            param($Sender, $Event)
-            $pen = [Drawing.Pen]::new($Sender.ForeColor, 2)
-            try {
-                $g = $Event.Graphics
-                $g.TranslateTransform(($Sender.Width / 2), ($Sender.Height / 2))
-                $g.ScaleTransform($boothScale, $boothScale)
-                $g.SmoothingMode = 'AntiAlias'
-                if ($Sender.Width -gt $Sender.Height) { $g.RotateTransform(90) }
-                $g.DrawLine($pen, -9, 0, 9, 0)
-                $g.DrawLine($pen, 3, -6, 9, 0)
-                $g.DrawLine($pen, 3, 6, 9, 0)
-            } finally { $pen.Dispose() }
-        })
-        $timeline.Controls.Add($arrow)
-        $arrowList.Add($arrow)
-    }
 }
 
 function Set-PanelDisplay {
     $script:boothScale = $form.LayoutScale
     $form.Font = $form.Typeface('Segoe UI', 12)
     $menu.Font = $form.Typeface('Segoe UI', 10)
-    $timelineHeading.Font = $form.Typeface('Segoe UI Semibold', 15)
+    $timelineHeading.Font = $form.Typeface('Segoe UI Semibold', 14)
+    $serverLamp.Font = $form.Typeface('Segoe UI Semibold', 13)
+    $detailsToggle.Font = $form.Typeface('Segoe UI Semibold', 13)
+    $startHint.Font = $form.Typeface('Segoe UI', 14)
+    $skipHint.Font = $form.Typeface('Segoe UI', 12)
+    foreach ($item in $indicatorList) {
+        $item.key.Font = $form.Typeface('Segoe UI', 11)
+        $item.value.Font = $form.Typeface('Segoe UI Semibold', 13)
+    }
     $script:compactStatusFont = $form.Typeface('Segoe UI Semibold', 26)
     $script:wideStatusFont = $form.Typeface('Segoe UI Semibold', 32)
     $instruction.Font = $form.Typeface('Segoe UI', 17)
@@ -234,7 +234,8 @@ function Set-PanelDisplay {
     $script:stageStatusFont = $form.Typeface('Segoe UI', 9)
     foreach ($button in @($primary, $secondary, $alternate, $openLocal)) { $button.Font = $form.Typeface('Segoe UI Semibold', 16) }
     $publicLinks.Font = $form.Typeface('Segoe UI Semibold', 12)
-    foreach ($stage in $stageList) { $stage.Font = $form.Typeface('Segoe UI Semibold', 11) }
+    foreach ($stage in $stageList) { $stage.ScaleFactor = $boothScale }
+    foreach ($item in $primary,$secondary,$alternate,$openLocal,$recoveryLink,$detailsToggle) { $item.ScaleFactor = $boothScale }
     foreach ($row in $summaryRows) {
         $row.value.Font = $resultFont
         $row.dot.Font = $form.Typeface('Segoe UI Symbol', 10)
@@ -246,6 +247,8 @@ $form.Add_LayoutScaleChanged({ Set-PanelDisplay; Show-Status })
 function Get-Palette {
     if ([Windows.Forms.SystemInformation]::HighContrast) {
         return @{
+            masthead = [Drawing.SystemColors]::Window
+            'on-masthead' = [Drawing.SystemColors]::WindowText
             canvas = [Drawing.SystemColors]::Window
             surface = [Drawing.SystemColors]::Window
             field = [Drawing.SystemColors]::Window
@@ -274,10 +277,15 @@ function Get-Palette {
 }
 
 function Open-Admin([switch]$Local) {
-    if ($Local) {
-        Start-Process "http://127.0.0.1:$($site.hosts.admin.local_port)/"
-    } else {
-        Start-Process "https://$($site.hosts.admin.hostname)/"
+    try {
+        if ($Local) {
+            Start-Process "http://127.0.0.1:$($site.hosts.admin.local_port)/"
+        } else {
+            Start-Process "https://$($site.hosts.admin.hostname)/"
+        }
+    } catch {
+        $ui.error = 'Windows could not open the default browser. Copy the Admin address from Public links.'
+        Show-Status
     }
 }
 # A status probe never owns the user's action slot. Keep the confirmed
@@ -296,6 +304,7 @@ function Get-ProgressText([string]$Action) {
         'routes' { 'Checking site routes...' }
         'retry_connector' { 'Retrying public connector...' }
         'skip_ku2' { 'Checking the KU1 finish request...' }
+        'cancel_start' { 'Stopping the server before the first service...' }
         'close_day' { 'Stopping Harmoni...' }
         'emergency_end' { 'Ending the service and saving audio...' }
         'drain' { if ($ui.status.snapshot.local_safe) { 'Continuing shutdown...' } else { 'Retrying recording export...' } }
@@ -517,8 +526,8 @@ function Get-CommandPayload {
 function Set-StopButtonStyle($Button, $Palette) {
     if ([Windows.Forms.SystemInformation]::HighContrast) { return }
     $fill, $ink, $border = if ($Palette.canvas.GetBrightness() -lt 0.5) {
-        '#482E33', '#F5BBB5', '#B37C7B'
-    } else { '#F2DEDB', '#803634', '#AF716C' }
+        '#582F38', '#FFC7C9', '#D98289'
+    } else { '#FFE0E0', '#842631', '#BA6065' }
     $Button.FlatStyle = 'Flat'
     $Button.BackColor = [Drawing.ColorTranslator]::FromHtml($fill)
     $Button.ForeColor = [Drawing.ColorTranslator]::FromHtml($ink)
@@ -555,9 +564,11 @@ function Confirm-Action([string]$Action) {
         return
     }
     $payload = Get-CommandPayload
-    $confirmation = New-BoothDialog 'Confirm Harmoni action' 265
+    $confirmation = New-BoothDialog 'Confirm Harmoni action' 285
+    $confirmation.BackColor = (Get-Palette).surface
+    $confirmation.ForeColor = (Get-Palette).text
     $body = [Windows.Forms.Label]::new()
-    Set-BoothBounds $body 22 25 550 93
+    Set-BoothBounds $body 22 25 560 110
     $continue = 'Cancel'
     switch ($Action) {
         'retry_export' {
@@ -568,9 +579,16 @@ function Confirm-Action([string]$Action) {
             $body.Text = "Retry export of the saved raw audio for $($target.service_name)? Hosting stays online. Any live service continues."
             $apply = "Retry $($target.service_name) export"
         }
+        'cancel_start' {
+            $continue = 'Keep hosting'
+            $confirmation.Text = if ($site.workflow -eq 'custom') { 'Shut down Harmoni before the service?' } else { 'Shut down Harmoni before KU1?' }
+            $body.Text = 'No service has started. Harmoni will close all three websites and return to step 1. The Control Panel will stay open.'
+            $apply = 'Shut down Harmoni'
+        }
         'skip_ku2' {
             $continue = 'Keep hosting'
-            $body.Text = 'KU1 is ended. Skip KU2 and finish this service day?'
+            $confirmation.Text = 'Skip KU2 and shut down Harmoni?'
+            $body.Text = 'Only continue if KU1 was the last service today. Harmoni will close all three websites and check the KU1 recording. Keep the PC on.'
             $apply = 'Skip KU2 and finish'
         }
         'emergency_end' {
@@ -586,21 +604,34 @@ function Confirm-Action([string]$Action) {
                 $apply = 'Continue recovery'
             }
         }
-        default {
-            $body.Text = 'Finish this run, save recordings and close public hosting?'
-            $apply = 'Stop Harmoni'
+        'close_day' {
+            $confirmation.Text = 'Shut down Harmoni?'
+            $continue = 'Keep hosting'
+            $body.Text = 'Harmoni will close all three websites and check the recordings. Keep the PC on until the Control Panel confirms it is safe.'
+            $apply = 'Shut down Harmoni'
         }
+        default { $confirmation.Dispose(); return }
     }
     $confirmation.Controls.Add($body)
-    $cancel = Add-SetupButton $confirmation $continue 22 130 155
-    $submit = Add-SetupButton $confirmation $apply 190 130 370
-    if ($Action -eq 'close_day') { Set-StopButtonStyle $submit (Get-Palette) }
+    $cancel = Add-SetupButton $confirmation $continue 22 143 175
+    $submit = Add-SetupButton $confirmation $apply 209 143 370
+    $cancel.BackColor = $submit.BackColor = $confirmation.BackColor
+    if ($Action -in 'cancel_start','skip_ku2','close_day','emergency_end') { Set-StopButtonStyle $submit (Get-Palette) }
     $confirmation.CancelButton = $cancel
     $cancel.Add_Click({ $confirmation.Close() })
     $submit.Add_Click({ $confirmation.DialogResult = 'OK' })
     $result = $confirmation.ShowDialog($form)
     $confirmation.Dispose()
-    if ($result -eq 'OK') { Invoke-Controller $Action $payload }
+    if ($result -ne 'OK') { return }
+    # The poll timer keeps running during a modal confirmation. Never rebase
+    # an old choice onto a newer service, even if its label is the same.
+    $latest = $ui.status.snapshot
+    if (-not $ui.status.fresh -or $latest.run_id -cne $payload.run_id -or
+        $latest.sequence -ne $payload.expected_sequence -or $latest.service_id -cne $state.service_id) {
+        $ui.error = 'Service status changed. Check the current step and try again.'
+        return
+    }
+    Invoke-Controller $Action $payload
 }
 
 function Show-ComponentStatus {
@@ -871,31 +902,35 @@ function Open-Guide([string]$Name) {
     if (Test-Path -LiteralPath $path) { Start-Process -FilePath $path }
     else { [void][Windows.Forms.MessageBox]::Show('The installed guide is missing. Repair Harmoni to restore Help.') }
 }
-function Add-MenuAction($Parent, [string]$Name, [scriptblock]$Handler, [switch]$Exclusive) {
+function Add-MenuAction($Parent, [string]$Name, [scriptblock]$Handler, [switch]$Exclusive, [switch]$StoppedOnly) {
     $item = $Parent.DropDownItems.Add($Name)
-    $item.Add_Click($Handler)
-    if ($Exclusive) { $commandItems.Add($item) }
+    if ($StoppedOnly) {
+        $item.Tag = $Handler
+        $item.Add_Click({
+            param($Sender, $Event)
+            if (Test-MaintenanceReady) { & $Sender.Tag }
+            else { $ui.notice = 'Stop Harmoni before changing this setting.'; Show-Status }
+        })
+        $stoppedItems.Add($item)
+    } else { $item.Add_Click($Handler) }
+    if ($Exclusive -or $StoppedOnly) { $commandItems.Add($item) }
 }
 $maintenance = $menu.Items.Add('Maintenance')
-Add-MenuAction $maintenance 'Booth setup' {
-    if ($ui.status.phase -in @('stopped','complete')) { Show-BoothSetup; $ui.setup = $null; Show-Status }
-    else { [void][Windows.Forms.MessageBox]::Show('Stop Harmoni before opening booth setup.') }
-} -Exclusive
-Add-MenuAction $maintenance 'Set access' { Show-BoothSettings; $ui.setup = $null; Show-Status } -Exclusive
-Add-MenuAction $maintenance 'Recording folder' { Show-BoothSettings -RecordingFolder; $ui.setup = $null; Show-Status } -Exclusive
-Add-MenuAction $maintenance 'Audience passphrase' { Show-BoothSettings -Audience; $ui.setup = $null; Show-Status } -Exclusive
-Add-MenuAction $maintenance 'Configure audio input' { Show-AudioSetup; $ui.setup = $null; Show-Status } -Exclusive
-$tunnelMenu = $maintenance.DropDownItems.Add('Configure tunnel')
-$tunnelMenu.Add_Click({ Show-ConnectorSetup; $ui.setup = $null; Show-Status })
-$commandItems.Add($tunnelMenu)
+$maintenanceReason = [Windows.Forms.ToolStripLabel]::new('Locked - stop Harmoni before changing these settings.')
+$maintenanceReason.AccessibleName = $maintenanceReason.Text
+[void]$maintenance.DropDownItems.Add($maintenanceReason)
+Add-MenuAction $maintenance 'Booth setup' { Show-BoothSetup; $ui.setup = $null; Show-Status } -StoppedOnly
+Add-MenuAction $maintenance 'Set access' { Show-BoothSettings; $ui.setup = $null; Show-Status } -StoppedOnly
+Add-MenuAction $maintenance 'Recording folder' { Show-BoothSettings -RecordingFolder; $ui.setup = $null; Show-Status } -StoppedOnly
+Add-MenuAction $maintenance 'Audience passphrase' { Show-BoothSettings -Audience; $ui.setup = $null; Show-Status } -StoppedOnly
+Add-MenuAction $maintenance 'Configure audio input' { Show-AudioSetup; $ui.setup = $null; Show-Status } -StoppedOnly
+Add-MenuAction $maintenance 'Configure tunnel' { Show-ConnectorSetup; $ui.setup = $null; Show-Status } -StoppedOnly
+$tunnelMenu = $stoppedItems[$stoppedItems.Count - 1]
 Add-MenuAction $maintenance 'Repair installation' {
-    if ($ui.status.phase -notin @('stopped', 'complete')) {
-        [void][Windows.Forms.MessageBox]::Show('Stop Harmoni before repairing the installation.')
-        return
-    }
     $installedSetup = Join-Path $InstallRoot 'deploy/windows/installer/Install-Harmoni.ps1'
     Start-Process -FilePath $PowerShellPath -ArgumentList ('-NoProfile -STA -ExecutionPolicy RemoteSigned -File "{0}" -InstallAction Repair' -f $installedSetup)
-} -Exclusive
+} -StoppedOnly
+[void]$maintenance.DropDownItems.Add([Windows.Forms.ToolStripSeparator]::new())
 Add-MenuAction $maintenance 'Test locally' { Invoke-Controller 'local_routes' } -Exclusive
 Add-MenuAction $maintenance 'Public links and tunnel settings' { Show-PublicSites }
 Add-MenuAction $maintenance 'Retry public connector' { Invoke-Controller 'retry_connector' } -Exclusive
@@ -1020,17 +1055,12 @@ function Set-Timeline($Stages, $Workflow, $Current, $ServicePosition, $Palette, 
     $snapshot = $ui.status.snapshot
     $phase = $ui.status.phase
     $performed = @($snapshot.services | Where-Object { $_.state -in @('live', 'ending', 'ended', 'interrupted') }).Count
-    $finishing = $ui.transition -and $ui.transition.action -ne 'start'
+    $finishing = $ui.transition -and $ui.transition.action -notin 'start','cancel_start'
     $complete = $phase -eq 'complete' -and -not $ui.transition
-    $title = if ($complete) { "$Workflow - Run complete" } else { "$Workflow - Step $($Current + 1) of $($Stages.Count)" }
-    $titleHeight = Set-PanelLabel $timelineHeading $title 0 0 $Width
-    $arrowWidth = 27
-    $cardWidth = if ($Narrow) { $Width } else { [int][Math]::Floor(($Width - $arrowWidth * ($Stages.Count - 1)) / $Stages.Count) }
-    $compact = $Narrow -and $ui.transition
-    if ($compact) {
-        $columns = [int]($Stages.Count / 2)
-        $cardWidth = [int][Math]::Floor(($Width - 6 * ($columns - 1)) / $columns)
-    }
+    $title = if ($complete) { "$Workflow   /   Run complete" } else { "$Workflow   /   Step $($Current + 1) of $($Stages.Count)" }
+    $top = Set-PanelHeader $title $phase $Palette $Width
+    $columns = if ($Narrow) { [int]($Stages.Count / 2) } else { $Stages.Count }
+    $cardWidth = [int][Math]::Floor($Width / $columns)
     $cardHeight = 0
     for ($i = 0; $i -lt $stageList.Count; $i++) {
         $stage = $stageList[$i]
@@ -1047,50 +1077,27 @@ function Set-Timeline($Stages, $Workflow, $Current, $ServicePosition, $Palette, 
         }
         $stage.Text = $Stages[$i]
         $stage.AccessibleName = "$($i + 1) of $($Stages.Count), $($Stages[$i]), $flag"
-        $stage.ForeColor = if ($i -eq $Current) { $Palette.link } else { $Palette.text }
-        $stage.BackColor = if ($i -eq $Current) { $Palette.field } else { $Palette.surface }
-        $subtle = switch ($flag) {
-            'Done' { $Palette.live }
-            'Now' { $Palette.link }
-            'Interrupted' { $Palette.fault }
-            default { $Palette.secondary }
-        }
-        if ($stage.Tag.flag -ne $flag -or $stage.Tag.text -ne $subtle) {
-            $stage.Tag = @{ flag = $flag; text = $subtle; color = if ($flag -eq 'Now') { $Palette.gold } else { $subtle } }
-            $stage.Invalidate()
-        }
-        $stage.Padding = [Windows.Forms.Padding]::new((4 * $boothScale), (35 * $boothScale), (4 * $boothScale), (6 * $boothScale))
+        $stage.Font = $form.Typeface($(if ($i -eq $Current) { 'Segoe UI Semibold' } else { 'Segoe UI' }), 11)
+        $stage.ForeColor = if ($i -eq $Current) { $Palette.text } else { $Palette.secondary }
+        $stage.BackColor = $timeline.BackColor
+        $stage.ConnectLeft = ($i % $columns) -ne 0
+        $stage.ConnectRight = ($i % $columns) -ne ($columns - 1)
+        $stage.Flag = $flag
+        $stage.Tag = @{ flag = $flag }
         $measured = Measure-PanelText $stage.Text $stage.Font ($cardWidth - 10)
         $cardHeight = [Math]::Max($cardHeight, [int]($measured + 43))
     }
-    $top = $titleHeight + 6
     for ($i = 0; $i -lt $Stages.Count; $i++) {
-        $stage = $stageList[$i]
-        if ($compact) {
-            $left = ($cardWidth + 6) * ($i % $columns)
-            Set-BoothBounds $stage $left ($top + ($cardHeight + 6) * [Math]::Floor($i / $columns)) $cardWidth $cardHeight
-        } elseif ($Narrow) { Set-BoothBounds $stage 0 ($top + ($cardHeight + $arrowWidth) * $i) $cardWidth $cardHeight }
-        else { Set-BoothBounds $stage ($i * ($cardWidth + $arrowWidth)) $top $cardWidth $cardHeight }
+        $left = $cardWidth * ($i % $columns)
+        $rowY = $top + ($cardHeight + 6) * [Math]::Floor($i / $columns)
+        Set-BoothBounds $stageList[$i] $left $rowY $cardWidth $cardHeight
     }
-    for ($i = 0; $i -lt $arrowList.Count; $i++) {
-        $arrow = $arrowList[$i]
-        $arrow.Visible = -not $compact -and $i -lt ($Stages.Count - 1)
-        $arrow.ForeColor = $Palette.link
-        if ($Narrow) { Set-BoothBounds $arrow 0 ($top + $cardHeight + ($cardHeight + $arrowWidth) * $i) $Width $arrowWidth }
-        else { Set-BoothBounds $arrow ($cardWidth + $i * ($cardWidth + $arrowWidth)) $top $arrowWidth $cardHeight }
-    }
-    $timelineHeading.ForeColor = $Palette.text
-    $height = $top + $cardHeight + 3
-    if ($compact) { $height += $cardHeight + 6 }
-    elseif ($Narrow) { $height += ($cardHeight + $arrowWidth) * ($Stages.Count - 1) }
-    return $height
+    return [int]($rowY + $cardHeight + 3)
 }
-
 
 function Get-HostTransition($Busy) {
     if ($Busy -eq 'reconcile') { $Busy = $ui.reconcile.action }
-    if ($Busy -in @('start','close_day','skip_ku2','emergency_end','drain')) { return $Busy }
-    if ($ui.status.phase -eq 'checking' -and $ui.firstLaunch) { return 'start' }
+    if ($Busy -in @('start','cancel_start','close_day','skip_ku2','emergency_end','drain')) { return $Busy }
 }
 
 function Get-StepDelay([string]$Step) {
@@ -1201,19 +1208,19 @@ function Show-HostProgress($Action, $Palette, $Stages, $Workflow, $ServicePositi
         elseif ($unconfirmed) { 'Waiting for confirmation from the controller.' }
         elseif ($slow) { 'This step is taking longer than usual.' }
 
-    foreach ($item in $commandItems) { $item.Enabled = $false }
+    Set-MaintenanceState -Busy
     foreach ($control in $primary,$secondary,$alternate,$openLocal,$publicLinks) {
         $control.Visible = $false
         $control.Enabled = $false
     }
-    foreach ($control in $statusHeading,$instruction,$feedback,$routeFeedback) { $control.Visible = $false }
+    foreach ($control in $card,$startHint,$skipHint,$detailsToggle,$indicators,$recoveryLink,$statusHeading,$instruction,$feedback,$routeFeedback) { $control.Visible = $false }
     $viewport.BackColor = $operation.BackColor = $Palette.canvas
     $viewport.ForeColor = $operation.ForeColor = $Palette.text
     $operationTitle.ForeColor = $Palette.link
     $operationTime.ForeColor = $Palette.secondary
 
     $width = [Math]::Max(200, [int][Math]::Floor($viewport.ClientSize.Width / $boothScale) - 32)
-    $current = if ($starting) { 0 } else { $Stages.Count - 1 }
+    $current = if ($starting) { 0 } elseif ($Action -eq 'cancel_start') { 1 } else { $Stages.Count - 1 }
     $timelineHeight = Set-Timeline $Stages $Workflow $current $ServicePosition $Palette ($width -le 680) $width
     Set-BoothBounds $timeline 16 12 $width $timelineHeight
     $top = $timelineHeight + 32
@@ -1259,9 +1266,9 @@ function Update-PanelLayout {
     $busy = Get-PanelAction
     $name = if ($state.service_name) { $state.service_name } else { 'Service' }
     $workflow = if ($site.workflow -eq 'custom') { $site.custom_service } else { 'KU workflow' }
-    $stages = @('Start host', 'Waiting for KU1', 'KU1', 'Waiting for KU2', 'KU2', 'Finish')
+    $stages = @('Start server', 'Before KU1', 'KU1', 'Before KU2', 'KU2', 'Finish')
     if ($state.service_name -and $state.service_name -notin @('KU1', 'KU2')) { $workflow = $state.service_name }
-    if ($workflow -ne 'KU workflow') { $stages = @('Start host', 'Audio input', $workflow, 'Finish') }
+    if ($workflow -ne 'KU workflow') { $stages = @('Start server', 'Audio input', $workflow, 'Finish') }
     $servicePosition = if ($name -eq 'KU2' -and $stages.Count -eq 6) { 4 } else { 2 }
     $action = Get-HostTransition $busy
     if ($action) {
@@ -1275,42 +1282,46 @@ function Update-PanelLayout {
     $operation.Visible = $false
     $ui.drawnStep = $ui.job.progress.step
     $current = 0
-    $head = 'Harmoni is stopped'
-    $next = 'Start Harmoni when the booth is ready for the service.'
-    $main = 'Start Harmoni'
+    $head = 'Turn on the Harmoni server'
+    $next = 'This starts the Viewer, Admin and Verifier sites. Start live captions separately in Admin.'
+    $main = 'Start server'
     $mainAction = 'start'
     $second = ''
     $secondAction = ''
     $third = ''
     $thirdAction = ''
+    $protected = $state.state -in @('starting','live','reconnecting','ending')
     if ($phase -eq 'checking') { $head = 'Connecting to Harmoni...'; $next = ''; $main = '' }
     if ($phase -eq 'running') {
-        $head = if ($stages.Count -eq 6) { $stages[1] } else { 'Check audio input' }
-        $next = 'Open Admin and ask someone to speak. Check the audio level before starting captions.'
-        $main = 'Open public Admin Dashboard'; $mainAction = 'admin'
-        $second = 'Stop Harmoni'; $secondAction = 'close_day'
+        $head = 'Go to the Admin Dashboard'
+        $next = 'Check the audio input and audience passphrase before starting captions.'
+        $main = 'Go to Admin Dashboard'; $mainAction = 'admin'
+        $second = 'Shut down Harmoni...'; $secondAction = 'cancel_start'
         $current = 1
-        if ($state.state -in @('starting', 'live', 'reconnecting', 'ending')) {
+        if ($protected) {
             $current = $servicePosition
-            $head = "$name in progress"
-            $next = 'Monitor captions and the input in Admin. End this service there when it finishes.'
-            if (-not $ui.status.fresh) { $next = 'Last confirmed live. Wait for fresh local status before taking action.' }
+            $head = "Check $name in the Admin Dashboard"
+            $next = "Monitor audio and live captions. When $name ends, choose End session in Admin."
+            $second = "Shutdown locked during $name"; $secondAction = 'locked'
         } elseif ($state.state -eq 'ended') {
             $current = $stages.Count - 1
-            $head = "$name ended"
-            $next = 'Stop Harmoni to finish the day and check recording and archive results.'
-            $main = 'Stop Harmoni'; $mainAction = 'close_day'
-            $second = 'Open public Admin Dashboard'; $secondAction = 'admin'
+            $head = 'Shut down Harmoni'
+            $next = 'Keep this PC on while Harmoni checks the recordings and closes all three sites.'
+            $main = 'Shut down Harmoni...'; $mainAction = 'close_day'
+            $second = 'Go to Admin Dashboard'; $secondAction = 'admin'
             if ($name -eq 'KU1' -and $stages.Count -eq 6 -and -not $state.service_day.closed_at) {
                 $current = 3
-                $head = $stages[3]
-                $next = 'KU1 has ended. Start KU2 in Admin when it begins, or finish here if KU1 was the only service today.'
-                $main = 'Open public Admin Dashboard'; $mainAction = 'admin'
-                $second = 'Finish after KU1'; $secondAction = 'skip_ku2'
+                $head = 'Wait for KU2'
+                $next = 'Check the audio in Admin. Choose Start session only when KU2 begins.'
+                $main = 'Go to Admin Dashboard'; $mainAction = 'admin'
+                $second = 'Shut down Harmoni...'; $secondAction = 'skip_ku2'
             }
         } elseif ($state.state -eq 'interrupted') {
             $head = "$name was interrupted"
             $next = 'Check its recording and reconcile the service day with a maintainer.'
+            $secondAction = 'close_day'
+        } elseif ($state.state -ne 'standby' -or $state.service_id) {
+            $second = 'Shutdown locked - check status'; $secondAction = 'locked'
         }
         if ($ui.status.error) {
             $third = 'Retry public connector'; $thirdAction = 'retry_connector'
@@ -1331,14 +1342,14 @@ function Update-PanelLayout {
     }
     if ($phase -eq 'complete') {
         $current = $stages.Count
-        $head = 'Safe to shut down'
+        $head = 'Safe to shut down the PC'
         $next = 'Harmoni has stopped. Check the recordings and archive status before leaving.'
         if ($ui.status.completed_command -eq 'emergency_end') {
             $next = "$name was interrupted and its recording was checked. Reconcile the service day separately."
         }
         $main = 'Close Harmoni Control Panel'; $mainAction = 'close_panel'
-        $second = 'Start Harmoni again'; $secondAction = 'start'
-        $third = 'Open Recordings folder'; $thirdAction = 'recordings'
+        $second = 'Open Recordings folder'; $secondAction = 'recordings'
+        $third = 'Start server for a new run'; $thirdAction = 'start'
     }
     $outcomes = @($state.recording_outcomes | Where-Object { $_.service_id })
     $failed = $outcomes | Where-Object { $_.problem -in @('missing','incomplete') -or $_.state -eq 'failed' } | Select-Object -First 1
@@ -1389,10 +1400,7 @@ function Update-PanelLayout {
     if ($phase -in @('stopped','complete')) {
         $setup = Get-PanelSetup
         $tunnelMenu.Text = if ($setup.tunnel) { 'Replace Cloudflare tunnel token' } else { 'Configure tunnel' }
-        if ($setup.complete -and $phase -eq 'stopped') {
-            $head = 'Harmoni setup complete!'
-            $next = 'Hosting connects the tunnel and checks the public sites.'
-        } elseif ($phase -eq 'stopped') {
+        if ($phase -eq 'stopped' -and (-not $setup.complete -or -not $setup.canStart)) {
             $head = 'Continue setting up this PC'
             $next = 'Hosting is stopped. Resume the remaining checks here or return from the Start menu.'
             $main = 'Continue setup'; $mainAction = 'setup'
@@ -1410,18 +1418,39 @@ function Update-PanelLayout {
     }
     $availableWidth = [Math]::Max(200, [int][Math]::Floor($viewport.ClientSize.Width / $boothScale) - 32)
     $narrow = $availableWidth -le 680
-    $sideBySide = $availableWidth -ge 870
     $timelineHeight = Set-Timeline $stages $workflow $current $servicePosition $palette $narrow $availableWidth
-    $statusY = if ($narrow) { 15 } else { $timelineHeight + 32 }
-    $controlWidth = if ($sideBySide) { [int]($availableWidth * 0.57) } else { $availableWidth }
+    Set-BoothBounds $timeline 16 0 $availableWidth $timelineHeight
+    $inset = if ($narrow) { 12 } else { 26 }
+    $controlWidth = $availableWidth - 2 * $inset
+    $controlX = 16 + $inset
+    $cardTop = $timelineHeight + 12
+    $statusY = $cardTop + $inset
+    $card.Visible = $true
+    $card.BackColor = $palette.field
+    foreach ($label in $statusHeading,$instruction,$startHint,$skipHint,$feedback,$routeFeedback) {
+        $label.BackColor = $palette.field
+        $label.ForeColor = $palette.secondary
+    }
+    $statusHeading.ForeColor = $palette.text
     $statusHeading.Font = if ($narrow) { $compactStatusFont } else { $wideStatusFont }
     $actionY = $statusY
-    $actionY += Set-PanelLabel $statusHeading $head 16 $actionY $controlWidth
+    $actionY += Set-PanelLabel $statusHeading $head $controlX $actionY $controlWidth
     $actionY += 8
-    $actionY += Set-PanelLabel $instruction $next 16 $actionY $controlWidth
+    $instructionHeight = Set-PanelLabel $instruction $next $controlX $actionY $controlWidth
+    $actionY += [Math]::Max(68, $instructionHeight)
     $actionY += 10
 
+    $routeFailures = @()
+    if ($phase -eq 'running') {
+        foreach ($role in 'Viewer','Admin','Verifier') {
+            $route = $ui.status.routes.$role
+            if ($route.public -and $route.public -notin 'ready','not probed') {
+                $routeFailures += "$role ($($route.public))"
+            }
+        }
+    }
     $messages = @()
+    if ($routeFailures) { $messages += 'Check public access for ' + ($routeFailures -join ', ') + '.' }
     if ($fault) { $messages += $fault }
     if ($ui.error) { $messages += $ui.error }
     elseif ($phase -eq 'recovery' -and $ui.status.last_command_error) { $messages += $ui.status.last_command_error }
@@ -1429,8 +1458,11 @@ function Update-PanelLayout {
     $feedback.ForeColor = if ($messages.Count) { $palette.fault } else { $palette.secondary }
     if ($messages.Count) { $messages[0] = [string][char]0x2717 + ' ' + $messages[0] }
     if ($ui.notice) { $messages += $ui.notice }
-    if ($phase -eq 'running' -and -not $ui.status.fresh) { $messages += 'Status unavailable. Showing the last confirmed result.' }
-    $actionY += Set-PanelLabel $feedback ($messages -join [Environment]::NewLine) 16 $actionY $controlWidth
+    if ($phase -eq 'running' -and -not $ui.status.fresh) {
+        $stamp = if ($ui.statusAt) { ' at ' + $ui.statusAt.ToOffset([TimeSpan]::FromHours(8)).ToString('HH:mm:ss') + ' SGT' } else { '' }
+        $messages += "Checking status. Last confirmed step$stamp. Shutdown is locked until we reconnect."
+    }
+    $actionY += Set-PanelLabel $feedback ($messages -join [Environment]::NewLine) $controlX $actionY $controlWidth
     if ($messages.Count) { $actionY += 10 }
     $dark = $palette.canvas.GetBrightness() -lt 0.5
     if ($phase -eq 'checking' -and -not $busy) {
@@ -1449,40 +1481,12 @@ function Update-PanelLayout {
         $routeFeedback.Text = ''
         $routeFeedback.AccessibleName = ''
     }
-    $actionY += Set-PanelLabel $routeFeedback $routeFeedback.Text 16 $actionY $controlWidth
+    $actionY += Set-PanelLabel $routeFeedback $routeFeedback.Text $controlX $actionY $controlWidth
     if ($routeFeedback.Text) { $actionY += 10 }
-    $localCaption = if ($phase -eq 'running' -and $ui.status.routes.admin.public -ne 'ready' -and $ui.status.routes.admin.local -eq 'ready') { 'Open local Admin Dashboard' }
-    $paired = $phase -eq 'complete'
-    $buttonPoints = if ($paired) { 13 } else { 16 }
-    $secondary.Font = $alternate.Font = $form.Typeface('Segoe UI Semibold', $buttonPoints)
-    if ($paired) {
-        $cellWidth = [int][Math]::Floor(($controlWidth - 8) / 2)
-        $leftHeight = Measure-PanelText $second $secondary.Font ($cellWidth - 20)
-        $rightHeight = Measure-PanelText $third $alternate.Font ($cellWidth - 20)
-        $rowHeight = [Math]::Max(55, [int][Math]::Max($leftHeight, $rightHeight) + 18)
-    }
-    foreach ($entry in @(@($primary, $main, $mainAction), @($openLocal, $localCaption, 'local'),
-                         @($secondary, $second, $secondAction), @($alternate, $third, $thirdAction))) {
-        $button, $caption, $action = $entry
-        $button.Visible = [bool]$caption
-        $button.Text = $caption
-        $button.Tag = $action
-        $button.Enabled = (-not $busy -or $action -in @('admin','local','report','details','guide','recordings'))
-        if ($paired -and $button -eq $secondary) {
-            Set-BoothBounds $button 16 $actionY $cellWidth $rowHeight
-        } elseif ($paired -and $button -eq $alternate) {
-            Set-BoothBounds $button (16 + $cellWidth + 8) $actionY ($controlWidth - $cellWidth - 8) $rowHeight
-            $actionY += $rowHeight + 9
-        } elseif ($caption) {
-            $height = [Math]::Max(55, [int](Measure-PanelText $caption $button.Font ($controlWidth - 20)) + 18)
-            Set-BoothBounds $button 16 $actionY $controlWidth $height
-            $actionY += $height + 9
-        }
-    }
-    foreach ($item in $commandItems) { $item.Enabled = -not $busy }
-    $summaryX = if ($sideBySide) { $controlWidth + 37 } else { 16 }
-    $summaryY = if ($sideBySide) { $statusY } else { $actionY + 6 }
-    $summaryWidth = if ($sideBySide) { $availableWidth - $controlWidth - 21 } else { $availableWidth }
+    $actionY = Set-PanelActions $actionY
+    Set-BoothBounds $card 16 $cardTop $availableWidth ($actionY - $cardTop)
+    Set-MaintenanceState -Busy:([bool]$busy)
+    $summaryY = Set-Indicators ($actionY + 16)
     $rows = @()
     if ($phase -eq 'stopped' -and $setup) {
         $rows = @(foreach ($row in $setup.rows) {
@@ -1509,43 +1513,26 @@ function Update-PanelLayout {
                 $rows += @{ name = 'Audio input'; result = $signal; issue = ($state.input.signal -ne 'moving') }
                 $rows += @{ name = 'Captions'; result = $state.captions.caption_state; issue = ($state.captions.caption_state -eq 'reconnecting') }
             }
-            foreach ($role in @('viewer', 'admin', 'verifier')) {
-                $display = Get-RouteDisplay $ui.status.routes.$role 'Public'
-                $label = "Public $(Format-PanelStatus $role)"
-                if ($display.check -ne 'passed') { $label += "`r`n$($display.age)" }
-                $rows += @{ name = $label; result = $display.result; check = $display.check; issue = ($display.check -ne 'passed') }
+            foreach ($scope in 'Public','Local') {
+                foreach ($role in 'Viewer','Admin','Verifier') {
+                    $display = Get-RouteDisplay $ui.status.routes.$role $scope
+                    $label = "$scope $role"
+                    if ($display.check -ne 'passed') { $label += "`r`n$($display.age)" }
+                    $rows += @{ name = $label; result = $display.result; check = $display.check; issue = ($display.check -ne 'passed') }
+                }
             }
         }
         if ($state.handoff.text) { $rows += @{ name = 'Hosted transcript'; result = $state.handoff.text; informational = $true } }
         if ($state.handoff.eligibility) { $rows += @{ name = 'Hosted reader access'; result = $state.handoff.eligibility; informational = $true } }
         if ($state.handoff.audio) { $rows += @{ name = 'Hosted verifier clips'; result = $state.handoff.audio; informational = $true } }
     }
-    $summaryHeight = Set-PanelSummary $rows $palette $summaryX $summaryY $summaryWidth
-    $publicLinks.Visible = $phase -eq 'running'
-    $publicLinks.Enabled = $phase -eq 'running'
-    if ($phase -eq 'running') {
-        Set-BoothBounds $publicLinks $summaryX ($summaryY + $summaryHeight + 9) $summaryWidth 43
-        $summaryHeight += 52
-    }
-    $timelineY = if ($narrow) { $summaryY + $summaryHeight + 17 } else { 12 }
-    Set-BoothBounds $timeline 16 $timelineY $availableWidth $timelineHeight
-    $bottom = [Math]::Max($actionY, [Math]::Max(($summaryY + $summaryHeight), ($timelineY + $timelineHeight)))
-    $content.Size = New-BoothSize ($availableWidth + 32) ($bottom + 20)
-    $viewport.BackColor = $palette.canvas
+    $summaryHeight = Set-PanelSummary $rows $palette 16 $summaryY $availableWidth
+    $showAll = $ui.detailsOpen -or ($phase -eq 'stopped' -and -not $setup.complete) -or $phase -in 'recovery','interrupted'
+    $summary.Visible = $showAll -and $rows.Count -gt 0
+    if (-not $showAll) { $summaryHeight = 0 }
+    $content.Size = New-BoothSize ($availableWidth + 32) ($summaryY + $summaryHeight + 15)
+    $viewport.BackColor = $content.BackColor = $palette.surface
     $viewport.ForeColor = $palette.text
-    foreach ($button in @($primary, $secondary, $alternate, $openLocal, $publicLinks)) {
-        if ($button.Tag -eq 'close_day' -and -not [Windows.Forms.SystemInformation]::HighContrast) {
-            Set-StopButtonStyle $button $palette
-        } elseif ($button -eq $primary) {
-            $button.BackColor = $palette.primary
-            $button.ForeColor = $palette.'on-primary'
-            $button.FlatAppearance.BorderColor = $palette.primary
-        } else {
-            $button.BackColor = $palette.surface
-            $button.ForeColor = $palette.text
-            $button.FlatAppearance.BorderColor = if ($palette.boundary) { $palette.boundary } else { $palette.text }
-        }
-    }
 }
 
 function Get-PanelSetup {
@@ -1570,11 +1557,14 @@ function Show-Status {
 }
 
 
-foreach ($button in @($primary, $secondary, $alternate, $openLocal)) {
+foreach ($button in @($primary, $secondary, $alternate, $openLocal, $recoveryLink)) {
     $button.Add_Click({
         param($Sender, $Event)
         switch ($Sender.Tag) {
             'admin' { Open-Admin }
+            'locked' { return }
+            'routes' { Invoke-Controller 'routes' }
+            'emergency' { Confirm-Action 'emergency_end' }
             'local' { Open-Admin -Local }
             'start' { Invoke-Controller 'start' }
             'close_panel' { $form.Close(); return }
@@ -1627,6 +1617,9 @@ function Get-SiteVerdict($Routes, [switch]$LocalOnly) {
 function Complete-PanelRequest {
     $finished = $ui.job
     $action = $finished.action
+    # One handoff per explicit start, including a lost reply reconciled
+    # through the next status poll. Never launch from routine polling.
+    $launch = $action -eq 'start' -or ($action -eq 'status' -and $ui.reconcile.action -eq 'start')
     $siteCheck = $action -in @('routes','local_routes','retry_connector')
     if ($siteCheck -or $action -eq 'start') { $ui.setup = $null }
     $ui.job = $null
@@ -1636,7 +1629,7 @@ function Complete-PanelRequest {
         if (-not $result) { throw 'The local controller is unavailable.' }
         if ($ui.status.phase -eq 'checking') { $ui.error = '' }
         $ui.status = $result
-        $ui.statusAt = [DateTimeOffset]::UtcNow
+        if ($result.fresh) { $ui.statusAt = [DateTimeOffset]::UtcNow }
         if ($siteCheck -and (-not $finished.background -or $ui.routeVerdict)) {
             $ui.routeVerdict = Get-SiteVerdict $result.routes -LocalOnly:($action -eq 'local_routes')
         }
@@ -1664,15 +1657,6 @@ function Complete-PanelRequest {
             $ui.focus = $result.focus_request
             if ($form.WindowState -eq 'Minimized') { $form.WindowState = 'Normal' }
             $form.Activate()
-        }
-        # A counter may predate this instance of the panel. Restoring an old
-        # panel after a stop must never replay an earlier desktop Start.
-        $fromShortcut = $ui.firstLaunch -or ($null -ne $ui.start_request -and $result.start_request -gt $ui.start_request)
-        $ui.start_request = $result.start_request
-        $ui.firstLaunch = $false
-        if ($fromShortcut -and $result.phase -in @('stopped','complete') -and -not (Get-PanelAction) -and $finished.background -and $form.Enabled) {
-            if ((Get-PanelSetup).canStart) { Invoke-Controller 'start' }
-            else { $ui.notice = 'Finish setting up this PC before starting.' }
         }
     } catch {
         $ui.status.fresh = $false
@@ -1705,11 +1689,10 @@ function Complete-PanelRequest {
         } else { $ui.report.retry = "The latest $action check was unconfirmed." }
         return
     } finally { $finished.worker.Dispose() }
-    if ($action -eq 'start' -and $result.phase -eq 'running') {
+    if ($launch -and $result.phase -eq 'running' -and -not $ui.reconcile) {
         if ($result.routes.admin.public -eq 'ready') {
             try { Open-Admin } catch { $ui.error = 'The host is running. Open Admin from the Control Panel.' }
-        } else {
-            $ui.routeVerdict = Get-SiteVerdict $result.routes
+        } elseif ($result.routes.admin.local -eq 'ready') {
             $ui.notice = 'Public Admin did not pass. You can control this session from local Admin.'
         }
     }
@@ -1774,6 +1757,7 @@ finally {
     if ($updates.worker) { $updates.worker.Dispose() }
     $updates.badge.Dispose()
     if ($ui.job) { $ui.job.worker.Dispose() }
+    if ($brand.Image) { $brand.Image.Dispose() }
     $form.Dispose()
     $uiMutex.ReleaseMutex()
     $uiMutex.Dispose()

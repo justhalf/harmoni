@@ -55,6 +55,67 @@ class RecordingOutcomes(IsolatedAsyncioTestCase):
         return main.LocalCommand(command="retry_export", run_id="booth", service_id=sid,
                                  command_id=uuid4().hex, expected_sequence=self.snapshot()["sequence"])
 
+    async def test_cancel_before_ku1_preserves_preparation_and_blocks_a_late_start(self) -> None:
+        prepared = [self.store.prepare_service(name, run_id="booth") for name in ("KU1", "KU2")]
+        before = self.snapshot()
+        cancel = self.command(None).model_copy(update={"command": "cancel_start"})
+        for change in ({"run_id": "past"}, {"expected_sequence": 1}, {"service_id": prepared[0]["service_id"]},
+                       {"command": "close_day"}, {"command": "skip_ku2"}):
+            with self.assertRaises(HTTPException) as stale:
+                await main.local_command(cancel.model_copy(update={**change, "command_id": uuid4().hex}))
+            assert stale.exception.status_code == 409
+            assert not main.app.state.hosting_draining
+
+        with patch.object(main, "stop_audio_ingest") as stop, patch.object(main, "attempt_archive_handoff") as handoff:
+            result = await main.local_command(cancel)
+            assert result == await main.local_command(cancel) == await main.command_receipt(cancel.command_id)
+            stop.assert_awaited_once()
+            handoff.assert_not_awaited()
+        assert result["status"] == "acknowledged" and result["local_safe"]
+        assert result["state"] == "standby" and result["service_id"] is None
+        assert result["sequence"] == before["sequence"] and result["services"] == before["services"]
+        assert result["service_day"]["closed_at"] is None and result["recording_outcomes"] == []
+        assert main.app.state.hosting_draining
+        with self.assertRaises(HTTPException) as late:
+            await main.toggle_session(main.SessionToggleReq(
+                active=True, service_id=prepared[0]["service_id"], run_id="booth",
+                expected_sequence=before["sequence"], action_id=uuid4().hex,
+            ))
+        assert late.exception.status_code == 409 and not self.session.soniox_activated
+        self.store.reconcile_interrupted("next")
+        assert self.store.status("next")["service"] is None
+        assert {s["service_id"] for s in self.store.services("next")} == {s["service_id"] for s in prepared}
+
+    async def test_cancel_before_ku1_rechecks_live_and_ended_service(self) -> None:
+        cancel = self.command(None).model_copy(update={"command": "cancel_start"})
+        first = self.start("KU1")
+        with self.assertRaises(HTTPException) as stale:
+            await main.local_command(cancel)
+        assert stale.exception.status_code == 409
+        assert self.session.soniox_activated and not main.app.state.hosting_draining
+        self.session.record_audio(b"\0\0" * 100)
+        await self.end(first)
+        with self.assertRaises(HTTPException) as ended:
+            await main.local_command(self.command(first).model_copy(update={"command": "cancel_start"}))
+        assert ended.exception.status_code == 409 and not main.app.state.hosting_draining
+        assert self.snapshot()["service_day"]["closed_at"] is None
+
+    async def test_new_run_after_skip_starts_on_standby_with_old_recording_intact(self) -> None:
+        first = self.start("KU1")
+        self.session.record_audio(b"\0\0" * 100)
+        await self.end(first)
+        self.store.close_day("booth", self.snapshot()["sequence"], "skip", skip=True)
+        original = self.snapshot()
+        self.store.reconcile_interrupted("next")
+        with patch.multiple(main, RUN_ID="next", session_state=ActiveSession()), patch.object(main, "stop_audio_ingest"):
+            status = self.snapshot()
+            assert status["state"] == "standby" and status["service"] is None
+            cancel = main.LocalCommand(command="cancel_start", run_id="next", expected_sequence=status["sequence"],
+                                       command_id=uuid4().hex)
+            result = await main.local_command(cancel)
+            assert result["local_safe"] and result["recordings"] == original["recordings"]
+            assert result["service_day"] == original["service_day"]
+
     async def test_stale_finish_does_not_close_ku2(self):
         first = self.start("KU1")
         self.session.record_audio(b"\0\0" * 100)

@@ -51,22 +51,24 @@ function Get-PortOwners { if ($busyPort) { 8080 } }
 function Read-Local($Path, $Body) {
     if ($Path -eq 'commands') {
         $requests.Add($Body.command)
-        $script:sequence++
+        if ($Body.command -in 'close_day','skip_ku2') { $script:sequence++ }
         $id = if ($wrongReceipt) { 'unrelated' } else { $Body.command_id }
-        return @{ status = 'acknowledged'; command_id = $id; run_id = $runId; service_id = 'two' }
+        return @{ status = 'acknowledged'; command_id = $id; run_id = $runId; service_id = $serviceId }
     }
     if ($Path -eq "commands/$($pendingCommand.command_id)") {
         $receiptRun = if ($wrongReceipt) { 'another-run' } else { $runId }
-        return @{ status = 'acknowledged'; command_id = $pendingCommand.command_id; run_id = $receiptRun; service_id = 'two' }
+        return @{ status = 'acknowledged'; command_id = $pendingCommand.command_id; run_id = $receiptRun; service_id = $serviceId }
     }
     if ($Path) { throw 'Unexpected receipt lookup.' }
     $current = if ($stale -and $requests.Count) { 'earlier-run' } else { $runId }
-    return @{ run_id = $current; state = 'ended'; sequence = $sequence; service_id = 'two'; local_safe = $safe }
+    return @{ run_id = $current; state = $sessionState; sequence = $sequence; service_id = $serviceId; local_safe = $safe }
 }
-function Reset-ShutdownFixture {
+function Reset-ShutdownFixture([switch]$Standby) {
     $script:phase = 'running'
     $script:runId = 'run'
-    $script:sequence = 7
+    $script:sequence = if ($Standby) { 0 } else { 7 }
+    $script:serviceId = if ($Standby) { $null } else { 'two' }
+    $script:sessionState = if ($Standby) { 'standby' } else { 'ended' }
     $script:confirmed = $script:pendingCommand = $script:completedCommand = $null
     $script:requests = [Collections.Generic.List[string]]::new()
     $script:journal = [Collections.Generic.List[string]]::new()
@@ -78,10 +80,56 @@ function Reset-ShutdownFixture {
     $script:stale = $script:busyPort = $script:restartWeb = $script:runtimeStalled = $script:wrongReceipt = $false
 }
 function Invoke-FixtureStop([string]$Action = 'close_day') {
-    $payload = @{ command_id = [Guid]::NewGuid().ToString('N'); run_id = $runId; service_id = 'two'; expected_sequence = $sequence }
+    $payload = @{ command_id = [Guid]::NewGuid().ToString('N'); run_id = $runId; service_id = $serviceId; expected_sequence = $sequence }
     $script:failure = ''
     try { Confirm-Stop $payload $Action }
     catch { $script:failure = $_.Exception.Message }
+}
+
+# An early shutdown never completes the day, including after recovery.
+foreach ($case in 'normal','connector','stale','unsafe','crash','busyPort','restartWeb') {
+    Reset-ShutdownFixture -Standby
+    $previous = @{ state = 'recovery' }
+    $routeResults = @{ admin = @{ public = 'ready' } }
+    switch ($case) {
+        'connector' { $services.tunnel.Delay = 90 }
+        'unsafe' { $safe = $false }
+        'crash' { $backendProcess.ExitCode = 1 }
+        'normal' {}
+        default { Set-Variable -Name $case -Value $true }
+    }
+    Invoke-FixtureStop cancel_start
+    if ($case -ne 'normal') {
+        if (-not $failure -or $phase -in 'stopped','complete' -or $journal.Contains('stopped') -or
+            $journal.Contains('complete') -or $pendingCommand.command -ne 'cancel_start') {
+            throw "An unverified pre-service shutdown reached an idle state for $case."
+        }
+        if ($case -notin 'connector','unsafe') { continue }
+        $services.tunnel.Delay = 1
+        $safe = $true
+        Invoke-FixtureStop drain
+    }
+    $status = Get-ControllerStatus
+    if ($failure -or $status.phase -ne 'stopped' -or $status.snapshot -or $status.routes -or
+        $status.completed_command -or $status.pending_command -or $runId -or $journal[-1] -ne 'stopped' -or
+        $journal.Contains('complete') -or -not $backendProcess.HasExited -or
+        $services.web.Status -ne 'Stopped' -or $services.tunnel.Status -ne 'Stopped' -or
+        @($requests | Where-Object { $_ -eq 'cancel_start' }).Count -ne 1) {
+        throw "Pre-service shutdown failed to restore a clean step 1 for $case. $failure"
+    }
+}
+foreach ($state in 'starting','live','reconnecting','ending','ended') {
+    Reset-ShutdownFixture
+    $sessionState = $state
+    $serviceId = 'KU1'
+    $cancel = @{ command_id = [Guid]::NewGuid().ToString('N'); run_id = $runId; service_id = $null; expected_sequence = 0 }
+    $rejected = $false
+    try { Confirm-Stop $cancel 'cancel_start' } catch { $rejected = $true }
+    if (-not $rejected -or $phase -ne 'running' -or $requests.Count -or $services.tunnel.Stops -or $backendProcess.HasExited) {
+        throw "A stale cancellation reached the host while KU1 was $state."
+    }
+    Invoke-FixtureStop cancel_start
+    if (-not $failure -or $requests.Count) { throw 'A fresh service cannot be cancelled as an empty booth.' }
 }
 
 foreach ($boundary in '', 'tunnel') {

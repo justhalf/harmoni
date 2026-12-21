@@ -351,7 +351,7 @@ foreach ($boothScale in @(1, 1.25, 1.5, 2)) {
             }
             $check = $this.Controls['testPublic']
             $result = $this.Controls['testResult']
-            if ($check.Enabled -or $result.Text -notlike '*Start Harmoni*') { throw 'Offline site test must be disabled.' }
+            if ($check.Enabled -or $result.Text -notlike '*Start server*') { throw 'Offline site test must be disabled.' }
             if (-not [Windows.Forms.SystemInformation]::HighContrast) {
                 $expected = if ($appearance -eq 'Day') { '#BCBEC0' } else { '#34393F' }
                 $bitmap = [Drawing.Bitmap]::new($check.Width, $check.Height)

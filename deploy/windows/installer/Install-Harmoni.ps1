@@ -288,14 +288,15 @@ function Invoke-AuthorizedSetup([string]$Arguments) {
 function Set-VerifiedShortcut($Shell, $Entry, [string]$Launcher) {
     $link = $Shell.CreateShortcut($Entry.path)
     $link.TargetPath = $Launcher
-    $link.Arguments = $Entry.arguments
+    # Overwrite, rather than inherit, the options on an existing desktop link.
+    $link.Arguments = ''
     $link.WorkingDirectory = $program
     $link.IconLocation = (Join-Path $program 'shared/brand/assets/harmoni.ico') + ',0'
     $link.Save()
     $readback = $Shell.CreateShortcut($Entry.path)
     if (-not (Test-Path -LiteralPath $Entry.path -PathType Leaf) -or
         -not (Test-Path -LiteralPath $Launcher -PathType Leaf) -or
-        $readback.TargetPath -ine $Launcher -or [string]$readback.Arguments -cne $Entry.arguments) {
+        $readback.TargetPath -ine $Launcher -or [string]$readback.Arguments -cne '') {
         throw "Setup could not verify the program and launch options for $($Entry.path)."
     }
 }
@@ -775,27 +776,9 @@ try {
                 if (-not (Confirm-SetupStep 'Authorization or setup failed' $_.Exception.Message "Retry $InstallAction" 'Close setup')) { exit 1 }
             }
         } while ($true)
-        if ($InstallAction -eq 'Update') {
-            # Only the AV account may clean its download folder.
-            $download = Join-Path $OperatorRoot "Updates/$UpdateId"
-            try {
-                if (-not ([IO.File]::GetAttributes($download) -band [IO.FileAttributes]::ReparsePoint)) {
-                    foreach ($asset in [IO.Directory]::EnumerateFiles($download, 'GPBB-Harmoni-*')) {
-                        [IO.File]::Delete($asset)
-                    }
-                    [IO.Directory]::Delete($download)
-                }
-            } catch { } # A file still open in Explorer does not undo a successful update.
-            Remove-Item -LiteralPath (Join-Path $OperatorRoot 'local-check.json') -ErrorAction SilentlyContinue
-            $updated = Read-JsonFile (Join-Path $program 'release.json')
-            if (Confirm-SetupStep 'Harmoni updated' "Harmoni $($updated.version) is ready. Open the Control Panel to check the local sites." 'Open Control Panel' 'Finish later') {
-                Start-Process -FilePath (Join-Path $program 'deploy/windows/launcher/Open-Harmoni.exe') -WindowStyle Hidden
-            }
-            return
-        }
         $shortcuts = @(
-            @{ path = (Join-Path $desktop 'Start Harmoni.lnk'); arguments = '-StartHosting' },
-            @{ path = (Join-Path $programs 'Harmoni Control Panel.lnk'); arguments = '' }
+            @{ path = (Join-Path $desktop 'Start Harmoni.lnk') },
+            @{ path = (Join-Path $programs 'Harmoni Control Panel.lnk') }
         )
         if ($InstallAction -eq 'Uninstall') {
             foreach ($entry in $shortcuts) {
@@ -825,6 +808,24 @@ try {
                 }
             } while ($true)
         }
+        if ($InstallAction -eq 'Update') {
+            # Only the AV account may clean its download folder.
+            $download = Join-Path $OperatorRoot "Updates/$UpdateId"
+            try {
+                if (-not ([IO.File]::GetAttributes($download) -band [IO.FileAttributes]::ReparsePoint)) {
+                    foreach ($asset in [IO.Directory]::EnumerateFiles($download, 'GPBB-Harmoni-*')) {
+                        [IO.File]::Delete($asset)
+                    }
+                    [IO.Directory]::Delete($download)
+                }
+            } catch { } # A file still open in Explorer does not undo a successful update.
+            Close-SetupProgress
+            $updated = Read-JsonFile (Join-Path $program 'release.json')
+            if (Confirm-SetupStep 'Harmoni updated' "Harmoni $($updated.version) is ready. Open the Control Panel to check the local sites." 'Open Control Panel' 'Finish later') {
+                Start-Process -FilePath $launcher -WindowStyle Hidden
+            }
+            return
+        }
         if ($WizardPipe) {
             Write-WizardLine 'DONE'
             return
@@ -832,7 +833,7 @@ try {
         Close-SetupProgress
         $summary = @"
 Harmoni is ready to use on this account.
-Open the Control Panel to finish the booth checks now or resume later from the Start menu.
+Both shortcuts open the Control Panel. Choose Start server there when you are ready to host.
 
 Desktop shortcut: $($shortcuts[0].path)
 Start menu: $($shortcuts[1].path)

@@ -106,6 +106,71 @@ foreach ($case in 'success', 'shortcut', 'admin', 'folder', 'ports') {
     }
 }
 
+# Run the operator's real post-authorization steps with both shell folders
+# redirected to an empty fixture. Never create links on the test user's desktop.
+& {
+    $steps = $operator.Clauses[0].Item2.Statements
+    $authorization = $steps | Where-Object { $_.Extent.Text.Contains('Invoke-AuthorizedSetup $arguments') }
+    $first = [Array]::IndexOf($steps, $authorization) + 1
+    if ($first -lt 1) { throw 'Could not isolate the operator shortcut steps.' }
+    $finalize = [scriptblock]::Create(($steps[$first..($steps.Count - 1)].Extent.Text -join [Environment]::NewLine))
+    . ([scriptblock]::Create(($statements | Where-Object Name -eq 'Set-VerifiedShortcut').Extent.Text))
+    $commonPath = (Resolve-Path (Join-Path $PSScriptRoot '../../deploy/windows/launcher/Common.ps1')).Path
+    $common = [Management.Automation.Language.Parser]::ParseFile($commonPath, [ref]$null, [ref]$null)
+    . ([scriptblock]::Create(($common.EndBlock.Statements | Where-Object Name -eq 'Repair-LegacyStartShortcut').Extent.Text))
+    function Set-SetupStep {}
+    function Close-SetupProgress {}
+    function Read-JsonFile { @{ version = 'fixture' } }
+    function Confirm-SetupStep($Title, $Text) {
+        if ($Title -notin 'Shortcuts verified','Harmoni updated') { throw "$Title - $Text" }
+        return $false
+    }
+    $fixture = Join-Path ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())) "Harmoni shortcuts $id"
+    try {
+        $desktop = [IO.Directory]::CreateDirectory((Join-Path $fixture 'Desktop')).FullName
+        $programs = [IO.Directory]::CreateDirectory((Join-Path $fixture 'Programs')).FullName
+        $OperatorRoot = $fixture
+        $program = $InstallRoot = Join-Path $fixture 'Program'
+        $launcher = Join-Path $program 'deploy/windows/launcher/Open-Harmoni.exe'
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($launcher))
+        [IO.File]::WriteAllText($launcher, '')
+        $artwork = [IO.Directory]::CreateDirectory((Join-Path $program 'shared/brand/assets')).FullName
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../../shared/brand/assets/harmoni.ico') -Destination $artwork
+        $deskLink = Join-Path $desktop 'Start Harmoni.lnk'
+        $menuLink = Join-Path $programs 'Harmoni Control Panel.lnk'
+        $shell = New-Object -ComObject WScript.Shell
+        foreach ($InstallAction in 'Install', 'Update', 'Repair') {
+            if ($InstallAction -ne 'Install') {
+                $old = $shell.CreateShortcut($deskLink)
+                $old.Arguments = '-StartHosting'
+                $old.Save()
+                [IO.File]::Delete($menuLink)
+            }
+            & $finalize
+            foreach ($path in $deskLink, $menuLink) {
+                $link = $shell.CreateShortcut($path)
+                if (-not [IO.File]::Exists($path) -or $link.TargetPath -ine $launcher -or $link.Arguments) {
+                    throw "$InstallAction did not create a panel-only shortcut at $path."
+                }
+            }
+        }
+        # Simulate an upgrade performed by the previous installer.
+        $old = $shell.CreateShortcut($deskLink)
+        $old.Arguments = '-StartHosting'
+        $old.Save()
+        Repair-LegacyStartShortcut $desktop
+        if ($shell.CreateShortcut($deskLink).Arguments) { throw 'Legacy launch option survived first open.' }
+        [IO.File]::WriteAllText((Join-Path $fixture 'Other.exe'), '')
+        $old.TargetPath = Join-Path $fixture 'Other.exe'
+        $old.Arguments = '-StartHosting'
+        $old.Save()
+        Repair-LegacyStartShortcut $desktop
+        if ($shell.CreateShortcut($deskLink).Arguments -cne '-StartHosting') { throw 'Changed an unrelated shortcut.' }
+    } finally {
+        if ([IO.Directory]::Exists($fixture)) { [IO.Directory]::Delete($fixture, $true) }
+    }
+}
+
 # Compile exactly the wizard and shared layout code used by the package.
 # Construct the form directly and visit pages without starting a worker.
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
@@ -215,4 +280,4 @@ try {
     $mark.Dispose()
     [Harmoni.DisplayForm]::RestoreDisplayScaling($prior)
 }
-Write-Output 'Windows wizard protocol, artwork and six-page display checks passed.'
+Write-Output 'Windows wizard protocol, panel-only shortcuts, artwork and six-page display checks passed.'

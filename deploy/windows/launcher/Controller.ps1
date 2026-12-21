@@ -25,7 +25,6 @@ try {
     $phase = 'stopped'
     $startError = $null
     $focusRequest = 0
-    $startRequest = 0
     $routeResults = $null
     $pendingCommand = $null
     $completedCommand = $null
@@ -69,7 +68,7 @@ try {
             backend = $backendIdentity
             updated_at = [DateTime]::UtcNow.ToString('o')
             owned_services = @($profile.nginx_service, $profile.connector_service)
-            pending_command = if ($State -eq 'complete') { $null } else { $pendingCommand }
+            pending_command = if ($State -in @('complete', 'stopped')) { $null } else { $pendingCommand }
         }
         Write-HealthLog "Host $State"
     }
@@ -95,7 +94,7 @@ try {
         if (-not $runId) { return $false }
         try {
             $current = Read-Local
-            if ($current.run_id -cne $runId) { return $false }
+            if ($current.run_id -cne $runId -or $null -eq $current.sequence) { return $false }
             if (-not $confirmed -or [long]$current.sequence -ge [long]$confirmed.sequence) {
                 $script:confirmed = $current
                 return $true
@@ -536,6 +535,10 @@ try {
             $confirmed.local_safe -isnot [bool] -or -not $confirmed.local_safe) {
             throw 'Recording export is pending or needs recovery. Keep the booth PC on.'
         }
+        if ($pendingCommand.command -eq 'cancel_start' -and
+            ($confirmed.state -cne 'standby' -or $confirmed.sequence -ne $pendingCommand.expected_sequence)) {
+            throw 'The service changed during shutdown. Check the booth before continuing.'
+        }
     }
 
     function Confirm-Stop($Payload, [string]$Command) {
@@ -543,7 +546,8 @@ try {
         if ($phase -eq 'recovery' -and $pendingCommand -and $Command -ne 'drain') {
             throw 'A shutdown is already pending. Continue recovery for the original request.'
         }
-        if (-not (Read-Status) -or $Payload.run_id -cne $runId -or
+        if ($phase -notin @('running', 'recovery') -or ($Command -eq 'drain' -and $phase -ne 'recovery') -or
+            -not (Read-Status) -or $Payload.run_id -cne $runId -or $null -eq $Payload.expected_sequence -or
             [long]$Payload.expected_sequence -ne [long]$confirmed.sequence) {
             throw 'The host or service changed while this dialog was open. Review fresh status and try again.'
         }
@@ -557,10 +561,13 @@ try {
         if ($Command -eq 'emergency_end') {
             if (-not $live -or $Payload.service_id -cne $confirmed.service_id) { throw 'The named service is no longer active.' }
             $routes = Check-Routes
-            if ($routes.admin.local -ne 'unavailable' -or $routes.admin.public -ne 'unavailable') {
+            if ($routes.admin.local -ne 'unavailable' -or $routes.admin.public -notmatch '^(unavailable|origin unavailable|tunnel unavailable)') {
                 throw 'At least one Admin route can still be checked. Open Admin to end the service.'
             }
         } elseif ($live -and -not $resumeEmergency) { throw 'End the live service in Admin before stopping Harmoni.' }
+        if ($Command -eq 'cancel_start' -and ($confirmed.state -cne 'standby' -or $null -ne $confirmed.service_id)) {
+            throw 'A service has started. Review the current service before stopping Harmoni.'
+        }
         if ($Payload.command_id -notmatch '^[a-f0-9]{32}$') { throw 'This stop request has an invalid command ID.' }
 
         if ($resumeEmergency) {
@@ -579,11 +586,12 @@ try {
                 public_admin_failed = ($Command -eq 'emergency_end')
                 local_admin_failed = ($Command -eq 'emergency_end')
             }
-            if ($Command -ne 'drain' -or $pendingCommand.command -notin @('close_day', 'skip_ku2')) {
+            if ($Command -ne 'drain' -or $pendingCommand.command -notin @('cancel_start', 'close_day', 'skip_ku2')) {
                 $script:pendingCommand = $request
             }
             Set-ResourceJournal 'running'
             $step = switch ($Command) {
+                'cancel_start' { 'Stopping the server before KU1...' }
                 'emergency_end' { 'Ending the service and saving audio...' }
                 'drain' { 'Finishing the recording export...' }
                 default { 'Closing the service day and saving recordings...' }
@@ -637,7 +645,10 @@ try {
                 }
             }
             if (@(Get-PortOwners).Count -ne 0) { throw 'A port is still listening. Check component status before shutting down.' }
-            Set-ResourceJournal 'complete'
+            # Recovery drains preserve the original intent. Only a verified
+            # pre-service stop returns to setup without completing a KU day.
+            $destination = if ($pendingCommand.command -eq 'cancel_start') { 'stopped' } else { 'complete' }
+            Set-ResourceJournal $destination
         } catch {
             # Preserve the original closure identity. An exited runtime can
             # no longer supply a fresh recording check and must fail closed.
@@ -646,10 +657,19 @@ try {
             else { Set-ResourceJournal 'recovery' }
             throw
         }
-        $script:completedCommand = $pendingCommand.command
+        if ($destination -eq 'stopped') {
+            $script:completedCommand = $null
+            $script:confirmed = $null
+            $script:previous = $null
+            $script:startError = $null
+            $script:routeResults = $null
+        } else {
+            $script:completedCommand = $pendingCommand.command
+        }
         $script:pendingCommand = $null
-        $script:phase = 'complete'
+        $script:phase = $destination
         $script:runId = $null
+        $script:serviceToken = $null
     }
 
     function Check-ExitedRuntime {
@@ -705,7 +725,6 @@ try {
             snapshot = $confirmed
             error = $startError
             focus_request = $focusRequest
-            start_request = $startRequest
             routes = $routeResults
             pending_command = $pendingCommand
             completed_command = $completedCommand
@@ -751,7 +770,7 @@ try {
             # Older clients consume exactly one line. Stream steps only to
             # callers that explicitly opt in, on this request's existing pipe.
             if ($request.progress -is [bool] -and $request.progress) { $progressWriter = $writer }
-            $isCommand = $request.action -in @('retry_export', 'close_day', 'skip_ku2', 'drain', 'emergency_end')
+            $isCommand = $request.action -in @('retry_export', 'cancel_start', 'close_day', 'skip_ku2', 'drain', 'emergency_end')
             try {
                 if ($isCommand) {
                     if ($unconfirmed) { throw 'Checking the prior command outcome. Keep this PC on.' }
@@ -766,7 +785,6 @@ try {
                     }
                     'focus' {
                         $focusRequest += 1
-                        if ($request.payload.start) { $startRequest += 1 }
                         Get-ControllerStatus
                     }
                     'start' { Start-Host; Write-ControllerStep 'Confirming host status...'; Get-ControllerStatus }
@@ -797,7 +815,7 @@ try {
                     'retry_export' { Request-Export $request.payload; Get-ControllerStatus }
                     'routes' {
                         if ($phase -ne 'running' -or -not $runId) {
-                            throw 'Start Harmoni to check public sites, or choose Maintenance > Test locally.'
+                            throw 'Choose Start server to check public sites, or choose Maintenance > Test locally.'
                         }
                         [void](Check-Routes)
                         Get-ControllerStatus
@@ -808,6 +826,7 @@ try {
                         [void](Check-Routes -WaitForTunnel:(-not $startError))
                         Get-ControllerStatus
                     }
+                    'cancel_start' { Confirm-Stop $request.payload 'cancel_start'; Get-ControllerStatus }
                     'close_day' { Confirm-Stop $request.payload 'close_day'; Get-ControllerStatus }
                     'skip_ku2' { Confirm-Stop $request.payload 'skip_ku2'; Get-ControllerStatus }
                     'drain' { Confirm-Stop $request.payload 'drain'; Get-ControllerStatus }
