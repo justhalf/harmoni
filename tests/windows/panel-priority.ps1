@@ -174,6 +174,7 @@ function Assert-DetailsLayout {
         }
     }
     $closed = $form.Bounds
+    $clientWidth = $form.ClientSize.Width
     $pad = $content.Height - [Math]::Max($indicators.Bottom, $detailsToggle.Bottom)
     if ($pad -lt -1 -or $pad -gt $form.Pixels(8)) {
         throw "Collapsed Details left $pad pixels below the indicators."
@@ -190,6 +191,7 @@ function Assert-DetailsLayout {
     $opened = $form.Bounds
     Show-Status
     if ($opened.Height -le $closed.Height -or $opened.Width -ne $closed.Width -or
+        $form.ClientSize.Width -ne $clientWidth -or
         $opened -ne $form.Bounds -or $summary.Bottom -gt $content.Height -or
         $summary.Top -lt $indicators.Bottom - 1) {
         throw "Details did not grow the window just once, from $closed to $opened."
@@ -497,10 +499,13 @@ try {
     # With room to grow, toggling should keep every control above the new
     # content in place, even when the panel is taller than its default size.
     $form.FitDisplay(96,[Drawing.Rectangle]::new(0,0,1366,720),[Drawing.Point]::Empty)
+    # Request outer bounds for sizes beyond the runner's native desktop.
+    # ClientSize can cache an unattainable width until the next height change.
+    $frameSize = [Drawing.Size]::Subtract($form.Size, $form.ClientSize)
     foreach ($width in 350,1024,1060) {
         $appearance = if ($width -eq 350) { 'Night' } else { 'Day' }
         $height = if ($width -eq 1024) { 560 } else { 600 }
-        $form.ClientSize = [Drawing.Size]::new($width,$height)
+        $form.Size = [Drawing.Size]::Add([Drawing.Size]::new($width,$height), $frameSize)
         $form.PerformLayout()
         foreach ($action in 'start','close_day','skip_ku2','drain','emergency_end') {
             $starting = $action -eq 'start'
@@ -575,7 +580,7 @@ try {
         routes = @{ admin = @{ local = 'ready'; public = 'unavailable' } }
     }
     foreach ($width in @(350,1060)) {
-        $form.ClientSize = [Drawing.Size]::new($width,640)
+        $form.Size = [Drawing.Size]::Add([Drawing.Size]::new($width,640), $frameSize)
         $form.PerformLayout()
         $ui.error = 'Long recording warning that must remain visible before the next button. ' * 3
         $ui.routeVerdict = Get-SiteVerdict $checks
@@ -616,7 +621,7 @@ try {
         $appearance = $view
         foreach ($width in @(350,1024,1060)) {
             $height = if ($width -eq 1024) { 560 } else { 590 }
-            $form.ClientSize = [Drawing.Size]::new($width,$height)
+            $form.Size = [Drawing.Size]::Add([Drawing.Size]::new($width,$height), $frameSize)
             $form.PerformLayout()
             $snapshot = @{ state = 'standby'; handoff = @{ text = 'unavailable' } }
             $ui.status = @{ phase = 'running'; fresh = $true; snapshot = $snapshot; routes = @{} }

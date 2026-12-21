@@ -149,7 +149,7 @@ function Test-Screen([string]$Name, [string]$Heading, [int]$Stage, [int]$Seconds
     if ($ui.transition) { $ui.transition.timer = @{ Elapsed = [TimeSpan]::FromSeconds($Seconds) } }
     foreach ($appearance in 'Day','Night') {
         foreach ($width in 350,1060) {
-            $form.ClientSize = [Drawing.Size]::new($width,650)
+            $form.Size = [Drawing.Size]::Add([Drawing.Size]::new($width,650), $frameSize)
             $form.PerformLayout()
             Show-Status
             $headingControl = if ($ui.transition) { $operationStep } else { $statusHeading }
@@ -193,6 +193,8 @@ function Send-FixtureStatus($Status, [switch]$Retry) {
 try {
     $form.FitDisplay(96,[Drawing.Rectangle]::new(0,0,1360,820),[Drawing.Point]::Empty)
     [void]$form.Handle
+    # Use native bounds to avoid caching a client width larger than the screen.
+    $frameSize = [Drawing.Size]::Subtract($form.Size, $form.ClientSize)
     $snapshot = @{
         run_id = 'fixture'; sequence = 1; state = 'standby'
         handoff = @{ text = 'unavailable'; eligibility = 'unavailable'; audio = 'unavailable' }
