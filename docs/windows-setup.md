@@ -15,14 +15,14 @@ To return later, open **Start Harmoni** on the desktop or **Harmoni Control Pane
 Choose **Continue setup** in the Control Panel. You can resume any unfinished check later.
 
 1. **Configure tunnel**. Select the existing GPBB tunnel in [Cloudflare Tunnels](https://dash.cloudflare.com/?to=/:account/tunnels). Confirm **I have set up the accounts** once the maintainers have access. Paste only the connector token and choose **Save connector token**.
-2. **Set access**. Enter the Admin Dashboard password. Use the eye button to check what you typed. When updating other settings, leave the field blank to keep the saved password. Enter the Soniox project key for the selected region. Japan is the default. Choose **Check key**, wait for **Real-time access verified**, then choose **Save access**.
+2. **Set access**. Enter the Admin Dashboard password. The eye shows only what you type. Switching windows or saving hides it again. On later visits, leave the field blank to keep the saved password. Enter the Soniox project key for the selected region. Japan is the default. Choose **Check key**, wait for **Real-time access verified**, then choose **Save access**.
 3. **Choose folder**. Select where to keep recordings. **Save folder** checks that Harmoni can write there.
 4. **Choose input**. Scroll through **KU audio input** and select the mixer. The test starts off. Choose **Start audio test**, ask someone to speak and look for a moving level and **Signal detected**. The meter follows your selection if you switch inputs. Choose **Save this audio input**.
 5. **Test locally**. Wait for **Local check passed**. This checks Viewer, Admin and Verifier with the public tunnel closed.
 
 ## Check the public sites
 
-Choose **Start server**. Sign in when Admin opens in the default browser. In the Control Panel, choose **Public links → Test public links**. Before the first service, follow the [KU quick guide](ku-quick-guide.md) to rehearse and check the Viewer on a phone using cellular data.
+Choose **Start server**. Sign in when Admin opens in the default browser. In the Control Panel, choose **See public links → Test public links** beside the server status. Before the first service, follow the [KU quick guide](ku-quick-guide.md) to rehearse and check the Viewer on a phone using cellular data.
 
 ## If a check fails
 

@@ -4,7 +4,7 @@
 
 Sign in to the AV Windows account. Open **Start Harmoni** on the desktop or **Harmoni Control Panel** in the Start menu. Both bring up the same window. If you see **Server off**, choose **Start server**. The public Admin Dashboard opens once in the default browser when ready.
 
-Follow the highlighted step in **KU workflow**. During hosting, the server controls stay on the left and Admin stays on the right. In a narrow window, Admin sits below the server controls. Expand **Details** for component checks. Reopening the panel leaves the current run alone.
+Follow the highlighted step in **KU workflow**. During hosting, the server controls stay on the left and Admin stays on the right. In a narrow window, Admin sits below the server controls. Use **See public links** beside the server status for site addresses. Open **Details** at the bottom for component checks. Reopening the panel leaves the current run alone.
 
 ## 2 · Before KU1
 

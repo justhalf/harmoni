@@ -17,7 +17,7 @@ namespace Harmoni
         private double scale = 1;
         private Color surface;
 
-        // Controls share a scrollable parent, but the main pair sits on a
+        // Controls share a parent, but the main pair sits on a
         // separate card. Paint the visible area outside the rounded border.
         public Color SurfaceColor
         {
@@ -225,8 +225,14 @@ namespace Harmoni
             Color accent = high ? SystemColors.Highlight : Color.FromArgb(242,201,100);
             Color check = high ? ForeColor : (dark ? Color.FromArgb(149,233,200) : Color.FromArgb(0,102,79));
             const TextFormatFlags center = TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+            string marker = special ? flag : number.ToString();
             float gap = radius + 5*s;
-            if (special) gap = TextRenderer.MeasureText(g, flag, Font, Size.Empty, center).Width / 2f + 5*s;
+            if (special) {
+                // Compact timelines still announce the full stage and status.
+                if (TextRenderer.MeasureText(g, marker, Font, Size.Empty, center).Width > Width - 4*s)
+                    marker = flag == "Interrupted" ? "!" : (flag == "Skipped" ? "Skip" : "\u2014");
+                gap = TextRenderer.MeasureText(g, marker, Font, Size.Empty, center).Width / 2f + 5*s;
+            }
             using (Pen pen = new Pen(line, 2*s)) {
                 if (connectLeft && x > gap) g.DrawLine(pen, 0, y, x-gap, y);
                 if (connectRight && x > gap) g.DrawLine(pen, x+gap, y, Width, y);
@@ -248,7 +254,7 @@ namespace Harmoni
                 }
             } else {
                 Color ink = current ? (high ? SystemColors.HighlightText : Color.FromArgb(29,49,72)) : ForeColor;
-                TextRenderer.DrawText(g, special ? flag : number.ToString(), Font, new Rectangle(0,0,Width,(int)(32*s)),
+                TextRenderer.DrawText(g, marker, Font, new Rectangle(0,0,Width,(int)(32*s)),
                     ink, center | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
             }
             int top = (int)Math.Round(39*scale), inset = (int)Math.Round(4*scale);
@@ -304,6 +310,7 @@ namespace Harmoni
         private readonly List<LayoutItem> layout = new List<LayoutItem>();
         private readonly Dictionary<string, Font> fonts = new Dictionary<string, Font>();
         private readonly double designScale;
+        private double requestedScale;
         private Size designClient;
         private bool applying;
         private bool initialized;
@@ -362,6 +369,41 @@ namespace Harmoni
             base.OnLoad(e);
         }
 
+        // Fit either the two-column or stacked panel below the native menu.
+        // Snap down to a small set of scales so dragging a window doesn't
+        // leave a cached set of fonts for every pixel of its height.
+        private double PanelScale()
+        {
+            int width = ClientSize.Width;
+            int height = ClientSize.Height - (MainMenuStrip == null ? 0 : MainMenuStrip.Height);
+            double wide = Math.Min(width / 720.0, height / 500.0);
+            double stacked = Math.Min(width / 350.0, height / 600.0);
+            double fit = Math.Floor(Math.Max(wide, stacked) * 32) / 32;
+            return Math.Min(requestedScale, Math.Max(0.5, fit));
+        }
+
+        private void ApplyPanelScale(bool force)
+        {
+            if (WindowState == FormWindowState.Minimized) return;
+            double scale = PanelScale();
+            if (!force && scale == LayoutScale) return;
+            LayoutScale = scale;
+            if (LayoutScaleChanged == null) return;
+            LayoutScaleChanged(this, EventArgs.Empty);
+            // Changing menu fonts can take another few pixels of client space.
+            double limit = PanelScale();
+            if (limit < LayoutScale) {
+                LayoutScale = limit;
+                LayoutScaleChanged(this, EventArgs.Empty);
+            }
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (Responsive && initialized && !applying) ApplyPanelScale(false);
+        }
+
         // Recalculate from the original coordinates on every move. Never multiply
         // the last rounded layout, which would drift across fractional scales.
         public void FitDisplay(int dpi, Rectangle work, Point origin)
@@ -378,22 +420,24 @@ namespace Harmoni
             try {
                 lastWorkArea = work;
                 double requested = Math.Max(1, dpi / 96.0);
-                double oldScale = LayoutScale;
-                Size oldSize = ClientSize;
+                Size desired;
                 // Windows may have capped a previous ClientSize request. WinForms
                 // can still report the requested client size after that resize.
                 Size frame = SizeFromClientSize(Size.Empty);
                 int roomX = Math.Max(1, work.Width - frame.Width);
                 int roomY = Math.Max(1, work.Height - frame.Height);
                 if (Responsive) {
-                    // The dashboard reflows vertically and scrolls its own viewport.
-                    LayoutScale = Math.Min(requested, Math.Max(1, roomX / 350.0));
-                    MinimumSize = new Size(Math.Min(work.Width, Pixels(350)), Math.Min(work.Height, Pixels(350)));
+                    requestedScale = requested;
+                    Size previous = first ? designClient : ClientSize;
+                    double ratio = requested / (first ? designScale : LayoutScale);
+                    desired = new Size((int)Math.Round(previous.Width * ratio), (int)Math.Round(previous.Height * ratio));
+                    MinimumSize = new Size(Math.Min(work.Width, 350), Math.Min(work.Height, 530));
                 } else {
                     // Preserve the preferred zoom when it fits. Very small screens
                     // can scroll the original 100% layout, including the footer.
                     double fit = Math.Min(roomX / (double)designClient.Width, roomY / (double)designClient.Height);
                     LayoutScale = Math.Min(requested, Math.Max(1, designScale * fit));
+                    desired = new Size(Rescale(designClient.Width), Rescale(designClient.Height));
                     // AutoScrollPosition ignores resets before the form is shown.
                     SetDisplayRectLocation(0, 0);
                     AutoScrollMinSize = Size.Empty;
@@ -405,9 +449,6 @@ namespace Harmoni
                         item.Control.SetBounds(Rescale(r.X), Rescale(r.Y), Rescale(r.Width), Rescale(r.Height));
                     }
                 }
-                Size desired = Responsive && !first
-                    ? new Size(Pixels(oldSize.Width / oldScale), Pixels(oldSize.Height / oldScale))
-                    : new Size(Rescale(designClient.Width), Rescale(designClient.Height));
                 if (WindowState == FormWindowState.Normal) {
                     Size = new Size(Math.Min(work.Width, desired.Width + frame.Width),
                                     Math.Min(work.Height, desired.Height + frame.Height));
@@ -423,7 +464,8 @@ namespace Harmoni
                 ResumeLayout(true);
                 applying = false;
             }
-            if (LayoutScaleChanged != null) LayoutScaleChanged(this, EventArgs.Empty);
+            if (Responsive) ApplyPanelScale(true);
+            else if (LayoutScaleChanged != null) LayoutScaleChanged(this, EventArgs.Empty);
             Invalidate(true);
         }
 

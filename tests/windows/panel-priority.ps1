@@ -105,8 +105,8 @@ $start = $source.IndexOf('$previousDpi = [IntPtr]::Zero')
 $end = $source.IndexOf('function Get-Palette')
 if ($start -lt 0 -or $end -lt $start) { throw 'Could not identify panel control initialization.' }
 . ([scriptblock]::Create($source.Substring($start, ($end - $start))))
-$layoutNames = @('Get-Palette','Format-PanelStatus','Set-StopButtonStyle','Get-RouteDisplay','Add-HealthLogLine','Measure-PanelText','Set-PanelLabel','Set-PanelSummary','Set-Timeline','Update-PanelLayout','Show-Status')
-$layoutNames += @('Show-HostProgress','Get-StepDelay','Get-TransitionRows','Invoke-ProgressRetry','Set-ProgressNotice','Get-HostTransition')
+$layoutNames = @('Get-Palette','Format-PanelStatus','Set-StopButtonStyle','Get-RouteDisplay','Add-HealthLogLine','Measure-PanelText','Set-PanelSummary','Set-Timeline','Update-PanelLayout','Show-Status')
+$layoutNames += @('Show-HostProgress','Get-StepDelay','Get-TransitionRows','Invoke-ProgressRetry','Get-HostTransition')
 foreach ($node in $ast.FindAll({
     param($item)
     $item -is [Management.Automation.Language.FunctionDefinitionAst] -and $item.Name -in $layoutNames
@@ -127,11 +127,97 @@ function Test-VisibleInPanel($Control) {
     }
     return $Control -eq $form
 }
-function Assert-TransitionLayout([bool]$Start, [bool]$Delayed) {
-    foreach ($item in $operationStep, $operationTitle, $operationTime, $timelineHeading, $summaryRows[0].value) {
-        if (-not (Test-VisibleInPanel $item)) { throw "Hidden transition content: $($item.Text)." }
+function Assert-FitsParent($Control) {
+    $bounds = [Drawing.Rectangle]::Inflate($Control.Parent.ClientRectangle, 2, 2)
+    if (-not $bounds.Contains($Control.Bounds) -or $Control.Width -le 0 -or $Control.Height -le 0) {
+        throw "Clipped $($Control.Text) at $($Control.Bounds) inside $($Control.Parent.ClientSize) during $($ui.status.phase)."
     }
-    foreach ($item in $statusHeading, $instruction, $feedback, $routeFeedback, $primary, $secondary, $alternate, $openLocal, $publicLinks) {
+}
+function Assert-StableBounds($Control, $Expected) {
+    foreach ($dimension in 'Left','Top','Width','Height') {
+        if ([Math]::Abs($Control.$dimension - $Expected.$dimension) -gt 2) {
+            throw "Panel control $($Control.Text) shifted from $Expected to $($Control.Bounds) during $($ui.status.phase)."
+        }
+    }
+}
+function Invoke-DetailsClick($Button) {
+    # PerformClick ignores a hidden form. Exercise the real Click handler.
+    $method = $Button.GetType().GetMethod('OnClick', [Reflection.BindingFlags]'NonPublic,Instance')
+    $method.Invoke($Button, @([EventArgs]::Empty))
+}
+function Assert-DetailsPage {
+    Assert-FitsParent $summary
+    foreach ($child in $summary.Controls) {
+        if (Test-VisibleInPanel $child) { Assert-FitsParent $child }
+    }
+    foreach ($control in $detailPrev, $detailPage, $detailNext) {
+        if (Test-VisibleInPanel $control) { Assert-FitsParent $control }
+    }
+}
+$panelReference = @{}
+function Assert-DetailsLayout {
+    $mainPane = if ($ui.transition) { $operation } else { $card }
+    if ($ui.detailsOpen -or (Test-VisibleInPanel $summary) -or -not (Test-VisibleInPanel $detailsToggle) -or
+        -not $detailsToggle.Enabled -or $detailsToggle.AccessibleName -notlike '*collapsed') {
+        throw "Details must start collapsed and remain available during $($ui.status.phase)."
+    }
+    if ($form.AutoScroll -or $viewport.AutoScroll -or $content.AutoScroll -or $summary.AutoScroll) {
+        throw 'The main panel must fit without scrolling.'
+    }
+    # At a fixed client size every phase uses the same space, including
+    # startup and shutdown progress in place of the action card.
+    if ($form.ClientSize -eq [Drawing.Size]::new(1024,560)) {
+        $parts = @{ timeline = $timeline; card = $mainPane; toggle = $detailsToggle }
+        foreach ($key in $parts.Keys) {
+            if (-not $panelReference[$key]) { $panelReference[$key] = $parts[$key].Bounds }
+            Assert-StableBounds $parts[$key] $panelReference[$key]
+        }
+    }
+    $before = @{}
+    foreach ($control in $content, $timeline, $mainPane, $primary, $secondary, $alternate, $openLocal,
+        $startHint, $skipHint, $recoveryLink, $indicators, $detailsToggle, $serverLamp, $publicLinks) {
+        if (Test-VisibleInPanel $control) {
+            Assert-FitsParent $control
+            $before[$control] = $control.Bounds
+        }
+    }
+    Invoke-DetailsClick $detailsToggle
+    Show-Status
+    if (-not $ui.detailsOpen -or -not (Test-VisibleInPanel $summary) -or
+        -not (Test-VisibleInPanel $summaryRows[0].value) -or $detailsToggle.AccessibleName -notlike '*expanded' -or
+        ($ui.transition -and -not (Test-VisibleInPanel $summaryStamp))) {
+        throw "Details did not show current information after refresh during $($ui.status.phase)."
+    }
+    Assert-DetailsPage
+    if ((Test-VisibleInPanel $detailNext) -and $detailNext.Enabled) {
+        Invoke-DetailsClick $detailNext
+        Show-Status
+        if ($ui.detailsPage -ne 1 -or (Test-VisibleInPanel $summaryRows[0].value) -or
+            -not (Test-VisibleInPanel $detailPrev) -or -not $detailPrev.Enabled) {
+            throw 'Details did not retain its second page on refresh.'
+        }
+        Assert-DetailsPage
+        Invoke-DetailsClick $detailPrev
+        if ($ui.detailsPage -ne 0 -or -not (Test-VisibleInPanel $summaryRows[0].value)) {
+            throw 'Could not return to the first page of Details.'
+        }
+    }
+    foreach ($control in $before.Keys) {
+        Assert-StableBounds $control $before[$control]
+        if (-not (Test-VisibleInPanel $control) -or ($control.Parent -eq $content -and
+            $summary.Bounds.IntersectsWith([Drawing.Rectangle]::Inflate($control.Bounds,-1,-1)))) {
+            throw "Details obscured $($control.Text) at $($form.ClientSize)."
+        }
+    }
+    Invoke-DetailsClick $detailsToggle
+    if ($ui.detailsOpen -or (Test-VisibleInPanel $summary)) { throw 'Details failed to close.' }
+}
+function Assert-TransitionLayout([bool]$Start, [bool]$Delayed) {
+    foreach ($item in $operationStep, $operationTitle, $operationTime, $timelineHeading, $detailsToggle) {
+        if (-not (Test-VisibleInPanel $item)) { throw "Hidden transition content: $($item.Text)." }
+        Assert-FitsParent $item
+    }
+    foreach ($item in $statusHeading, $instruction, $feedback, $routeFeedback, $primary, $secondary, $alternate, $openLocal, $publicLinks, $summary) {
         if (Test-VisibleInPanel $item) { throw "Stale dashboard control during a transition: $($item.Text)." }
     }
     $index = if ($Start) { 0 } else { 5 }
@@ -141,10 +227,10 @@ function Assert-TransitionLayout([bool]$Start, [bool]$Delayed) {
         $operationTime.Text -notlike 'Elapsed *' -or (Test-VisibleInPanel $operationHint) -eq $Start -or $tunnelMenu.Enabled) {
         throw "Wrong operation, workflow, clock or shutdown reminder during $title."
     }
-    if ($operation.Bounds.IntersectsWith($summary.Bounds) -or $operation.Bounds.IntersectsWith($timeline.Bounds) -or
+    Assert-FitsParent $operation
+    if ($operation.Bounds.IntersectsWith($timeline.Bounds) -or
         $operationTitle.Bounds.IntersectsWith($operationTime.Bounds) -or $operationTitle.Bottom -gt $operationStep.Top -or
-        $operationTime.Bottom -gt $operationStep.Top -or $operation.Right -gt $content.Width -or
-        $summary.Right -gt $content.Width -or $summary.Bottom -gt $content.Height -or $operation.Bottom -gt $content.Height) {
+        $operationTime.Bottom -gt $operationStep.Top) {
         throw "Overlapping or clipped controls during $title at $($form.ClientSize)."
     }
     if ((Test-VisibleInPanel $operationRetry) -ne $Delayed -or (Test-VisibleInPanel $operationDelay) -ne $Delayed) {
@@ -173,7 +259,7 @@ function Assert-StatusOnlyRetry {
 }
 try {
     # Logical sizes must agree with native pixel bounds, including child dialogs.
-    if ($boothScale -le 0 -or $form.ClientSize.Width -ne [int](1060 * $boothScale) -or
+    if ($boothScale -le 0 -or $form.ClientSize -ne (New-BoothSize 1040 560) -or
         $boothScale -ne [Harmoni.DisplayForm]::SystemScale()) {
         throw 'The Control Panel did not retain its logical width at the desktop DPI.'
     }
@@ -222,13 +308,15 @@ try {
         }
     } finally { $dialog.Dispose() }
 
-    # An existing controller can still return the old empty-object value
-    # after the panel is updated. Exercise the actual poll and button layout.
     # Exercise the actual menu construction and availability checks.
     $menuStart = $source.IndexOf('function Add-MenuAction')
     $menuEnd = $source.IndexOf('function Measure-PanelText')
     . ([scriptblock]::Create($source.Substring($menuStart, $menuEnd - $menuStart)))
     $ui.status = @{ phase = 'checking' }
+    [void]$form.Handle
+    $form.FitDisplay(96,[Drawing.Rectangle]::new(0,0,1366,720),[Drawing.Point]::Empty)
+    $form.ClientSize = [Drawing.Size]::new(1024,560)
+    $form.PerformLayout()
     $worker = [PowerShell]::Create()
     [void]$worker.AddScript({ throw 'Waiting for pipe' })
     $ui.job = @{ action = 'status'; background = $true; worker = $worker; result = $worker.BeginInvoke() }
@@ -237,7 +325,12 @@ try {
     if ($ui.error -or $feedback.Text -or $routeFeedback.AccessibleName -notlike 'Checking*Waiting*' -or
         (Get-ProgressText 'start') -cne 'Starting Harmoni...') { throw 'Waiting for startup must not look like a failed check.' }
     if ($ui.queued -or $ui.transition) { throw 'A disconnected panel must not invent a startup.' }
-    $ui.setup = @{ rows = @(); complete = $false; canStart = $false }
+    Assert-DetailsLayout
+    if (-not $panelReference.card) { throw 'The Control Panel could not fit a 1024 x 560 client area.' }
+    $ui.setup = @{ complete = $false; canStart = $false; rows = @(
+        @{ name = 'Installed'; result = 'Ready'; action = 'guide' }
+        @{ name = 'Example'; result = 'Choose a folder'; issue = $true; action = 'recordings' }
+    ) }
     $idle = '{"phase":"stopped","checking_command_id":{},"last_command_id":null}'
     foreach ($value in @($idle, '{"phase":"stopped","checking_command_id":null}', '{"phase":"stopped","checking_command_id":"invalid"}')) {
         Complete-FixtureStatus $value
@@ -249,6 +342,7 @@ try {
     if ($stoppedItems.Count -ne 7 -or ($stoppedItems | Where-Object { -not $_.Enabled })) {
         throw 'Stopped maintenance actions failed to unlock.'
     }
+    Assert-DetailsLayout
     $ui.setup.canStart = $true
     Show-Status
     if ($primary.Tag -ne 'setup' -or (Test-VisibleInPanel $secondary) -or $alternate.Tag -ne 'guide') {
@@ -277,11 +371,8 @@ try {
         }
     }
     $ui.notice = ''
-    $ui.setup.rows = @(
-        @{ name = 'Installed'; result = 'Ready'; action = 'guide' }
-        @{ name = 'Example'; result = 'Choose a folder'; issue = $true; action = 'recordings' }
-    )
     Show-Status
+    Assert-DetailsLayout
     if ($summaryRows[0].dot.AccessibleName -ne 'OK' -or $summaryRows[1].dot.AccessibleName -ne 'Pending') {
         throw 'The status circles do not distinguish completed and pending setup.'
     }
@@ -321,6 +412,7 @@ try {
     $ui.setup = @{ rows = @(@{ name = 'Local sites'; result = 'All three sites passed'; action = 'local_routes'; check = 'passed' }); complete = $true; canStart = $true }
     foreach ($appearance in @('Day','Night')) {
         Show-Status
+        Assert-DetailsLayout
         if ($routeFeedback.Text -notlike '*Local check passed*' -or $routeFeedback.ForeColor -ne (Get-BoothCheck passed -Dark:($appearance -eq 'Night')).color -or
             $summaryRows[0].dot.AccessibleName -notlike 'Passed*' -or $primary.Tag -ne 'start' -or -not $primary.Enabled -or
             -not (Test-VisibleInPanel $primary) -or (Test-VisibleInPanel $secondary) -or $statusHeading.Text -ne 'Turn on the Harmoni server') {
@@ -332,7 +424,6 @@ try {
     $route = @{ local = 'ready'; public = 'ready'; local_checked_at = [DateTimeOffset]::UtcNow; public_checked_at = [DateTimeOffset]::UtcNow.AddMinutes(-4) }
     if ((Get-RouteDisplay $route 'Local').check -ne 'passed' -or (Get-RouteDisplay $route 'Public').check -ne 'pending' -or
         (Get-RouteDisplay $checks.admin 'Public').check -ne 'failed') { throw 'Stale, successful and failed routes must be distinct.' }
-    [void]$form.Handle
     foreach ($dpi in @(120,144,192,240,288,384,168,96)) {
         $work = [Drawing.Rectangle]::new(0,0,1366,720)
         $form.FitDisplay($dpi,$work,[Drawing.Point]::Empty)
@@ -353,9 +444,10 @@ try {
         $ui.job = $null
         Show-Status
     }
-    foreach ($width in 350,1060) {
+    foreach ($width in 350,1024,1060) {
         $appearance = if ($width -eq 350) { 'Night' } else { 'Day' }
-        $form.ClientSize = New-BoothSize $width 600
+        $height = if ($width -eq 1024) { 560 } else { 600 }
+        $form.ClientSize = [Drawing.Size]::new($width,$height)
         $form.PerformLayout()
         foreach ($action in 'start','close_day','skip_ku2','drain','emergency_end') {
             $starting = $action -eq 'start'
@@ -375,12 +467,13 @@ try {
             $ui.job.progress.step = $step
             Show-Status
             Assert-TransitionLayout $starting $false
+            Assert-DetailsLayout
             if (($action -eq 'skip_ku2' -and $stageList[4].Tag.flag -ne 'Skipped') -or
                 ($action -eq 'emergency_end' -and $stageList[4].Tag.flag -ne 'Interrupted')) {
                 throw "The workflow incorrectly marked KU2 as completed during $action."
             }
             if (-not $starting -and ($summaryRows[1].value.Text -ne 'Ready' -or
-                $summaryRows[1].dot.AccessibleName -ne 'Last known status' -or -not (Test-VisibleInPanel $summaryStamp))) {
+                $summaryRows[1].dot.AccessibleName -ne 'Last known status' -or (Test-VisibleInPanel $summaryStamp))) {
                 throw 'The panel hid or represented previously checked sites as current.'
             }
             if ($operationStep.Text -cne $step -or $ui.drawnStep -cne $step -or -not (Test-VisibleInPanel $operationMeter) -or
@@ -429,7 +522,7 @@ try {
         routes = @{ admin = @{ local = 'ready'; public = 'unavailable' } }
     }
     foreach ($width in @(350,1060)) {
-        $form.ClientSize = New-BoothSize $width 640
+        $form.ClientSize = [Drawing.Size]::new($width,640)
         $form.PerformLayout()
         $ui.error = 'Long recording warning that must remain visible before the next button. ' * 3
         $ui.routeVerdict = Get-SiteVerdict $checks
@@ -438,16 +531,23 @@ try {
             throw 'Site results overlap a recording warning or the next action.'
         }
         if ($feedback.Bottom -gt $primary.Top -or $instruction.Bottom -gt $feedback.Top) { throw 'A longer fault overlaps the panel controls.' }
-        if ($summaryRows[0].dot.Right -gt $summaryRows[0].value.Left -or $summaryRows[0].dot.AccessibleName -ne 'Needs attention') {
+        if ($summaryRows[6].dot.Right -gt $summaryRows[6].value.Left -or $summaryRows[6].dot.AccessibleName -ne 'Needs attention') {
             throw 'A fault indicator overlapped the status or lost its description.'
         }
         if ($primary.Tag -ne 'admin' -or $openLocal.Tag -ne 'local' -or -not (Test-VisibleInPanel $publicLinks) -or
-            $alternate.Tag -ne 'report' -or $summaryRows[0].value.Text -ne 'Missing') {
+            $alternate.Tag -ne 'report' -or $summaryRows[6].value.Text -ne 'Missing' -or $feedback.Text -notlike '*KU1 recording is missing*') {
             throw 'A missing KU1 recording lost visibility during KU2.'
         }
-        if ($width -eq 350 -and $stageList[3].Top -lt $stageList[0].Bottom) { throw 'Compact stages overlap.' }
-        if ($stageList[0].Tag.flag -ne 'Done' -or $stageList[4].Tag.flag -ne 'Now' -or $stageList[5].Tag.flag -ne 'Upcoming' -or
-            $stageStatusFont.Size -ge $stageList[0].Font.Size) { throw 'Timeline statuses lost their hierarchy or state.' }
+        foreach ($i in 0..5) {
+            Assert-FitsParent $stageList[$i]
+            if (-not $stageList[$i].AccessibleName -or ($i -gt 0 -and
+                $stageList[$i].Bounds.IntersectsWith([Drawing.Rectangle]::Inflate($stageList[$i-1].Bounds,-1,-1)))) {
+                throw 'Workflow steps overlap or lost their accessible names.'
+            }
+        }
+        if ($stageList[0].Tag.flag -ne 'Done' -or $stageList[4].Tag.flag -ne 'Now' -or $stageList[5].Tag.flag -ne 'Upcoming') {
+            throw 'Timeline statuses lost their state.'
+        }
     }
     $appearance = 'Night'
     $recording.state = 'recoverable'
@@ -461,14 +561,16 @@ try {
     $ui.queued = $ui.error = $ui.routeVerdict = $null
     foreach ($view in @('Day', 'Night')) {
         $appearance = $view
-        foreach ($width in @(350, 1060)) {
-            $form.ClientSize = New-BoothSize $width 680
+        foreach ($width in @(350,1024,1060)) {
+            $height = if ($width -eq 1024) { 560 } else { 680 }
+            $form.ClientSize = [Drawing.Size]::new($width,$height)
             $form.PerformLayout()
             $snapshot = @{ state = 'standby'; handoff = @{ text = 'unavailable' } }
             $ui.status = @{ phase = 'running'; fresh = $true; snapshot = $snapshot; routes = @{} }
             Show-Status
             if ($stageList[1].Text -cne 'Before KU1' -or $statusHeading.Text -cne 'Go to the Admin Dashboard' -or
-                $summaryRows[0].value.Text -cne 'Running' -or $summaryRows[7].value.Text -cne 'Unavailable') {
+                $serverLamp.AccessibleName -ne 'Server on' -or $summaryRows[6].value.Text -cne 'Unavailable' -or
+                $summaryRows[0].key.Text -notlike 'Public Viewer*' -or $summaryRows[5].key.Text -notlike 'Local Verifier*') {
                 throw 'Standby lost the KU1 prompt or status capitalization.'
             }
             if (-not [Windows.Forms.SystemInformation]::HighContrast -and $secondary.BackColor.R -le $secondary.BackColor.B) {
@@ -483,18 +585,18 @@ try {
             $left = $secondary.Location
             $right = $primary.Location
             if ($width -gt 600 -and $secondary.Right -ge $primary.Left) { throw 'Shutdown and Admin overlap.' }
-            $ui.detailsOpen = $true
-            Show-Status
-            Show-Status
-            if (-not (Test-VisibleInPanel $summary) -or $detailsToggle.AccessibleName -notlike '*expanded' -or
-                $left -ne $secondary.Location -or $right -ne $primary.Location -or $summary.Top -lt $detailsToggle.Bottom) {
-                throw 'The Details drawer displaced controls or closed on refresh.'
+            if ($publicLinks -isnot [Windows.Forms.LinkLabel] -or $publicLinks.Text -cne 'See public links' -or
+                $publicLinks.LinkBehavior -ne 'AlwaysUnderline' -or -not (Test-VisibleInPanel $publicLinks) -or
+                $publicLinks.Bounds.IntersectsWith([Drawing.Rectangle]::Inflate($serverLamp.Bounds,-2,-2)) -or
+                ($width -ge 810 -and $publicLinks.Right -gt $serverLamp.Left + 2)) {
+                throw 'The public sites link must be underlined and separate from the server status.'
             }
-            $ui.detailsOpen = $false
+            Assert-DetailsLayout
             $snapshot.service_name = 'KU1'
             foreach ($protectedState in 'starting','live','reconnecting','ending') {
                 $snapshot.state = $protectedState
                 Show-Status
+                if ($protectedState -eq 'live') { Assert-DetailsLayout }
                 if ($secondary.Enabled -or $secondary.Symbol -ne 'lock' -or $secondary.Text -notlike '*KU1' -or
                     -not $primary.Enabled -or $primary.Tag -ne 'admin' -or (Test-VisibleInPanel $summary)) {
                     throw 'Shutdown available during a protected state.'
@@ -507,6 +609,7 @@ try {
             $snapshot.state = 'ended'
             $snapshot.service_day = @{ closed_at = $null }
             Show-Status
+            Assert-DetailsLayout
             if ($statusHeading.Text -cne 'Wait for KU2' -or $stageList[3].Text -cne 'Before KU2' -or
                 -not (Test-VisibleInPanel $skipHint) -or $secondary.AccessibleDescription -ne $skipHint.Text -or
                 $primary.Text -ne 'Go to Admin Dashboard' -or $secondary.Text -ne 'Shut down Harmoni...' -or
@@ -523,9 +626,11 @@ try {
             $snapshot.service_name = 'KU2'
             $snapshot.state = 'live'
             Show-Status
+            Assert-DetailsLayout
             if ($secondary.Enabled -or $secondary.Text -notlike '*KU2' -or (Test-VisibleInPanel $skipHint)) { throw 'Stale KU1 option during KU2.' }
             $snapshot.state = 'ended'
             Show-Status
+            Assert-DetailsLayout
             if ($width -gt 600 -and ($left -ne $primary.Location -or $right -ne $secondary.Location)) {
                 throw 'End of KU2 moved the main controls.'
             }
@@ -534,6 +639,7 @@ try {
             $ui.status.last_command_error = 'Could not confirm that the Cloudflare connector stopped. Keep this PC on.'
             $snapshot.local_safe = $true
             Show-Status
+            Assert-DetailsLayout
             $report = New-SupportReport 'close_day' $ui.status.last_command_error
             if ($statusHeading.Text -ne 'Shutdown needs attention' -or $primary.Tag -ne 'drain' -or
                 $primary.Text -ne 'Continue recovery' -or $feedback.Text -notlike '*Cloudflare connector*' -or
@@ -546,6 +652,7 @@ try {
             $ui.status.last_command_error = $null
             $ui.status.phase = 'complete'
             Show-Status
+            Assert-DetailsLayout
             if ($primary.Text -cne 'Close Harmoni Control Panel' -or $primary.Tag -ne 'close_panel' -or
                 $secondary.Text -cne 'Open Recordings folder' -or $secondary.Tag -ne 'recordings' -or
                 $alternate.Text -cne 'Start server for a new run' -or $alternate.Tag -ne 'start' -or

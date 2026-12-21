@@ -4,7 +4,9 @@ The signed-in AV user's controller supervises one private Uvicorn worker, dedica
 
 The desktop and Start menu shortcuts open or focus the panel. **Start server** starts hosting. The panel sends the configured public Admin URL to the default browser once when ready and again for each **Go to Admin Dashboard** request. It passes no credentials. Reopening the panel and changing KU stages leave the browser alone. **Start session** in Admin begins live captions.
 
-During startup and shutdown the panel keeps the workflow timeline and status summary visible. The current step and elapsed time replace the action buttons. Dimmed results reflect the last known status. The controller reports steps over the command pipe as it checks the sites, waits for services and verifies recordings. Each step carries the same identity and nonce as the final reply. A step cannot confirm shutdown or extend the request deadline. Closing the panel does not cancel cleanup.
+The header keeps **See public links** to the left of the read-only server status. The **Details** footer starts collapsed on every open, even during setup. Its position and expanded state persist through status updates, startup, shutdown and repair. Extra diagnostic rows use pages so the panel never needs scrolling.
+
+During startup and shutdown, the current step and elapsed time replace the action buttons. Dimmed results reflect the last known status. The controller reports steps over the command pipe as it checks the sites, waits for services and verifies recordings. Each step carries the same identity and nonce as the final reply. A step cannot confirm shutdown or extend the request deadline. Closing the panel does not cancel cleanup.
 
 The amber notice is timed from the last change of step. **Retry** checks the original controller process while the command owns the pipe. After a lost reply it requests status and checks any outstanding shutdown receipt. It never submits a second start or stop. A process check alone cannot confirm completion.
 

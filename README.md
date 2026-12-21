@@ -64,14 +64,16 @@ Between services, leave the server running and choose **Go to Admin Dashboard** 
 
 ![Windows Control Panel between services with Go to Admin Dashboard highlighted and the KU1 recording status visible](.github/images/control-panel.png)
 
-[See the live KU1 controls in night mode](.github/images/control-panel-night.png). Both panel previews use simulated service data. Fonts and window styling vary by system.
+[Startup](.github/images/control-panel-starting.png) · [KU1 in night mode](.github/images/control-panel-night.png) · [KU2 with Details open](.github/images/control-panel-details.png)
+
+Panel previews use simulated service data. Fonts and window styling vary by system.
 
 ### Install on a Windows booth PC
 
 1. Get the x64 installer and matching SHA-256 checksum from [Windows releases](https://github.com/justhalf/harmoni/releases). For pre-release testing, use the [Windows package workflow artifacts](https://github.com/justhalf/harmoni/actions/workflows/windows-package.yml).
 2. Sign in to the booth’s AV account, verify the checksum and run the installer. At **Installation complete**, choose **Finish** to open the Control Panel.
 3. Choose **Continue setup**. Configure the Cloudflare tunnel, Admin password, Soniox project key and region, recording folder and mixer input.
-4. Run **Test locally**, then **Start server** and **Public links → Test public links**. Rehearse with a phone on a separate network before the first service.
+4. Run **Test locally**, then **Start server** and **See public links → Test public links**. Rehearse with a phone on a separate network before the first service.
 
 [Windows setup](docs/windows-setup.md) · [Maintainer runbook](docs/maintainer-runbook.md) · [Releases and updates](docs/releases-and-migration.md)
 

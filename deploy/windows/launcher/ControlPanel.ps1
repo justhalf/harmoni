@@ -60,23 +60,23 @@ $form.AutoScroll = $false
 $form.Text = 'GPBB Harmoni Control Panel'
 $form.AutoScaleMode = 'None'
 $form.StartPosition = 'CenterScreen'
-$form.ClientSize = New-BoothSize 1060 675
-$form.MinimumSize = New-BoothSize 350 460
+$form.ClientSize = New-BoothSize 1040 560
+$form.MinimumSize = New-BoothSize 350 530
 $form.Font = $form.Typeface('Segoe UI', 12)
 if (Test-Path -LiteralPath $iconPath) { $form.Icon = [Drawing.Icon]::new($iconPath, 64, 64) }
 $menu = [Windows.Forms.MenuStrip]::new()
+$menu.CanOverflow = $true
 $form.MainMenuStrip = $menu
 $form.Controls.Add($menu)
 $viewport = [Windows.Forms.Panel]::new()
 $viewport.Dock = 'Fill'
-$viewport.AutoScroll = $true
+$viewport.AutoScroll = $false
 $form.Controls.Add($viewport)
 $viewport.BringToFront()
-# Scroll a single child so repeated status refreshes preserve the scroll offset.
 $content = [Windows.Forms.Panel]::new()
+$content.Dock = 'Fill'
 $viewport.Controls.Add($content)
-# Progress replaces the action column. Keep it in the same scrollable child
-# as the timeline and the last confirmed status.
+# Progress and the action card share one rectangle in the fixed viewport.
 $operation = [Windows.Forms.Panel]::new()
 $operation.Visible = $false
 $content.Controls.Add($operation)
@@ -106,7 +106,7 @@ $operationRetry.Text = 'Retry'
 $operationRetry.AccessibleName = 'Retry status check'
 $operationRetry.AccessibleDescription = 'Check the existing request without starting or stopping Harmoni again.'
 $operationRetry.LinkBehavior = 'AlwaysUnderline'
-$operationRetry.TextAlign = 'MiddleCenter'
+$operationRetry.AutoSize = $true
 $operationRetry.Add_LinkClicked({ Invoke-ProgressRetry })
 $operationDelay.Controls.AddRange(@($operationBar,$operationMessage,$operationRetry))
 $commandItems = [Collections.Generic.List[object]]::new()
@@ -123,6 +123,7 @@ $ui = @{
     notice = ''
     error = ''
     detailsOpen = $false
+    detailsPage = 0
     report = $null
 }
 $stoppedItems = [Collections.Generic.List[object]]::new()
@@ -143,7 +144,7 @@ if (Test-Path -LiteralPath $brandFile) {
     try { $brand.Image = [Drawing.Bitmap]::new($logo) } finally { $logo.Dispose() }
 }
 $serverLamp = [Windows.Forms.Label]::new()
-$serverLamp.TextAlign = 'MiddleLeft'
+$serverLamp.TextAlign = 'MiddleRight'
 $serverLamp.AccessibleRole = 'StatusBar'
 $timelineHeading = [Windows.Forms.Label]::new()
 $timelineHeading.AutoSize = $false
@@ -176,7 +177,26 @@ $alternate = [Harmoni.ActionButton]::new()
 $openLocal = [Harmoni.ActionButton]::new()
 $recoveryLink = [Harmoni.ActionButton]::new()
 $detailsToggle = [Harmoni.ActionButton]::new()
-$detailsToggle.Add_Click({ $ui.detailsOpen = -not $ui.detailsOpen; Show-Status })
+$detailsToggle.Add_Click({
+    $ui.detailsOpen = -not $ui.detailsOpen
+    $ui.detailsPage = 0
+    Show-Status
+})
+$detailPrev = [Windows.Forms.Button]::new()
+$detailNext = [Windows.Forms.Button]::new()
+$detailPage = [Windows.Forms.Label]::new()
+$detailPage.TextAlign = 'MiddleCenter'
+$detailPrev.Text = [char]0x2039
+$detailNext.Text = [char]0x203A
+$detailPrev.AccessibleName = 'Previous details page'
+$detailNext.AccessibleName = 'Next details page'
+$detailPrev.Add_Click({ $ui.detailsPage--; Show-Status })
+$detailNext.Add_Click({ $ui.detailsPage++; Show-Status })
+foreach ($item in $detailPrev,$detailNext) {
+    $item.FlatStyle = 'Flat'
+    $item.FlatAppearance.BorderSize = 1
+}
+$content.Controls.AddRange(@($detailPrev,$detailPage,$detailNext))
 $indicators = [Windows.Forms.Panel]::new()
 $content.Controls.Add($indicators)
 $indicatorList = foreach ($index in 0..2) {
@@ -193,12 +213,13 @@ foreach ($button in @($primary, $secondary, $alternate, $openLocal, $recoveryLin
     $content.Controls.Add($button)
 }
 $card.SendToBack()
-$publicLinks = [Windows.Forms.Button]::new()
-$publicLinks.FlatStyle = 'Flat'
-$publicLinks.FlatAppearance.BorderSize = 0
+$publicLinks = [Windows.Forms.LinkLabel]::new()
+$publicLinks.Text = $publicLinks.AccessibleName = 'See public links'
+$publicLinks.LinkBehavior = 'AlwaysUnderline'
+$publicLinks.AutoSize = $true
+$publicLinks.Cursor = [Windows.Forms.Cursors]::Hand
+$publicLinks.Add_LinkClicked({ Show-PublicSites })
 $header.Controls.Add($publicLinks)
-$publicLinks.Text = 'Public links'
-$publicLinks.Add_Click({ Show-PublicSites })
 $stageList = [Collections.Generic.List[object]]::new()
 for ($stageIndex = 0; $stageIndex -lt 6; $stageIndex++) {
     $stage = [Harmoni.StageLabel]::new()
@@ -212,33 +233,13 @@ function Set-PanelDisplay {
     $script:boothScale = $form.LayoutScale
     $form.Font = $form.Typeface('Segoe UI', 12)
     $menu.Font = $form.Typeface('Segoe UI', 10)
-    $timelineHeading.Font = $form.Typeface('Segoe UI Semibold', 14)
-    $serverLamp.Font = $form.Typeface('Segoe UI Semibold', 13)
-    $detailsToggle.Font = $form.Typeface('Segoe UI Semibold', 13)
-    $startHint.Font = $form.Typeface('Segoe UI', 14)
-    $skipHint.Font = $form.Typeface('Segoe UI', 12)
-    foreach ($item in $indicatorList) {
-        $item.key.Font = $form.Typeface('Segoe UI', 11)
-        $item.value.Font = $form.Typeface('Segoe UI Semibold', 13)
-    }
-    $script:compactStatusFont = $form.Typeface('Segoe UI Semibold', 26)
-    $script:wideStatusFont = $form.Typeface('Segoe UI Semibold', 32)
-    $instruction.Font = $form.Typeface('Segoe UI', 17)
+    $detailPage.Font = $form.Typeface('Segoe UI', 10)
     $operationHint.Font = $form.Typeface('Segoe UI Semibold', 12)
     $operationRetry.Font = $form.Typeface('Segoe UI Semibold', 13)
     $operationMessage.Font = $form.Typeface('Segoe UI', 13)
     $operationTime.Font = $form.Typeface('Segoe UI', 11)
-    $summaryStamp.Font = $form.Typeface('Segoe UI', 10)
-    $script:resultFont = $form.Typeface('Segoe UI Semibold', 13)
-    $script:stageStatusFont = $form.Typeface('Segoe UI', 9)
-    foreach ($button in @($primary, $secondary, $alternate, $openLocal)) { $button.Font = $form.Typeface('Segoe UI Semibold', 16) }
-    $publicLinks.Font = $form.Typeface('Segoe UI Semibold', 12)
     foreach ($stage in $stageList) { $stage.ScaleFactor = $boothScale }
     foreach ($item in $primary,$secondary,$alternate,$openLocal,$recoveryLink,$detailsToggle) { $item.ScaleFactor = $boothScale }
-    foreach ($row in $summaryRows) {
-        $row.value.Font = $resultFont
-        $row.dot.Font = $form.Typeface('Segoe UI Symbol', 10)
-    }
 }
 Set-PanelDisplay
 $form.Add_LayoutScaleChanged({ Set-PanelDisplay; Show-Status })
@@ -283,7 +284,7 @@ function Open-Admin([switch]$Local) {
             Start-Process "https://$($site.hosts.admin.hostname)/"
         }
     } catch {
-        $ui.error = 'Windows could not open the default browser. Copy the Admin address from Public links.'
+        $ui.error = 'Windows could not open the default browser. Choose See public links and copy the Admin address.'
         Show-Status
     }
 }
@@ -974,31 +975,67 @@ function Measure-PanelText([string]$Text, $TextFont, [int]$Width) {
     return [int][Math]::Ceiling($pixels / $boothScale) + 5
 }
 
-function Set-PanelLabel($Label, [string]$Text, [int]$X, [int]$Y, [int]$Width) {
-    $Label.Text = $Text
-    $Label.Visible = [bool]$Text
-    $height = Measure-PanelText $Text $Label.Font $Width
-    Set-BoothBounds $Label $X $Y $Width $height
-    return $height
-}
-
 function Set-PanelSummary($Rows, $Palette, [int]$X, [int]$Y, [int]$Width, [string]$Stamp = '') {
     while ($summaryRows.Count -lt $Rows.Count) {
         $key = [Windows.Forms.Label]::new()
         $dot = [Windows.Forms.Label]::new()
-        $dot.Font = $form.Typeface('Segoe UI Symbol', 10)
-        $dot.TextAlign = 'TopCenter'
+        $dot.TextAlign = 'MiddleCenter'
         $value = [Windows.Forms.Label]::new()
         $key.UseMnemonic = $false
         $value.UseMnemonic = $false
-        $value.Font = $resultFont
+        $key.AutoEllipsis = $value.AutoEllipsis = $true
+        $key.TextAlign = $value.TextAlign = 'MiddleLeft'
         $summary.Controls.Add($key)
         $summary.Controls.Add($dot)
         $summary.Controls.Add($value)
         $summaryRows.Add(@{ key = $key; dot = $dot; value = $value })
     }
-    $offset = 0
+    # The footer always leaves room for an extra strip. Pages are bounded by
+    # the strip, not the number of results returned by the controller.
+    $height = $viewHeight - $Y - 3
+    $stampHeight = if ($Stamp) { 20 } else { 0 }
     $summaryStamp.Visible = [bool]$Stamp
+    $summaryStamp.Font = $form.Typeface('Segoe UI', $(if ($narrow) { 9 } else { 10 }))
+    $summaryStamp.Text = $Stamp
+    $summaryStamp.ForeColor = $Palette.secondary
+    $summaryStamp.AutoEllipsis = $true
+    Set-BoothBounds $summaryStamp 6 0 ($Width - 10) $stampHeight
+    $columns = [Math]::Max(1, [int][Math]::Floor($Width / 275))
+    if ($phase -eq 'stopped' -and -not $ui.transition) {
+        $columns = [Math]::Max(1, [int][Math]::Floor($Width / 400))
+    }
+    $cell = [int][Math]::Floor($Width / $columns)
+    $lines = if ($Stamp -or $phase -eq 'stopped' -or $narrow) { 1 } else { 2 }
+    $perPage = $columns * $lines
+    $pages = [int][Math]::Ceiling($Rows.Count / $perPage)
+    $section = if ($ui.transition) { $ui.transition.action } else { $phase }
+    if ($section -ne $ui.detailsSection) {
+        $ui.detailsSection = $section
+        $ui.detailsPage = 0
+    }
+    $ui.detailsPage = [Math]::Max(0, [Math]::Min([int]$ui.detailsPage, $pages - 1))
+    $first = $ui.detailsPage * $perPage
+    $lineHeight = [int][Math]::Floor(($height - $stampHeight) / $lines)
+    $summary.Visible = $ui.detailsOpen
+    $summary.BackColor = $palette.field
+    Set-BoothBounds $summary $X $Y $Width $height
+    $detailPage.Text = "$($ui.detailsPage + 1)/$pages"
+    $detailPage.AccessibleName = "Page $($ui.detailsPage + 1) of $pages"
+    $detailPage.ForeColor = $palette.text
+    $detailPrev.Enabled = $ui.detailsPage -gt 0
+    $detailNext.Enabled = $ui.detailsPage -lt $pages - 1
+    $size = if ($narrow) { 32 } else { 38 }
+    $top = $Y + [int](($height - $size) / 2)
+    $right = $X + $availableWidth
+    foreach ($button in $detailPrev,$detailNext) {
+        $button.Font = $form.Typeface('Segoe UI', $(if ($narrow) { 10 } else { 12 }))
+        $button.BackColor = $palette.field
+        $button.ForeColor = $button.FlatAppearance.BorderColor = $palette.link
+    }
+    $detailPrev.Visible = $detailPage.Visible = $detailNext.Visible = $ui.detailsOpen -and $pages -gt 1
+    Set-BoothBounds $detailPrev ($X + $Width + 4) $top $size $size
+    Set-BoothBounds $detailPage ($X + $Width + 4 + $size) $top ($availableWidth - $Width - 4 - 2 * $size) $size
+    Set-BoothBounds $detailNext ($right - $size) $top $size $size
     for ($i = 0; $i -lt $summaryRows.Count; $i++) {
         $line = $summaryRows[$i]
         if ($i -ge $Rows.Count) {
@@ -1008,14 +1045,8 @@ function Set-PanelSummary($Rows, $Palette, [int]$X, [int]$Y, [int]$Width, [strin
             continue
         }
         $row = $Rows[$i]
-        if ($i -eq 1 -and $Stamp) {
-            $summaryStamp.ForeColor = $Palette.secondary
-            $offset += 6
-            $offset += Set-PanelLabel $summaryStamp $Stamp 10 $offset ($Width - 20)
-        }
         $result = Format-PanelStatus $row.result
         $line.key.ForeColor = $Palette.secondary
-        $line.dot.Visible = $true
         if ($row.cached) {
             $line.dot.Text = [string][char]0x25CF
             $line.dot.AccessibleName = 'Last known status'
@@ -1030,26 +1061,23 @@ function Set-PanelSummary($Rows, $Palette, [int]$X, [int]$Y, [int]$Width, [strin
             $line.dot.ForeColor = if ($pending) { $Palette.caution } elseif ($row.issue) { $Palette.fault } elseif ($row.informational) { $Palette.secondary } else { $Palette.live }
         }
         $line.value.ForeColor = if ($row.issue -or $row.cached) { $line.dot.ForeColor } else { $Palette.text }
-        if ($Width -lt 340 -and (-not $Stamp -or $Width -lt 270)) {
-            $offset += 7
-            $offset += Set-PanelLabel $line.key $row.name 10 $offset ($Width - 20)
-            Set-BoothBounds $line.dot 9 ($offset + 1) 19 22
-            $offset += Set-PanelLabel $line.value $result 30 $offset ($Width - 40)
-        } else {
-            $split = [int]($Width * 0.5)
-            $keyHeight = Set-PanelLabel $line.key $row.name 10 ($offset + 8) ($split - 17)
-            Set-BoothBounds $line.dot ($split - 1) ($offset + 8) 19 22
-            $valueHeight = Set-PanelLabel $line.value $result ($split + 20) ($offset + 7) ($Width - $split - 30)
-            $offset += [Math]::Max($keyHeight, $valueHeight) + 8
-        }
+        $slot = $i % $perPage
+        $left = ($slot % $columns) * $cell
+        $top = $stampHeight + [int][Math]::Floor($slot / $columns) * $lineHeight
+        $split = [int]($cell * 0.46)
+        $line.key.Text = $row.name -replace '[\r\n]+', ' '
+        $line.value.Text = $result
+        $line.key.Font = $form.Typeface('Segoe UI', 10)
+        $line.value.Font = $form.Typeface('Segoe UI Semibold', 10)
+        $line.dot.Font = $form.Typeface('Segoe UI Symbol', 10)
+        $line.key.Visible = $line.dot.Visible = $line.value.Visible = $i -ge $first -and $i -lt $first + $perPage
+        Set-BoothBounds $line.key ($left + 5) $top ($split - 6) $lineHeight
+        Set-BoothBounds $line.dot ($left + $split) $top 18 $lineHeight
+        Set-BoothBounds $line.value ($left + $split + 20) $top ($cell - $split - 22) $lineHeight
     }
-    $summary.Visible = $Rows.Count -gt 0
-    $summary.BackColor = $Palette.surface
-    Set-BoothBounds $summary $X $Y $Width ($offset + 8)
-    return $offset + 8
 }
 
-function Set-Timeline($Stages, $Workflow, $Current, $ServicePosition, $Palette, $Narrow, [int]$Width) {
+function Set-Timeline($Stages, $Workflow, $Current, $ServicePosition, $Palette, [int]$Width) {
     $snapshot = $ui.status.snapshot
     $phase = $ui.status.phase
     $performed = @($snapshot.services | Where-Object { $_.state -in @('live', 'ending', 'ended', 'interrupted') }).Count
@@ -1057,9 +1085,8 @@ function Set-Timeline($Stages, $Workflow, $Current, $ServicePosition, $Palette, 
     $complete = $phase -eq 'complete' -and -not $ui.transition
     $title = if ($complete) { "$Workflow   /   Run complete" } else { "$Workflow   /   Step $($Current + 1) of $($Stages.Count)" }
     $top = Set-PanelHeader $title $phase $Palette $Width
-    $columns = if ($Narrow) { [int]($Stages.Count / 2) } else { $Stages.Count }
-    $cardWidth = [int][Math]::Floor($Width / $columns)
-    $cardHeight = 0
+    $cardWidth = [int][Math]::Floor($Width / $Stages.Count)
+    $cardHeight = if ($Width -lt 580) { 36 } else { 64 }
     for ($i = 0; $i -lt $stageList.Count; $i++) {
         $stage = $stageList[$i]
         $stage.Visible = $i -lt $Stages.Count
@@ -1075,22 +1102,16 @@ function Set-Timeline($Stages, $Workflow, $Current, $ServicePosition, $Palette, 
         }
         $stage.Text = $Stages[$i]
         $stage.AccessibleName = "$($i + 1) of $($Stages.Count), $($Stages[$i]), $flag"
-        $stage.Font = $form.Typeface($(if ($i -eq $Current) { 'Segoe UI Semibold' } else { 'Segoe UI' }), 11)
+        $stage.Font = $form.Typeface($(if ($i -eq $Current) { 'Segoe UI Semibold' } else { 'Segoe UI' }), $(if ($Width -lt 790) { 10 } else { 11 }))
         $stage.ForeColor = if ($i -eq $Current) { $Palette.text } else { $Palette.secondary }
         $stage.BackColor = $timeline.BackColor
-        $stage.ConnectLeft = ($i % $columns) -ne 0
-        $stage.ConnectRight = ($i % $columns) -ne ($columns - 1)
+        $stage.ConnectLeft = $i -gt 0
+        $stage.ConnectRight = $i -lt ($Stages.Count - 1)
         $stage.Flag = $flag
         $stage.Tag = @{ flag = $flag }
-        $measured = Measure-PanelText $stage.Text $stage.Font ($cardWidth - 10)
-        $cardHeight = [Math]::Max($cardHeight, [int]($measured + 43))
+        Set-BoothBounds $stage ($cardWidth * $i) $top $cardWidth $cardHeight
     }
-    for ($i = 0; $i -lt $Stages.Count; $i++) {
-        $left = $cardWidth * ($i % $columns)
-        $rowY = $top + ($cardHeight + 6) * [Math]::Floor($i / $columns)
-        Set-BoothBounds $stageList[$i] $left $rowY $cardWidth $cardHeight
-    }
-    return [int]($rowY + $cardHeight + 3)
+    return $top + $cardHeight + 3
 }
 
 function Get-HostTransition($Busy) {
@@ -1149,32 +1170,6 @@ function Get-TransitionRows([bool]$Starting, [bool]$Unconfirmed) {
     }
 }
 
-function Set-ProgressNotice($Palette, [string]$Message, [bool]$Checking, [int]$Width, [int]$Top) {
-    $operationDelay.Visible = [bool]$Message
-    $operationRetry.Enabled = [bool]$Message -and -not $Checking
-    if (-not $Message) { return $Top }
-    $dark = $Palette.canvas.GetBrightness() -lt 0.5
-    $operationDelay.BackColor = if ([Windows.Forms.SystemInformation]::HighContrast) { $Palette.surface }
-        elseif ($dark) { [Drawing.Color]::FromArgb(62,50,34) } else { [Drawing.Color]::FromArgb(255,243,216) }
-    $operationBar.BackColor = $Palette.caution
-    $operationMessage.ForeColor = $Palette.caution
-    $operationRetry.LinkColor = $operationRetry.ActiveLinkColor = $Palette.link
-    $operationRetry.DisabledLinkColor = $Palette.secondary
-    $height = [Math]::Max(40, (Measure-PanelText $Message $operationMessage.Font ($Width - 100)))
-    $operationMessage.Text = $Message
-    Set-BoothBounds $operationMessage 14 6 ($Width - 100) $height
-    Set-BoothBounds $operationRetry ($Width - 78) 6 70 $height
-    # Round the same bottom edge as the parent. At fractional DPI, rounding
-    # the top and height separately can put the notice one pixel outside it.
-    $noticeTop = $Top + 13
-    $bottom = $noticeTop + $height + 12
-    $topPixels = $form.Pixels($noticeTop)
-    $heightPixels = $form.Pixels($bottom) - $topPixels
-    $operationDelay.SetBounds(0, $topPixels, $form.Pixels($Width), $heightPixels)
-    $operationBar.SetBounds(0, 0, $form.Pixels(3), $heightPixels)
-    return $bottom
-}
-
 function Show-HostProgress($Action, $Palette, $Stages, $Workflow, $ServicePosition) {
     $starting = $Action -eq 'start'
     $unconfirmed = [bool]$ui.reconcile
@@ -1188,7 +1183,6 @@ function Show-HostProgress($Action, $Palette, $Stages, $Workflow, $ServicePositi
 
     if ($ui.transition.action -ne $Action) {
         $ui.transition = @{ action = $Action; timer = [Diagnostics.Stopwatch]::StartNew() }
-        $viewport.AutoScrollPosition = [Drawing.Point]::Empty
     }
     $transition = $ui.transition
     $elapsed = $transition.timer.Elapsed
@@ -1211,50 +1205,15 @@ function Show-HostProgress($Action, $Palette, $Stages, $Workflow, $ServicePositi
         $control.Visible = $false
         $control.Enabled = $false
     }
-    foreach ($control in $card,$startHint,$skipHint,$detailsToggle,$indicators,$recoveryLink,$statusHeading,$instruction,$feedback,$routeFeedback) { $control.Visible = $false }
-    $viewport.BackColor = $operation.BackColor = $Palette.canvas
-    $viewport.ForeColor = $operation.ForeColor = $Palette.text
-    $operationTitle.ForeColor = $Palette.link
-    $operationTime.ForeColor = $Palette.secondary
-
-    $width = [Math]::Max(200, [int][Math]::Floor($viewport.ClientSize.Width / $boothScale) - 32)
+    foreach ($control in $card,$startHint,$skipHint,$recoveryLink,$statusHeading,$instruction,$feedback,$routeFeedback) { $control.Visible = $false }
     $current = if ($starting) { 0 } elseif ($Action -eq 'cancel_start') { 1 } else { $Stages.Count - 1 }
-    $timelineHeight = Set-Timeline $Stages $Workflow $current $ServicePosition $Palette ($width -le 680) $width
-    Set-BoothBounds $timeline 16 12 $width $timelineHeight
-    $top = $timelineHeight + 32
-    $sideBySide = $width -ge 680
-    $left = if ($sideBySide) { [int]($width * 0.57) } else { $width }
-    $compact = $left -lt 430
-    $operationTitle.Font = $form.Typeface('Segoe UI Semibold', $(if ($compact) { 13 } else { 16 }))
-    $operationStep.Font = $form.Typeface('Segoe UI Semibold', $(if ($compact) { 19 } else { 24 }))
-    $title = if ($starting) { 'Starting Harmoni' } else { 'Stopping Harmoni' }
-    $time = 'Elapsed ' + [int][Math]::Floor($elapsed.TotalMinutes) + $elapsed.ToString('\:ss')
-    $timeWidth = 122
-    $titleHeight = Set-PanelLabel $operationTitle $title 0 0 ($left - $timeWidth - 4)
-    $timeHeight = Set-PanelLabel $operationTime $time ($left - $timeWidth) 0 $timeWidth
-    $operationTime.Height = $operationTitle.Height = [Math]::Max($operationTime.Height, $operationTitle.Height)
-    $y = [Math]::Max($titleHeight, $timeHeight) + 10
-    $y += Set-PanelLabel $operationStep $step 0 $y $left
-    $y += 13
-    $operationMeter.Visible = -not $unconfirmed
-    if (-not $unconfirmed) {
-        Set-BoothBounds $operationMeter 0 $y $left 7
-        $y += 17
-    }
-    $operationHint.Visible = -not $starting
-    if (-not $starting) { $y += Set-PanelLabel $operationHint 'Keep this PC on.' 0 $y $left }
-    $y = Set-ProgressNotice $Palette $notice $checking $left $y
-    Set-BoothBounds $operation 16 $top $left $y
-    $operation.Visible = $true
-
+    $frame = Set-PanelFrame
+    Set-ProgressCard
     $stamp = if ($starting) { 'Waiting for the first site check' }
         elseif ($ui.statusAt) { 'Last known status - ' + $ui.statusAt.ToOffset([TimeSpan]::FromHours(8)).ToString('HH:mm:ss') + ' SGT' }
         else { 'Last known status' }
     $rows = @(Get-TransitionRows $starting $unconfirmed)
-    $summaryX = if ($sideBySide) { $left + 37 } else { 16 }
-    $summaryY = if ($sideBySide) { $top } else { $top + $y + 15 }
-    $height = Set-PanelSummary $rows $Palette $summaryX $summaryY ($width + 16 - $summaryX) $stamp
-    $content.Size = New-BoothSize ($width + 32) ([Math]::Max(($top + $y), ($summaryY + $height)) + 20)
+    Set-PanelFooter $rows $stamp
 }
 
 function Update-PanelLayout {
@@ -1268,15 +1227,17 @@ function Update-PanelLayout {
     if ($state.service_name -and $state.service_name -notin @('KU1', 'KU2')) { $workflow = $state.service_name }
     if ($workflow -ne 'KU workflow') { $stages = @('Start server', 'Audio input', $workflow, 'Finish') }
     $servicePosition = if ($name -eq 'KU2' -and $stages.Count -eq 6) { 4 } else { 2 }
+    $availableWidth = [Math]::Max(318, [int][Math]::Floor($viewport.ClientSize.Width / $boothScale) - 32)
+    $viewHeight = [int][Math]::Floor($viewport.ClientSize.Height / $boothScale)
+    $narrow = $availableWidth -lt 688
+    $viewport.BackColor = $content.BackColor = $palette.surface
+    $viewport.ForeColor = $palette.text
     $action = Get-HostTransition $busy
     if ($action) {
         Show-HostProgress $action $palette $stages $workflow $servicePosition
         return
     }
-    if ($ui.transition) {
-        $ui.transition = $null
-        $viewport.AutoScrollPosition = [Drawing.Point]::Empty
-    }
+    $ui.transition = $null
     $operation.Visible = $false
     $ui.drawnStep = $ui.job.progress.step
     $current = 0
@@ -1414,15 +1375,10 @@ function Update-PanelLayout {
             elseif ($busy -in @('routes','retry_connector') -and $ui.status.routes.admin.local -eq 'ready') { 'Local Admin remains available during the check.' }
             else { 'Keep this PC on while the controller confirms the result.' }
     }
-    $availableWidth = [Math]::Max(200, [int][Math]::Floor($viewport.ClientSize.Width / $boothScale) - 32)
-    $narrow = $availableWidth -le 680
-    $timelineHeight = Set-Timeline $stages $workflow $current $servicePosition $palette $narrow $availableWidth
-    Set-BoothBounds $timeline 16 0 $availableWidth $timelineHeight
-    $inset = if ($narrow) { 12 } else { 26 }
-    $controlWidth = $availableWidth - 2 * $inset
-    $controlX = 16 + $inset
-    $cardTop = $timelineHeight + 12
-    $statusY = $cardTop + $inset
+    $frame = Set-PanelFrame
+    $controlWidth = $availableWidth - 2 * $frame.inset
+    $controlX = 16 + $frame.inset
+    Set-BoothBounds $card 16 $frame.top $availableWidth $frame.height
     $card.Visible = $true
     $card.BackColor = $palette.field
     foreach ($label in $statusHeading,$instruction,$startHint,$skipHint,$feedback,$routeFeedback) {
@@ -1430,23 +1386,6 @@ function Update-PanelLayout {
         $label.ForeColor = $palette.secondary
     }
     $statusHeading.ForeColor = $palette.text
-    $statusHeading.Font = if ($narrow) { $compactStatusFont } else { $wideStatusFont }
-    $actionY = $statusY
-    $headingHeight = Set-PanelLabel $statusHeading $head $controlX $actionY $controlWidth
-    if ($stages.Count -eq 6 -and ($phase -eq 'running' -or $mainAction -eq 'start')) {
-        $reserve = Measure-PanelText 'Check KU2 in the Admin Dashboard' $statusHeading.Font $controlWidth
-        $headingHeight = [Math]::Max($headingHeight, $reserve)
-    }
-    $actionY += $headingHeight
-    $actionY += 8
-    $instructionHeight = Set-PanelLabel $instruction $next $controlX $actionY $controlWidth
-    if ($stages.Count -eq 6 -and ($phase -eq 'running' -or $mainAction -eq 'start')) {
-        $reserve = Measure-PanelText 'This starts the Viewer, Admin and Verifier sites. Start live captions separately in Admin.' $instruction.Font $controlWidth
-        $instructionHeight = [Math]::Max($instructionHeight, $reserve)
-    }
-    $actionY += [Math]::Max(68, $instructionHeight)
-    $actionY += 10
-
     $routeFailures = @()
     if ($phase -eq 'running') {
         foreach ($role in 'Viewer','Admin','Verifier') {
@@ -1457,8 +1396,8 @@ function Update-PanelLayout {
         }
     }
     $messages = @()
-    if ($routeFailures) { $messages += 'Check public access for ' + ($routeFailures -join ', ') + '.' }
     if ($fault) { $messages += $fault }
+    if ($routeFailures) { $messages += 'Check public access for ' + ($routeFailures -join ', ') + '.' }
     if ($ui.error) { $messages += $ui.error }
     elseif ($phase -eq 'recovery' -and $ui.status.last_command_error) { $messages += $ui.status.last_command_error }
     if ($phase -eq 'running' -and $ui.status.error) { $messages += $ui.status.error }
@@ -1470,8 +1409,7 @@ function Update-PanelLayout {
         $stamp = if ($ui.statusAt) { ' at ' + $ui.statusAt.ToOffset([TimeSpan]::FromHours(8)).ToString('HH:mm:ss') + ' SGT' } else { '' }
         $messages += "Checking status. Last confirmed step$stamp. Shutdown is locked until we reconnect."
     }
-    $actionY += Set-PanelLabel $feedback ($messages -join [Environment]::NewLine) $controlX $actionY $controlWidth
-    if ($messages.Count) { $actionY += 10 }
+    $feedback.Text = $messages -join [Environment]::NewLine
     $dark = $palette.canvas.GetBrightness() -lt 0.5
     if ($phase -eq 'checking' -and -not $busy) {
         $waiting = if ($ui.waitingSince -and ([DateTime]::UtcNow - $ui.waitingSince).TotalSeconds -ge 15) {
@@ -1489,14 +1427,11 @@ function Update-PanelLayout {
         $routeFeedback.Text = ''
         $routeFeedback.AccessibleName = ''
     }
-    $actionY += Set-PanelLabel $routeFeedback $routeFeedback.Text $controlX $actionY $controlWidth
-    if ($routeFeedback.Text) { $actionY += 10 }
     $focusAdmin = $primary.Focused -and $primary.Tag -eq 'admin' -and $secondAction -eq 'admin'
-    $actionY = Set-PanelActions $actionY
+    $actionY = Set-PanelActions
+    Set-PanelInstructions $actionY
     if ($focusAdmin) { [void]$secondary.Focus() }
-    Set-BoothBounds $card 16 $cardTop $availableWidth ($actionY - $cardTop)
     Set-MaintenanceState -Busy:([bool]$busy)
-    $summaryY = Set-Indicators ($actionY + 16)
     $rows = @()
     if ($phase -eq 'stopped' -and $setup) {
         $rows = @(foreach ($row in $setup.rows) {
@@ -1508,21 +1443,16 @@ function Update-PanelLayout {
         })
     } elseif ($state) {
         foreach ($outcome in $outcomes) {
+            if ($phase -eq 'running' -and $outcome.service_id -eq $state.service_id) { continue }
             $rows += @{ name = "$($outcome.service_name) recording"; result = (Get-RecordingResult $outcome); issue = ($outcome.state -in @('failed','recoverable')) }
         }
         if ($phase -eq 'running' -and $current -eq 3) { $rows += @{ name = 'KU2'; result = 'Awaiting start' } }
         if ($phase -eq 'complete' -and $ui.status.completed_command -eq 'skip_ku2') { $rows += @{ name = 'KU2'; result = 'Skipped' } }
-        $rows += @{ name = 'Host'; result = $phase; issue = ($phase -in @('recovery','interrupted')) }
         if ($phase -eq 'running') {
-            if ($state.state -in @('starting','live','reconnecting')) {
-                $signal = switch ($state.input.signal) {
-                    'moving' { 'Signal detected' }
-                    'quiet' { 'No signal' }
-                    default { 'Input unavailable' }
-                }
-                $rows += @{ name = 'Audio input'; result = $signal; issue = ($state.input.signal -ne 'moving') }
-                $rows += @{ name = 'Captions'; result = $state.captions.caption_state; issue = ($state.captions.caption_state -eq 'reconnecting') }
-            }
+            # Audio, captions and the current recording are already pinned
+            # above Details. Group the six route checks on the first page.
+            $otherRows = $rows
+            $rows = @()
             foreach ($scope in 'Public','Local') {
                 foreach ($role in 'Viewer','Admin','Verifier') {
                     $display = Get-RouteDisplay $ui.status.routes.$role $scope
@@ -1531,18 +1461,15 @@ function Update-PanelLayout {
                     $rows += @{ name = $label; result = $display.result; check = $display.check; issue = ($display.check -ne 'passed') }
                 }
             }
+            $rows += $otherRows
+        } else {
+            $rows += @{ name = 'Host'; result = $phase; issue = ($phase -in @('recovery','interrupted')) }
         }
         if ($state.handoff.text) { $rows += @{ name = 'Hosted transcript'; result = $state.handoff.text; informational = $true } }
         if ($state.handoff.eligibility) { $rows += @{ name = 'Hosted reader access'; result = $state.handoff.eligibility; informational = $true } }
         if ($state.handoff.audio) { $rows += @{ name = 'Hosted verifier clips'; result = $state.handoff.audio; informational = $true } }
     }
-    $summaryHeight = Set-PanelSummary $rows $palette 16 $summaryY $availableWidth
-    $showAll = $ui.detailsOpen -or ($phase -eq 'stopped' -and -not $setup.complete) -or $phase -in 'recovery','interrupted'
-    $summary.Visible = $showAll -and $rows.Count -gt 0
-    if (-not $showAll) { $summaryHeight = 0 }
-    $content.Size = New-BoothSize ($availableWidth + 32) ($summaryY + $summaryHeight + 15)
-    $viewport.BackColor = $content.BackColor = $palette.surface
-    $viewport.ForeColor = $palette.text
+    Set-PanelFooter $rows
 }
 
 function Get-PanelSetup {
@@ -1556,7 +1483,7 @@ function Get-PanelSetup {
 }
 
 function Show-Status {
-    if ($ui.drawing) { return }
+    if ($ui.drawing -or $form.WindowState -eq 'Minimized') { return }
     $ui.drawing = $true
     $content.SuspendLayout()
     try { Update-PanelLayout }

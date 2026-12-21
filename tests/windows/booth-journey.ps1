@@ -30,8 +30,8 @@ $required = @(
     'Get-PanelAction','Start-NextRequest','Invoke-Controller','Complete-PanelRequest','Resolve-PanelReceipt',
     'Get-CommandPayload','Get-ProgressText','Get-RouteTime','Get-SiteVerdict','Get-RecordingResult','New-SupportReport',
     'Get-Palette','Format-PanelStatus','Set-StopButtonStyle','Get-RouteDisplay','Measure-PanelText',
-    'Set-PanelLabel','Set-PanelSummary','Set-Timeline','Update-PanelLayout','Show-Status','Show-HostProgress',
-    'Get-StepDelay','Get-TransitionRows','Invoke-ProgressRetry','Set-ProgressNotice','Get-HostTransition',
+    'Set-PanelSummary','Set-Timeline','Update-PanelLayout','Show-Status','Show-HostProgress',
+    'Get-StepDelay','Get-TransitionRows','Invoke-ProgressRetry','Get-HostTransition',
     'Write-ControllerStep'
 )
 foreach ($scriptName in 'ControlPanel','Controller') {
@@ -134,20 +134,36 @@ function Initialize-ScreenHandles($Control) {
     foreach ($child in $Control.Controls) { Initialize-ScreenHandles $child }
 }
 
+function Test-VisibleInPanel($Control) {
+    # The fixture never shows its form. Check local visibility overrides.
+    while ($Control -and $Control -ne $form) {
+        if ([ComponentModel.TypeDescriptor]::GetProperties($Control)['Visible'].ShouldSerializeValue($Control)) { return $false }
+        $Control = $Control.Parent
+    }
+    return $Control -eq $form
+}
+
 function Test-Screen([string]$Name, [string]$Heading, [int]$Stage, [int]$Seconds = 0) {
     # Freeze the synthetic elapsed time only. The pipe continues on its own deadline.
     $ui.statusAt = [DateTimeOffset]'2026-12-13T12:04:16+08:00'
     if ($ui.transition) { $ui.transition.timer = @{ Elapsed = [TimeSpan]::FromSeconds($Seconds) } }
     foreach ($appearance in 'Day','Night') {
         foreach ($width in 350,1060) {
-            $form.ClientSize = New-BoothSize $width 650
+            $form.ClientSize = [Drawing.Size]::new($width,650)
             $form.PerformLayout()
             Show-Status
             $headingControl = if ($ui.transition) { $operationStep } else { $statusHeading }
+            $pane = if ($ui.transition) { $operation } else { $card }
+            $showLinks = $ui.status.phase -eq 'running' -and -not $ui.transition
+            $area = [Drawing.Rectangle]::Inflate($content.ClientRectangle, 2, 2)
             if ($headingControl.Text -cne $Heading -or ($Stage -ge 0 -and $stageList[$Stage].Tag.flag -ne 'Now') -or
-                (($ui.transition -or $ui.detailsOpen) -and $summary.Bottom -gt $content.Height) -or $summary.Right -gt $content.Width -or
-                $summary.Bounds.IntersectsWith($timeline.Bounds)) { throw "Incorrect $Name layout at $width." }
-            if ($ui.transition -and ($operation.Bounds.IntersectsWith($summary.Bounds) -or $primary.Enabled -or
+                $viewport.AutoScroll -or $content.Bottom -gt $viewport.ClientSize.Height + 2 -or
+                $content.Right -gt $viewport.ClientSize.Width + 2 -or -not $area.Contains($pane.Bounds) -or
+                -not $area.Contains($detailsToggle.Bounds) -or -not (Test-VisibleInPanel $detailsToggle) -or
+                $ui.detailsOpen -or (Test-VisibleInPanel $summary) -or (Test-VisibleInPanel $publicLinks) -ne $showLinks) {
+                throw "Incorrect $Name layout at $width."
+            }
+            if ($ui.transition -and ($operation.Bounds.IntersectsWith($timeline.Bounds) -or $primary.Enabled -or
                 $publicLinks.Enabled -or $tunnelMenu.Enabled -or $operationStep.Font.Size -le $operationTitle.Font.Size)) {
                 throw "Stale actions or overlapping progress at $Name."
             }
@@ -213,8 +229,18 @@ try {
     $snapshot.recording_outcomes = @($ku1)
     Send-FixtureStatus $status
     Test-Screen ku1 'Check KU1 in the Admin Dashboard' 2
+    # Keep an operator's open diagnostics in place across a real status poll.
+    $ui.detailsOpen = $true
+    Show-Status
     $status.routes.admin.public = 'unavailable'
     Send-FixtureStatus $status
+    if (-not $ui.detailsOpen -or -not (Test-VisibleInPanel $summary) -or
+        $summary.Bounds.IntersectsWith($card.Bounds) -or $summary.Bounds.IntersectsWith($detailsToggle.Bounds) -or
+        $summary.Bottom -gt $content.ClientSize.Height + 2 -or $summary.Right -gt $content.ClientSize.Width + 2) {
+        throw 'A public route change closed Details or obscured the current action.'
+    }
+    $ui.detailsOpen = $false
+    Show-Status
     if ($openLocal.Tag -ne 'local' -or -not $openLocal.Enabled -or $ui.status.snapshot.service_id -ne 'KU1') {
         throw 'A lost public route did not offer local control of KU1.'
     }

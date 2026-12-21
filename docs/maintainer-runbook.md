@@ -26,7 +26,7 @@ Keep the current booth inventory and recovery credentials in the private GPBB pr
 
 ## Verify the Admin browser
 
-1. Check the Windows default browser and its HTTPS association. Try **Go to Admin Dashboard** and **Maintenance → Open public Admin Dashboard**. Compare the destination with **Public links**. If local Admin works, keep it open while checking the public route. Restoring the route should leave local Admin in front.
+1. Check the Windows default browser and its HTTPS association. Try **Go to Admin Dashboard** and **Maintenance → Open public Admin Dashboard**. Compare the destination with the Admin address under **See public links**. If local Admin works, keep it open while checking the public route. Restoring the route should leave local Admin in front.
 2. Use a browser with Web Locks and working site storage. Open tabs A, B and C for the same Admin site in that order. Refresh A while B and C wait. A should retain control. Close A. B should proceed automatically. Close B and check C. A successor reads the latest session, so sign in again if prompted and confirm the host state before issuing a command.
 3. If a tab appears stuck, check other windows and close the unresponsive tab. After a crash, verify the successor reconnects to the original live service. A private rehearsal ends with its connection. If the browser reports limited checks, keep one tab open and verify browser permissions before relying on automatic handover.
 

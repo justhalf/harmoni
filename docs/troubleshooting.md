@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Expand **Details** below the Control Panel buttons for recent checks and recording information. Urgent faults and recovery actions stay visible when you collapse it. Use **Diagnostics → Show component status** for individual services.
+Open **Details** at the bottom of the panel for recent checks. Use **Previous** and **Next** if there are more results. Details stays open until you collapse it or close the panel. Urgent faults and recovery actions stay visible either way.
 
 | What you see | First action | Recovery evidence |
 | --- | --- | --- |
@@ -13,8 +13,8 @@ Expand **Details** below the Control Panel buttons for recent checks and recordi
 | Input level is flat or unavailable | Ask someone to speak, then check the intended input and channel in Admin. Check the saved connector and permissions if unavailable. | The expected channel moves when speech returns. |
 | Translation is reconnecting | Keep the current service running. Check component status and a separate Viewer phone. | The same service resumes with earlier text still present. |
 | Live captions lag or show **Caption gap** | Check the input level in Admin and compare live captions on a separate Viewer phone. Note the service and time for the maintainer if the gap repeats. | New captions catch up. Play the corresponding local recording to recover speech that was skipped in live captioning. |
-| One public route fails | Select **Public links → Test public links**. If Admin is affected, choose **Open local Admin Dashboard** from the booth and sign in. | The local dashboard shows the same active service and recording. An Access prompt still requires verification. |
-| Local tests pass but public sites show **origin unavailable (502)** | Open **Maintenance → Public links and tunnel settings**. Check that each Cloudflare service uses the displayed HTTP destination. For existing localhost routes, see [Windows setup](windows-setup.md) before changing ports. | After starting Harmoni, **Public links → Test public links** reports all three sites ready. |
+| One public route fails | Select **See public links → Test public links**. If Admin is affected, choose **Open local Admin Dashboard** from the booth and sign in. | The local dashboard shows the same active service and recording. An Access prompt still requires verification. |
+| Local tests pass but public sites show **origin unavailable (502)** | Open **Maintenance → Public links and tunnel settings**. Check that each Cloudflare service uses the displayed HTTP destination. For existing localhost routes, see [Windows setup](windows-setup.md) before changing ports. | After starting Harmoni, **See public links → Test public links** reports all three sites ready. |
 | Both Admin routes fail during a live service | Keep running while rechecking the routes. If the live service must end, choose **Review emergency stop...** from the failure notice. Verify the service name before confirming. | The interrupted service, capture outcome and pending day closure stay separate. |
 | Recording is pending or cannot be verified | Keep the booth PC on. Check space, drive and permissions. Use **Retry recording export** if the controller offers it. | The matching recording is playable and the panel confirms local safety. |
 | A verifier clip is unavailable | Continue checking the passage in text. Flag uncertain wording for a later check. | The same private passage stays available for review. |
@@ -27,7 +27,7 @@ The live provider receives a keepalive when no audio frames arrive for five seco
 - If you see **Admin Dashboard is already open**, look for the first Admin tab in your other windows and close the waiting tab. If needed, open **Can’t find the other tab?** and choose **Check again** to check for changes while keeping your place. Switching windows or refreshing the active tab leaves it in control.
 - If the original tab stops responding, close it in the browser. The next waiting tab opens automatically after a short pause. Confirm the service name and sign in if prompted. A live session continues. Closing or refreshing a private rehearsal ends it.
 - If you see **Tab checks are limited**, keep just one Admin tab open. Ask a maintainer to check the booth browser settings before the next service.
-- If Admin did not open, choose **Go to Admin Dashboard**. If the public test passes, check the default browser and try the address in **Public links**. If the app fails to load, restore connectivity and choose **Reload Admin**. For a public outage, use the local Admin link on the booth.
+- If Admin did not open, choose **Go to Admin Dashboard**. If the public test passes, check the default browser and try the address in **See public links**. If the app fails to load, restore connectivity and choose **Reload Admin**. For a public outage, use the local Admin link on the booth.
 
 ## Report a problem without booth internet
 
