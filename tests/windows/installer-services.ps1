@@ -67,9 +67,9 @@ $nginx, $connector = $dedicated
 try {
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $wrapper))
     [IO.File]::WriteAllText($wrapper, 'fixture')
-    foreach ($scenario in @('fresh', 'repeat', 'legacy', 'partial')) {
+    foreach ($scenario in @('fresh', 'repeat', 'repair', 'partial')) {
         $calls.Clear()
-        if ($scenario -eq 'legacy') {
+        if ($scenario -eq 'repair') {
             $registry[$nginx].StartName = 'LocalSystem'
             $registry[$nginx].PathName = $registry[$nginx].PathName.Trim('"')
         }
@@ -93,7 +93,7 @@ try {
         }
     }
 
-    # Move a stopped legacy pair in place and simulate a retry between services.
+    # Move a stopped service pair in place and simulate a retry between services.
     $previousProgram = $program
     $program = $registeredProgram = Join-Path $root 'Different installation folder'
     [void][IO.Directory]::CreateDirectory((Join-Path $program 'tools'))
@@ -145,6 +145,12 @@ try {
         $nested = Join-Path $defaultProgram 'deploy/windows/launcher'
         [void][IO.Directory]::CreateDirectory($nested)
         Initialize-ProgramFolder $defaultProgram -Create
+        # Program names alone do not establish ownership of a directory.
+        [IO.File]::WriteAllText((Join-Path $defaultProgram 'release.json'), '{}')
+        $installer = Join-Path $defaultProgram 'deploy/windows/installer'
+        [void][IO.Directory]::CreateDirectory($installer)
+        [IO.File]::WriteAllText((Join-Path $installer 'Install-Harmoni.ps1'), '')
+        if (Test-ProgramInstallation $defaultProgram) { throw 'Accepted a folder without an installation inventory.' }
         $unowned = Join-Path $nested 'keep.txt'
         [IO.File]::WriteAllText($unowned, 'keep')
         try { Initialize-ProgramFolder $defaultProgram -Create; throw 'Accepted unrelated files.' }

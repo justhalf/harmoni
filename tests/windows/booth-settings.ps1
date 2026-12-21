@@ -21,8 +21,7 @@ function ConvertFrom-SecureString {
 }
 function Read-ProfilePrivateValue([string]$Cipher) { return $protected[$Cipher] }
 function New-PrivateInvitationKey { return 'fixture-invitation' | ConvertFrom-SecureString }
-function Read-BoothAudienceAccess { throw 'Setup tried to read the audience database.' }
-function Invoke-BoothAudiencePassphrase { throw 'Setup tried to change the audience passphrase.' }
+function Invoke-BoothAudiencePassphrase { throw 'Setup tried to use the audience database.' }
 function Start-AudioHelper { throw 'Saving a setup step should not launch a helper.' }
 
 try {
@@ -92,9 +91,8 @@ try {
         throw 'A failed write check replaced the last good folder.'
     }
 
-    # A restored profile may have an unreadable legacy passphrase and a saved input.
+    # Saving access must preserve the mixer and recording selections.
     $prefs | Add-Member -NotePropertyMembers @{
-        audience_passphrase = 'opaque-legacy'
         audio_device = @{ name = 'Mixer' }
         audio_test = @{ state = 'Listening' }
     }
@@ -105,8 +103,8 @@ try {
         throw 'Saved folder, audio and key checks should be distinct from the remaining checks.'
     }
     if (-not (Get-BoothSetup).key -or $access.recordings_directory -ne $first -or
-        $access.audience_passphrase -ne 'opaque-legacy' -or $access.audio_device.name -ne 'Mixer') {
-        throw 'Saving access lost the recording selection, legacy access or input.'
+        $access.audience_passphrase -or $access.audio_device.name -ne 'Mixer') {
+        throw 'Access settings must stay separate from recordings, input and audience access.'
     }
     Save-BoothRecordingFolder $second
     $changed = Read-JsonFile $PrivateSettings
@@ -123,7 +121,7 @@ try {
     if ((Get-BoothSetup).rows[4].check -ne 'failed') { throw 'A failed audio check was not flagged.' }
     if ((Get-BoothSetup).key -or $updated.soniox_key -ceq $access.soniox_key -or
         $updated.admin_password -cne $access.admin_password -or $updated.invitation_key -cne $access.invitation_key -or
-        $updated.signing_secret -cne $access.signing_secret -or $updated.audience_passphrase -ne 'opaque-legacy') {
+        $updated.signing_secret -cne $access.signing_secret -or $updated.audience_passphrase) {
         throw 'Changing the Soniox key retained stale verification or replaced unrelated credentials.'
     }
 } finally {

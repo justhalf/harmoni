@@ -1,32 +1,41 @@
 # Windows setup
 
-Install from the approved release in a maintenance window. First record the current booth profile and test the rollback described in [Release and migration](releases-and-migration.md).
+Sign in to the Windows account the AV team will use. Have the GPBB Cloudflare connector token, Soniox project key and mixer ready. The installer includes nginx and cloudflared.
 
-For a qualification build, open a successful run and download the `.exe` under **Artifacts**. [Windows package workflow](https://github.com/justhalf/harmoni/actions/workflows/windows-package.yml)
+## Install Harmoni
 
-## Install for the AV account
+1. Download the x64 installer and its SHA-256 checksum from [Windows releases](https://github.com/justhalf/harmoni/releases). Verify the checksum, then double-click **GPBB-Harmoni-Setup-…-win-x64.exe**.
+2. Choose **Next**. Check the Windows account and keep the suggested folder or browse to a dedicated, empty local folder. Choose **Next → Install**. A maintainer can approve the Windows prompt.
+3. At **Installation complete**, leave **Open the Harmoni Control Panel when I finish** selected and choose **Finish**.
 
-1. Sign in to the intended AV profile. If Harmoni is running, stop it and close the Control Panel. Double-click **GPBB-Harmoni-Setup-…-win-x64.exe** and choose **Next**.
-2. Check the Windows account. Keep the installation folder or use **Browse** to choose a dedicated, protected folder on a local drive such as `D:\GPBB Harmoni`. You can also type the path. Choose **Next** to review the changes, then **Install**. A maintainer can approve the Windows prompt with a separate administrator account.
-3. Keep the setup window open. If the folder contains other files, choose **Retry** to return to folder selection. Type a new path or choose an empty folder, then select **Next** and check the full path before you install. For other interruptions, retry from the same AV profile with the same destination. Setup updates existing Harmoni services and installs missing ones. If a service belongs to another installation, ask a maintainer to check its path.
-4. If program files are missing, run the installer again and keep the registered folder. If the installation inventory is missing too, setup checks the remaining files against the saved repair package. If it cannot verify them, choose a new empty folder. Setup redirects services and shortcuts to the new folder and leaves the previous copy on disk. Your recordings and preferences stay in place.
-5. On the **Complete** page, choose **Finish** to open the Harmoni Control Panel. To open it later from the Start menu, clear **Open the Harmoni Control Panel when I finish** first. Opening the panel leaves hosting stopped.
-
-Check both the **Start Harmoni** shortcut on the AV desktop and **Harmoni Control Panel** in the Start menu. Each opens or focuses the same window. After installation, upgrade or repair, both should leave **Server off** until you choose **Start server**.
+To return later, open **Start Harmoni** on the desktop or **Harmoni Control Panel** in the Start menu. Both open the same window. Hosting stays off until you choose **Start server**.
 
 ## Finish booth setup
 
-Choose **Continue setup** in the stopped Control Panel. A green checkmark or filled circle means a check passed. A hollow amber circle means a check is pending, blue dots mean it is running, and a red cross means it failed. Each indicator also has a text description. Reopen this guide from **Help → Windows setup**.
+Choose **Continue setup** in the Control Panel. You can resume any unfinished check later.
 
-1. Choose **Configure tunnel**. Make sure two named maintainers have scoped access to the existing GPBB connector or its private vault entry. Use [Cloudflare Tunnels](https://dash.cloudflare.com/?to=/:account/tunnels) to select the account and tunnel. Confirm **I have set up the accounts** and paste the connector token. Check the character count. The token is masked by default. If the screen is private, select **Show token** to review what you pasted. Saving hides it again. Check public routes when hosting to confirm the token works.
-2. Choose **Set access**. In the masked **Set Admin Dashboard Password** field, enter the password operators will use to sign in and start or end sessions. Enter the Soniox project key. Japan is selected initially. For a different project, open **Region → + Setup region...** and choose or paste the official Soniox API or real-time server URL. Choose **Use region**, then enter the key for that region. Choose **Check key** to verify access with synthetic silence. Wait for the green **Real-time access verified** result and choose **Save access**. Changing the key or region requires another check. You can set up access and recordings without an audience passphrase.
-3. Choose **Choose folder** or **Change folder**, then browse or type a recording folder. **Save folder** creates it if needed and tests write access. Use **Open folder** to check the location in File Explorer.
-4. Choose **Choose input** and scroll through **KU audio input** to select the mixer. The audio test starts off. Choose **Start audio test**, speak and look for **Signal detected** and a moving level. The test follows your selection if you switch inputs. **No signal** means the input is silent. If it is busy, close other audio apps. For a disconnected device, reconnect it and choose **Refresh devices**. If two inputs look identical, select a different host input. **Stop audio test** keeps the last test result. **Save this audio input** stores the choice and result. You can do this before setting up access.
-5. After saving access, choose **Test locally**. The panel shows elapsed time while it checks Viewer, Admin sign-in and Verifier. When hosting is stopped, this test uses temporary data and keeps the public connector closed. **Local check passed** appears after all three sites respond and the temporary host shuts down. If the test fails, review the reason and choose **Maintenance → Test locally** to retry. **Diagnostics → Show component status** lists the latest result for each site.
-6. Choose **Start server** once setup passes. Public Admin opens once in the default browser when ready. Sign in, then select **Public links → Test public links** in the Control Panel to recheck all three links. If the public Admin check fails, **Open local Admin Dashboard** controls the same session from this PC.
-7. Rehearse both private sources and end rehearsal. Before starting KU1, try **Shut down Harmoni... → Shut down Harmoni**. Check that the panel returns to **Server off** with both services still ahead. Follow the [KU quick guide](ku-quick-guide.md) on the booth PC and a separate cellular phone before the first service.
+1. **Configure tunnel**. Select the existing GPBB tunnel in [Cloudflare Tunnels](https://dash.cloudflare.com/?to=/:account/tunnels). Confirm **I have set up the accounts** once the maintainers have access. Paste only the connector token and choose **Save connector token**.
+2. **Set access**. Enter the Admin Dashboard password in the masked field. Enter the Soniox project key for the selected region. Japan is the default. Choose **Check key**, wait for **Real-time access verified**, then choose **Save access**.
+3. **Choose folder**. Select where to keep recordings. **Save folder** checks that Harmoni can write there.
+4. **Choose input**. Scroll through **KU audio input** and select the mixer. The test starts off. Choose **Start audio test**, ask someone to speak and look for a moving level and **Signal detected**. The meter follows your selection if you switch inputs. Choose **Save this audio input**.
+5. **Test locally**. Wait for **Local check passed**. This checks Viewer, Admin and Verifier with the public tunnel closed.
 
-**Maintenance → Public links and tunnel settings** shows each public hostname and its HTTP destination. Use the copy icon beside the public URL, localhost address or dedicated loopback address. For a new tunnel, copy the HTTP origin and keep the public hostname. The example Viewer, Admin and Verifier origins use `127.0.0.1` ports 18191, 18192 and 18193 respectively. Harmoni also listens on `localhost` for Viewer (80), Admin (8080) and Verifier (8090) over IPv4 and IPv6. Setup configures both sets of addresses automatically and leaves your Cloudflare tunnel settings unchanged. If setup reports an occupied port, have the maintainer check which program owns it before retrying. Manual edits to nginx.conf can be replaced during an upgrade.
+## Check the public sites
+
+Choose **Start server**. Sign in when Admin opens in the default browser. In the Control Panel, choose **Public links → Test public links**. Before the first service, follow the [KU quick guide](ku-quick-guide.md) to rehearse and check the Viewer on a phone using cellular data.
+
+## If a check fails
+
+- **Installation folder**. Choose **Retry** and select an empty folder. If setup was interrupted, retry from the same Windows account. For missing files, see [repair and recovery](releases-and-migration.md).
+- **Connector token**. Confirm that two named maintainers have access to the connector or its private vault entry. On a private screen, use **Show token** to check the pasted value. The public site test confirms the connection.
+- **Soniox key**. If the project uses another region, choose **Region → + Setup region...**, select or paste the official server URL and choose **Use region**. Enter the matching key and check again. The test uses synthetic silence.
+- **Audio**. For **No signal**, check the mixer and channel. Close other audio apps if the input is busy. Reconnect a missing device and choose **Refresh devices**.
+- **Local sites**. Open **Diagnostics → Show component status** to identify the failed site. Retry with **Maintenance → Test locally**.
+- **Public Admin**. Use **Open local Admin Dashboard** to control the same session from the booth. See [Troubleshooting](troubleshooting.md) for connection checks.
+
+## Tunnel settings for maintainers
+
+**Maintenance → Public links and tunnel settings** shows each public hostname and its HTTP destination. Use the copy icon beside the public URL, localhost address or dedicated loopback address. For a new tunnel, copy the HTTP origin and keep the public hostname. The example Viewer, Admin and Verifier origins use `127.0.0.1` ports 18191, 18192 and 18193 respectively. Harmoni also listens on `localhost` for Viewer (80), Admin (8080) and Verifier (8090) over IPv4 and IPv6. Setup configures both sets of addresses automatically and leaves your Cloudflare tunnel settings unchanged. If setup reports an occupied port, have the maintainer check which program owns it before retrying. Setup can replace manual edits to nginx.conf during an update.
 
 The [example profile](../deploy/windows/site-profile.example.json) defines local Viewer, Admin and Verifier ports 18291, 18292 and 18293. Check the installed profile before using those addresses. Maintainers can set `cloudflare_account_id` to the 32-character account ID to open that account's Tunnels page directly. Leave it empty to choose an account in Cloudflare. Keep credentials and production reports in the private booth handover.
 

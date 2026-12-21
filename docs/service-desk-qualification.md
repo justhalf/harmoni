@@ -7,7 +7,7 @@ The following paths exercise a service from booth setup to private review. Use s
 | Path to exercise | Expected result | Regression coverage |
 | --- | --- | --- |
 | Start a new booth twice concurrently, then restart next week | Both starts use one booth-specific passphrase. Another booth gets its own. | Backend audience access |
-| Upgrade a booth with a configured passphrase, rotate it in Admin under Audience passphrase, restart with the old configuration | The rotated value still admits readers. The old value and revoked reader session are rejected. | Backend audience access, three-role browser check |
+| Rotate the booth passphrase under Audience passphrase in Admin, then restart hosting | The rotated value still admits readers. The old value and revoked reader session are rejected. | Backend audience access, three-role browser check |
 | Change the passphrase from Windows settings, then from the dashboard | Both screens read the last saved value, including non-ASCII characters. | Windows helper and backend audience access |
 | Interrupt a passphrase save, or lose its HTTP response after it commits | A storage failure rolls back reader revocation. The dashboard rechecks the active value after a lost reply. | Backend audience access, Admin |
 | Open More on a narrow screen, then switch between dashboards | Service controls, dashboards and account controls form distinct groups. The public view links are inside the respective dashboards. | Admin, phone Chromium |
@@ -45,7 +45,8 @@ Run these checks outside worship using a test installation. Use the booth displa
 
 | Exercise | Required result |
 | --- | --- |
-| Open each shortcut twice after clean install, upgrade and repair. Try with the browser open and closed. | One panel stays at **Server off**. Press **Start server** twice quickly. One host starts and public Admin opens once when ready. Record the launch time. No live session starts. |
+| Install on a clean PC. Choose **Finish** at **Installation complete**. Open each shortcut twice. | One panel opens with hosting off. **Continue setup** leads to the remaining checks. |
+| After setup passes, press **Start server** twice quickly. Test with the browser open and closed, then repeat after repair. | One host starts and public Admin opens once when ready. Record the launch time. No live session starts. |
 | At step 2, dismiss shutdown, then confirm it. Repeat with a failed stop and with KU1 starting on another device during confirmation. | Dismissal keeps hosting. Only a verified stop returns to step 1, including after reopen. Neither service is completed or skipped. A stale confirmation cannot end KU1. |
 | During KU1 and KU2, inspect the locked action, Maintenance menu and **Details** drawer. Interrupt a public route with the drawer closed. | The lock names the service. Restricted settings explain why they are disabled. Safe links remain usable. Details starts collapsed, retains the operator’s choice across refreshes and never hides urgent recovery. The live service stays current. |
 | End KU1. Try **Keep hosting**, then prepare for KU2. Test a KU1-only run separately. | **Wait for KU2** leaves the current window in front. Admin stays primary on the right. The red shutdown option on the left explains when to use it. Confirming **Skip KU2 and finish** goes straight to shutdown, yields one playable KU1 file and marks KU2 skipped for this run. A concurrent KU2 start and skip cannot both succeed. |

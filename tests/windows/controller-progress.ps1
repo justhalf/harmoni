@@ -33,7 +33,7 @@ function Assert-ProgressRetry([string]$Mode, [string]$Expected) {
     }
 }
 
-foreach ($case in 'progress','retry','plain','legacy','nonce','error','deadline') {
+foreach ($case in 'progress','retry','plain','lost','nonce','error','deadline') {
     $name = 'HarmoniTest-' + [Guid]::NewGuid().ToString('N')
     $state = if ($case -ne 'plain') { [hashtable]::Synchronized(@{ step = '' }) }
     $timeout = if ($case -eq 'deadline') { 2000 } else { 5000 }
@@ -64,7 +64,7 @@ foreach ($case in 'progress','retry','plain','legacy','nonce','error','deadline'
             if ($state.retry -or -not $state.feedback) { throw 'Retry before the first step was ignored.' }
             $reply.step = 'Waiting for nginx to stop...'
         } else {
-            if ($case -in 'progress','error','retry') {
+            if ($case -in 'progress','error','retry','lost') {
                 foreach ($step in 'Closing the runtime...', 'Waiting for nginx to stop...') {
                     $reply.step = $step
                     $writer.WriteLine(($reply | ConvertTo-Json -Compress))
@@ -93,13 +93,19 @@ foreach ($case in 'progress','retry','plain','legacy','nonce','error','deadline'
             if ($reply.ok) { $reply.data = @{ phase = 'complete' } }
             else { $reply.message = 'Unable to stop nginx.' }
         }
-        $writer.WriteLine(($reply | ConvertTo-Json -Compress))
+        if ($case -eq 'lost') { $pipe.Dispose() }
+        else { $writer.WriteLine(($reply | ConvertTo-Json -Compress)) }
         $limit = if ($case -eq 'deadline') { 1500 } else { 5000 }
         if (-not $work.AsyncWaitHandle.WaitOne($limit)) { throw "Request exceeded the original deadline for $case." }
         $results = $worker.EndInvoke($work)
         if ($results.Count -ne 1) { throw "Expected only the final result for $case." }
         $result = $results[0]
         switch ($case) {
+            'lost' {
+                if (-not $result.failure -or $result.phase -or $state.step -cne 'Waiting for nginx to stop...') {
+                    throw 'Progress was mistaken for a final reply after the controller disconnected.'
+                }
+            }
             'nonce' { if ($state.step -or $result.failure -notlike '*identity changed*') { throw 'An unrelated step was accepted.' } }
             'error' { if ($result.failure -cne 'Unable to stop nginx.') { throw 'Progress hid a final failure.' } }
             'deadline' {
@@ -114,4 +120,4 @@ foreach ($case in 'progress','retry','plain','legacy','nonce','error','deadline'
         $worker.Dispose()
     }
 }
-Write-Output 'Controller progress, read-only retry, final replies, legacy compatibility and request deadline passed.'
+Write-Output 'Controller progress, read-only retry, final replies, disconnect and request deadline passed.'

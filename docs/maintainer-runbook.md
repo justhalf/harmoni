@@ -20,7 +20,7 @@ Keep the current booth inventory and recovery credentials in the private GPBB pr
 
 ## Windows checks
 
-- Both installed shortcuts should target **Open-Harmoni.exe** with blank arguments. If a desktop link still passes `-StartHosting`, run **Maintenance → Repair installation** after a verified stop. Check **Start server** with the browser closed and again with it open. Confirm a single launch of the configured public Admin URL per successful start.
+- The desktop and Start menu shortcuts both open the same Control Panel. If a shortcut is missing, use **Maintenance → Repair installation** after a verified stop. Check **Start server** with the browser closed and again with it open. Confirm a single launch of the configured public Admin URL per successful start.
 - **Details** shows routine checks. **Diagnostics → View recent logs** shows controller transitions. Match the ID in a WhatsApp message to the file in **Diagnostics → Open saved reports** under `%ProgramData%\GPBB Harmoni\operator\reports`. Check the Singapore timestamp, service name, failed component and corresponding route results.
 - During hosting, use **Maintenance** to check links or open Admin. To change the saved input, access, audience passphrase, recording folder or connector token, or to repair the booth, wait for a verified stop. The live Admin passphrase control keeps its own permissions.
 
@@ -30,4 +30,4 @@ Keep the current booth inventory and recovery credentials in the private GPBB pr
 2. Use a browser with Web Locks and working site storage. Open tabs A, B and C for the same Admin site in that order. Refresh A while B and C wait. A should retain control. Close A. B should proceed automatically. Close B and check C. A successor reads the latest session, so sign in again if prompted and confirm the host state before issuing a command.
 3. If a tab appears stuck, check other windows and close the unresponsive tab. After a crash, verify the successor reconnects to the original live service. A private rehearsal ends with its connection. If the browser reports limited checks, keep one tab open and verify browser permissions before relying on automatic handover.
 
-[Both Admin addresses are unavailable](troubleshooting.md) · [Release and migration](releases-and-migration.md) · [Control Panel integration](control-panel-integration.md)
+[Both Admin addresses are unavailable](troubleshooting.md) · [Releases and updates](releases-and-migration.md) · [Control Panel integration](control-panel-integration.md)

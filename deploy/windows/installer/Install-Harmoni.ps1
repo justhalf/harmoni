@@ -408,9 +408,7 @@ function Assert-ProgramTree([IO.DirectoryInfo]$Directory, [switch]$RequireEmpty,
 }
 
 function Test-ProgramInstallation([string]$Path) {
-    if ([IO.File]::Exists([IO.Path]::Combine($Path, 'harmoni-install.json'))) { return $true }
-    return $Path -ieq $defaultProgram -and [IO.File]::Exists([IO.Path]::Combine($Path, 'release.json')) -and
-        [IO.File]::Exists([IO.Path]::Combine($Path, 'deploy\windows\installer\Install-Harmoni.ps1'))
+    return [IO.File]::Exists([IO.Path]::Combine($Path, 'harmoni-install.json'))
 }
 
 function Initialize-ProgramFolder([string]$Path, [switch]$Create) {
@@ -552,8 +550,7 @@ function Install-Service([string]$Name, [string]$Executable, [string]$Arguments,
 </service>
 "@
     [IO.File]::WriteAllText((Join-Path $directory "$Name.xml"), $config, [Text.UTF8Encoding]::new($false))
-    # WinSW 2.12 reads the XML on start. Update the Windows registration
-    # in place, including older installations that defaulted to LocalSystem.
+    # Repair and updates keep the service registration and restore its limited account.
     if ($existing) {
         $image = '"{0}"' -f (Join-Path $directory "$Name.exe")
         if ($existing.PathName -ine $image) {
@@ -674,11 +671,8 @@ function Save-ProgramInventory {
 function Remove-ProgramFiles {
     if (-not [IO.Directory]::Exists($program)) { return }
     $record = Read-JsonFile (Join-Path $program 'harmoni-install.json')
-    # A legacy installation has no inventory. Only remove matching program
-    # filenames from the bundled manifest, never the whole destination tree.
-    $files = if ($record) { $record.files }
-             else { (Read-JsonFile (Join-Path $package 'checksums.json')).files.path }
-    $names = @($files | Where-Object { $_ -and $_.Split('/')[0] -in $components })
+    if (-not $record) { return }
+    $names = @($record.files | Where-Object { $_ -and $_.Split('/')[0] -in $components })
     foreach ($name in $dedicated) { $names += @("services/$name.exe", "services/$name.xml") }
     $names += @('release.json', 'harmoni-install.json')
     $directories = [Collections.Generic.HashSet[string]]::new()
@@ -831,14 +825,14 @@ try {
             return
         }
         Close-SetupProgress
-        $summary = @"
-Harmoni is ready to use on this account.
-Both shortcuts open the Control Panel. Choose Start server there when you are ready to host.
-
-Desktop shortcut: $($shortcuts[0].path)
-Start menu: $($shortcuts[1].path)
-"@
-        if (Confirm-SetupStep 'Shortcuts verified' $summary 'Finish and open Control Panel' 'Finish later' -ShowGuide) {
+        if ($InstallAction -eq 'Repair') {
+            $title = 'Repair complete'
+            $summary = 'Open the Control Panel to check your booth.'
+        } else {
+            $title = 'Installation complete'
+            $summary = 'Continue booth setup in the Control Panel.'
+        }
+        if (Confirm-SetupStep $title $summary 'Finish and open Control Panel' 'Finish later' -ShowGuide) {
             Start-Process -FilePath $launcher -WindowStyle Hidden
         }
         return
@@ -990,9 +984,7 @@ Start menu: $($shortcuts[1].path)
         throw 'The site profile does not name the dedicated services.'
     }
     Set-SetupStep 'Checking the Viewer, Admin and Verifier configuration...'
-    $webOptions = @{}
-    if ($webRoot) { $webOptions.WebRoot = $webRoot }
-    & (Join-Path $program 'deploy/windows/nginx/Render-Config.ps1') -InstallRoot $program -RuntimeRoot $runtime -SiteProfile $ProfilePath @webOptions
+    & (Join-Path $program 'deploy/windows/nginx/Render-Config.ps1') -InstallRoot $program -RuntimeRoot $runtime -SiteProfile $ProfilePath -WebRoot $webRoot
     $prefix = Join-Path $program 'nginx'
     $config = Join-Path $runtime 'nginx.conf'
     $nginx = Join-Path $prefix 'nginx.exe'

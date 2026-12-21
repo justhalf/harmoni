@@ -68,12 +68,12 @@ Between services, leave the server running and choose **Go to Admin Dashboard** 
 
 ### Install on a Windows booth PC
 
-1. Get the approved x64 installer and matching SHA-256 checksum from [Windows releases](https://github.com/justhalf/harmoni/releases). Use [workflow artifacts](https://github.com/justhalf/harmoni/actions/workflows/windows-package.yml) for qualification testing. Before an upgrade, follow the [backup and rollback guide](docs/releases-and-migration.md).
-2. Sign in to the AV account, verify the installer checksum and run setup. An administrator can approve the Windows prompt.
-3. Open **Continue setup** in the stopped Control Panel. Configure the Cloudflare tunnel, Admin password, Soniox project key and region, recording folder and mixer input.
+1. Get the x64 installer and matching SHA-256 checksum from [Windows releases](https://github.com/justhalf/harmoni/releases). For pre-release testing, use the [Windows package workflow artifacts](https://github.com/justhalf/harmoni/actions/workflows/windows-package.yml).
+2. Sign in to the booth’s AV account, verify the checksum and run the installer. At **Installation complete**, choose **Finish** to open the Control Panel.
+3. Choose **Continue setup**. Configure the Cloudflare tunnel, Admin password, Soniox project key and region, recording folder and mixer input.
 4. Run **Test locally**, then **Start server** and **Public links → Test public links**. Rehearse with a phone on a separate network before the first service.
 
-[Windows setup](docs/windows-setup.md) · [Maintainer runbook](docs/maintainer-runbook.md) · [Updates and migration](docs/releases-and-migration.md)
+[Windows setup](docs/windows-setup.md) · [Maintainer runbook](docs/maintainer-runbook.md) · [Releases and updates](docs/releases-and-migration.md)
 
 ## Architecture
 

@@ -273,7 +273,7 @@ try {
         Complete-FixtureStatus ($idle.Replace('"last_command_id":null', ('"last_command_id":"' + $id + '"')))
         if ($ui.reconcile -or $ui.error -or $ui.notice -notlike '*confirmed*' -or -not $primary.Enabled -or
             -not (Test-VisibleInPanel $primary) -or (Test-VisibleInPanel $operation)) {
-            throw 'A matching receipt did not unlock setup after a legacy status reply.'
+            throw 'A matching receipt did not unlock setup after the status check.'
         }
     }
     $ui.notice = ''

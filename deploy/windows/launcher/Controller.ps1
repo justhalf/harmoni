@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Common.ps1')
 . (Join-Path $PSScriptRoot 'WebUpdates.ps1')
 
-$controllerMutex = [Threading.Mutex]::new($false, $ControllerMutexName)
+$controllerMutex = [Threading.Mutex]::new($false, $MutexName)
 try {
     try { $ownsMutex = $controllerMutex.WaitOne(0) }
     catch [Threading.AbandonedMutexException] { $ownsMutex = $true }
@@ -292,8 +292,7 @@ try {
     function Stop-OwnedRuntime {
         if ($backendProcess -and -not $backendProcess.HasExited) {
             Write-ControllerStep 'Waiting for the audio server to stop...'
-            # runtime.py treats EOF as a graceful shutdown. Windows PowerShell
-            # 5.1 can prefix the first text command with a UTF-8 byte order mark.
+            # Closing the controller's end of the pipe asks Uvicorn to drain.
             try { $backendProcess.StandardInput.Close() }
             catch [IO.IOException] {
                 if (-not $backendProcess.HasExited) { throw 'The runtime has not acknowledged its exit.' }
@@ -342,7 +341,7 @@ try {
                 ADMIN_PASSWORD = Read-ProfilePrivateValue $preferences.admin_password
                 HARMONI_JWT_SECRET = Read-ProfilePrivateValue $preferences.signing_secret
                 SONIOX_API_KEY = Read-ProfilePrivateValue $preferences.soniox_key
-                SONIOX_REGION = if ($preferences.soniox_region) { $preferences.soniox_region } else { $profile.soniox_region }
+                SONIOX_REGION = $preferences.soniox_region
                 HARMONI_DATA_DIR = Join-Path $OperatorRoot 'data'
                 HARMONI_RECORDINGS_DIR = $recordings
                 HARMONI_AUDIO_DEVICE = ($preferences.audio_device | ConvertTo-Json -Compress)
@@ -352,19 +351,14 @@ try {
             if ($values.SONIOX_REGION -cnotin @('jp','eu','us','in')) {
                 throw 'Open Maintenance > Set access and select the Soniox region for your project key.'
             }
-            if (-not $values.ADMIN_PASSWORD -or -not $values.SONIOX_API_KEY -or
-                ($preferences.signing_secret -and -not $values.HARMONI_JWT_SECRET)) {
+            if (-not $values.ADMIN_PASSWORD -or -not $values.SONIOX_API_KEY -or -not $values.HARMONI_JWT_SECRET) {
                 throw 'Open Maintenance and save the booth access settings for this Windows profile before starting.'
             }
             if (-not $LocalOnly) { Write-ControllerStep 'Checking the audience passphrase...' }
-            if (-not $LocalOnly -and (Read-BoothAudienceAccess $preferences).state -ne 'ready') {
+            if (-not $LocalOnly -and (Invoke-BoothAudiencePassphrase 'get-passphrase').state -ne 'ready') {
                 throw 'Open Maintenance > Audience passphrase and save a replacement before starting.'
             }
             if (-not $env:HARMONI_INVITATION_KEYS) {
-                if (-not $preferences.invitation_key) {
-                    $preferences | Add-Member -NotePropertyName invitation_key -NotePropertyValue (New-PrivateInvitationKey) -Force
-                    Write-JsonFile $PrivateSettings $preferences
-                }
                 $values.HARMONI_INVITATION_KEY = Read-ProfilePrivateValue $preferences.invitation_key
                 if (-not $values.HARMONI_INVITATION_KEY) {
                     throw 'Open Maintenance and save the booth access settings to restore the Verifier invitation key for this Windows profile.'
@@ -767,8 +761,8 @@ try {
             $request = $line.Result | ConvertFrom-Json
             if ($request.identity -cne $instance -or $request.nonce -notmatch '^[a-f0-9]{32}$') { continue }
             $reply = @{ identity = $instance; nonce = $request.nonce; ok = $true }
-            # Older clients consume exactly one line. Stream steps only to
-            # callers that explicitly opt in, on this request's existing pipe.
+            # Stream progress on the foreground request's pipe. Background
+            # status checks only need the final reply.
             if ($request.progress -is [bool] -and $request.progress) { $progressWriter = $writer }
             $isCommand = $request.action -in @('retry_export', 'cancel_start', 'close_day', 'skip_ku2', 'drain', 'emergency_end')
             try {

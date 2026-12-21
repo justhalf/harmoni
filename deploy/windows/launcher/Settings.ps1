@@ -165,9 +165,9 @@ function Get-BoothSetup {
         (Read-ProfilePrivateValue $prefs.soniox_key) -and
         (Read-ProfilePrivateValue $prefs.signing_secret) -and
         ($env:HARMONI_INVITATION_KEYS -or (Read-ProfilePrivateValue $prefs.invitation_key))
-    $region = if ($prefs.soniox_region) { $prefs.soniox_region } else { $site.soniox_region }
+    $region = $prefs.soniox_region
     $regionValid = $region -cin $sonioxRegions.Keys
-    $key = $access -and $regionValid -and $prefs.soniox_region -and [bool]$prefs.soniox_verified_at
+    $key = $access -and $regionValid -and [bool]$prefs.soniox_verified_at
     $audio = [bool]$prefs.audio_device.name
     $signal = $audio -and $prefs.audio_test.state -eq 'Listening'
     $tunnel = [bool]$enrollment.saved
@@ -179,8 +179,8 @@ function Get-BoothSetup {
            label = if ($tunnel) { 'Manage tunnel' } else { 'Configure tunnel' }
            result = if ($tunnel) { 'Token saved. Check public routes when hosting.' } else { 'Connector token required for public access' } }
         @{ name = 'Access and Soniox key'; action = 'access'; label = 'Set access'; issue = -not $key
-           result = if (-not $regionValid) { 'Choose a valid Soniox region' }
-                    elseif (-not $access) { 'Save access for this Windows profile' }
+           result = if (-not $access) { 'Save access for this Windows profile' }
+                    elseif (-not $regionValid) { 'Choose a valid Soniox region' }
                     elseif ($key) { "Access saved. $($sonioxRegions[$region]) key verified." } else { 'Access saved. Check key.' } }
         @{ name = 'Recording folder'; issue = -not $folder; action = 'recordings'
            label = if ($folder) { 'Change folder' } else { 'Choose folder' }
@@ -285,8 +285,7 @@ function Show-BoothSettings([switch]$RecordingFolder, [switch]$Audience) {
     } finally { $capture.Dispose() }
 }
 
-# Each dialog owns only its fields. Merge into the most recent profile so that
-# audio settings, migrated credentials and future preferences survive a save.
+# Each dialog updates only its own fields.
 function Save-BoothRecordingFolder([string]$Path) {
     if ([string]::IsNullOrWhiteSpace($Path)) { throw 'Choose a recording folder.' }
     $recordings = Get-RecordingDirectory $site @{ recordings_directory = $Path.Trim() }
@@ -345,7 +344,7 @@ function Show-RecordingFolderDialog {
 # Audience access belongs to the service database. Only open it here on an
 # explicit maintenance request, never while setting up Soniox or recordings.
 function Show-AudiencePassphraseDialog {
-    $audience = Read-BoothAudienceAccess (Read-JsonFile $PrivateSettings)
+    $audience = Invoke-BoothAudiencePassphrase 'get-passphrase'
     $replaceUnreadable = $audience.state -eq 'unreadable'
     $settings = New-BoothDialog 'Audience passphrase' 263
     $pass = Add-SetupControl $settings 'TextBox' 'Audience passphrase' 18

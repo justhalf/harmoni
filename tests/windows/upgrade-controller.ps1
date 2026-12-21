@@ -4,26 +4,18 @@ $ErrorActionPreference = 'Stop'
 $windows = Join-Path $PSScriptRoot '../../deploy/windows'
 . (Join-Path $windows 'launcher/Common.ps1')
 . (Join-Path $windows 'installer/Prepare-Upgrade.ps1')
-if ($MutexName -cne "Global\GpbbHarmoni-$($Sid.Value)" -or $ControllerMutexName -eq $MutexName -or
-    $LegacyPipeName -eq $PipeName -or $LegacyIdentityPath -eq $IdentityPath) {
-    throw 'The panel/capture locks must stay shared, with separate controller identities.'
+if ($PipeName -cne "GpbbHarmoni-$($Sid.Value)" -or $MutexName -cne "Global\$PipeName" -or
+    $IdentityPath -cne (Join-Path $OperatorRoot 'controller.json')) {
+    throw 'The controller identity must belong to the AV account.'
 }
 $MutexName = 'Local\HarmoniFixture-' + [Guid]::NewGuid().ToString('N')
-$ControllerMutexName = "$MutexName-v2"
-$LegacyPipeName = 'old-pipe'
-$PipeName = 'current-pipe'
-$LegacyIdentityPath = 'old.json'
-$IdentityPath = 'current.json'
 $requests = [Collections.Generic.List[string]]::new()
 function Send-ControlRequest($Action, $Payload, $TimeoutMilliseconds) {
-    $requests.Add("$PipeName/$IdentityPath/$Action")
-    if ($Action -eq 'status') {
-        $id = if ($Scenario -eq 'pending') { [Guid]::NewGuid().ToString('N') } else { [pscustomobject]@{} }
-        $phase = if ($Scenario -eq 'pending') { 'stopped' } else { $Scenario }
-        return @{ phase = $phase; checking_command_id = $id }
-    }
-    if ($Action -ne 'retire_if_idle' -or $Scenario -ne 'retire') { throw 'Busy controller.' }
+    $requests.Add($Action)
+    if ($Scenario -eq 'busy') { throw 'Busy controller.' }
     $release.Set()
+    if ($Scenario -eq 'lost') { throw 'Controller reply lost.' }
+    if ($Scenario -eq 'invalid') { return @{ retiring = 'true' } }
     return @{ retiring = $true }
 }
 
@@ -59,7 +51,7 @@ function Test-Upgrade([string]$Held, [string]$Scenario, [bool]$Allowed, [string]
         $ready.Dispose()
         $release.Dispose()
     }
-    foreach ($name in @("$MutexName-Panel", "$MutexName-Capture", $MutexName, $ControllerMutexName)) {
+    foreach ($name in @("$MutexName-Panel", "$MutexName-Capture", $MutexName)) {
         $leak = $null
         if ([Threading.Mutex]::TryOpenExisting($name, [ref]$leak)) {
             $leak.Dispose()
@@ -70,13 +62,11 @@ function Test-Upgrade([string]$Held, [string]$Scenario, [bool]$Allowed, [string]
 Test-Upgrade "$MutexName-Unrelated" 'new' $true ''
 Test-Upgrade "$MutexName-Panel" 'panel' $false ''
 Test-Upgrade "$MutexName-Capture" 'capture' $false ''
-foreach ($phase in 'stopped', 'complete', 'running', 'recovery', 'pending') {
-    Test-Upgrade $MutexName $phase ($phase -in 'stopped','complete') 'old-pipe/old.json/status'
+foreach ($scenario in 'busy','lost','invalid','retire') {
+    Test-Upgrade $MutexName $scenario ($scenario -eq 'retire') 'retire_if_idle'
 }
-Test-Upgrade $ControllerMutexName 'busy' $false 'current-pipe/current.json/retire_if_idle'
-Test-Upgrade $ControllerMutexName 'retire' $true 'current-pipe/current.json/retire_if_idle'
 
-# An empty journal entry from older Windows PowerShell must never query PID 0.
+# An empty journal entry must never query PID 0.
 function Current-ProcessIdentity([int]$ProcessId = 1) {
     if ($ProcessId -le 0) { throw 'Missing process data triggered a PID lookup.' }
     return @{ id = $ProcessId; started = 'fixture' }
@@ -93,12 +83,20 @@ foreach ($node in $ast.FindAll({
 function Write-HealthLog {}
 function Write-JsonFile($Path, $Value) { $script:journal = $Value | ConvertTo-Json -Depth 12 | ConvertFrom-Json }
 $phase = 'stopped'
-$previous = @{ backend = [pscustomobject]@{} }
+$previous = @{ backend = $null }
 Set-ResourceJournal $phase
 if ($null -ne $journal.backend -or -not (Test-IdleController)) { throw 'Idle status did not survive the journal round trip.' }
+foreach ($phase in 'running','saving','recovery','interrupted') {
+    if (Test-IdleController) { throw "A controller in $phase was treated as idle." }
+}
+$phase = 'complete'
+if (-not (Test-IdleController)) { throw 'A confirmed clean shutdown blocked an update.' }
+$unconfirmed = @{ command_id = 'fixture' }
+if (Test-IdleController) { throw 'An unconfirmed command was treated as idle.' }
+$unconfirmed = $null
 $pendingCommand = @{ command_id = 'fixture' }
 if (Test-IdleController) { throw 'An unresolved stop was treated as idle.' }
 $pendingCommand = $null
 $backendProcess = @{ HasExited = $false }
 if (Test-IdleController) { throw 'A live backend was treated as idle.' }
-Write-Output 'Windows controller update locks, legacy status and idle retirement passed.'
+Write-Output 'Windows controller update locks, reply loss and idle retirement passed.'

@@ -115,14 +115,12 @@ foreach ($case in 'success', 'shortcut', 'admin', 'folder', 'ports') {
     if ($first -lt 1) { throw 'Could not isolate the operator shortcut steps.' }
     $finalize = [scriptblock]::Create(($steps[$first..($steps.Count - 1)].Extent.Text -join [Environment]::NewLine))
     . ([scriptblock]::Create(($statements | Where-Object Name -eq 'Set-VerifiedShortcut').Extent.Text))
-    $commonPath = (Resolve-Path (Join-Path $PSScriptRoot '../../deploy/windows/launcher/Common.ps1')).Path
-    $common = [Management.Automation.Language.Parser]::ParseFile($commonPath, [ref]$null, [ref]$null)
-    . ([scriptblock]::Create(($common.EndBlock.Statements | Where-Object Name -eq 'Repair-LegacyStartShortcut').Extent.Text))
     function Set-SetupStep {}
     function Close-SetupProgress {}
     function Read-JsonFile { @{ version = 'fixture' } }
     function Confirm-SetupStep($Title, $Text) {
-        if ($Title -notin 'Shortcuts verified','Harmoni updated') { throw "$Title - $Text" }
+        $expected = @{ Install = 'Installation complete'; Repair = 'Repair complete'; Update = 'Harmoni updated' }
+        if ($Title -cne $expected[$InstallAction]) { throw "$Title - $Text" }
         return $false
     }
     $fixture = Join-Path ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())) "Harmoni shortcuts $id"
@@ -130,7 +128,7 @@ foreach ($case in 'success', 'shortcut', 'admin', 'folder', 'ports') {
         $desktop = [IO.Directory]::CreateDirectory((Join-Path $fixture 'Desktop')).FullName
         $programs = [IO.Directory]::CreateDirectory((Join-Path $fixture 'Programs')).FullName
         $OperatorRoot = $fixture
-        $program = $InstallRoot = Join-Path $fixture 'Program'
+        $program = Join-Path $fixture 'Program'
         $launcher = Join-Path $program 'deploy/windows/launcher/Open-Harmoni.exe'
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($launcher))
         [IO.File]::WriteAllText($launcher, '')
@@ -140,12 +138,8 @@ foreach ($case in 'success', 'shortcut', 'admin', 'folder', 'ports') {
         $menuLink = Join-Path $programs 'Harmoni Control Panel.lnk'
         $shell = New-Object -ComObject WScript.Shell
         foreach ($InstallAction in 'Install', 'Update', 'Repair') {
-            if ($InstallAction -ne 'Install') {
-                $old = $shell.CreateShortcut($deskLink)
-                $old.Arguments = '-StartHosting'
-                $old.Save()
-                [IO.File]::Delete($menuLink)
-            }
+            [IO.File]::Delete($deskLink)
+            [IO.File]::Delete($menuLink)
             & $finalize
             foreach ($path in $deskLink, $menuLink) {
                 $link = $shell.CreateShortcut($path)
@@ -154,18 +148,6 @@ foreach ($case in 'success', 'shortcut', 'admin', 'folder', 'ports') {
                 }
             }
         }
-        # Simulate an upgrade performed by the previous installer.
-        $old = $shell.CreateShortcut($deskLink)
-        $old.Arguments = '-StartHosting'
-        $old.Save()
-        Repair-LegacyStartShortcut $desktop
-        if ($shell.CreateShortcut($deskLink).Arguments) { throw 'Legacy launch option survived first open.' }
-        [IO.File]::WriteAllText((Join-Path $fixture 'Other.exe'), '')
-        $old.TargetPath = Join-Path $fixture 'Other.exe'
-        $old.Arguments = '-StartHosting'
-        $old.Save()
-        Repair-LegacyStartShortcut $desktop
-        if ($shell.CreateShortcut($deskLink).Arguments -cne '-StartHosting') { throw 'Changed an unrelated shortcut.' }
     } finally {
         if ([IO.Directory]::Exists($fixture)) { [IO.Directory]::Delete($fixture, $true) }
     }
@@ -205,6 +187,11 @@ try {
     if ($choices.Count -ne 1 -or $choices[0] -ne $wizardType.GetField('openPanel',$flags).GetValue($wizard)) {
         throw 'Setup should only ask whether to open the Control Panel.'
     }
+    $completion = @{
+        Install = @('Installation complete', 'Continue booth setup in the Control Panel.')
+        Repair = @('Repair complete', 'Open the Control Panel to check your booth.')
+        Uninstall = @('GPBB Harmoni was removed', 'Your recordings and preferences were kept.')
+    }
     foreach ($action in 'Install','Repair','Uninstall') {
         $flow = [Activator]::CreateInstance($wizardType, @($action,$repo,$icon,$mark))
         try {
@@ -214,7 +201,12 @@ try {
             foreach ($page in [Enum]::GetValues($pageType)) {
                 $showPage.Invoke($flow, @($page))
                 $expected = $page -eq 'Complete' -and $action -ne 'Uninstall'
-                if ((-not $visibility.ShouldSerializeValue($choice)) -ne $expected) {
+                if ($page -eq 'Complete' -and (
+                    $wizardType.GetField('heading',$flags).GetValue($flow).Text -cne $completion[$action][0] -or
+                    $wizardType.GetField('body',$flags).GetValue($flow).Text -cne $completion[$action][1])) {
+                    throw "Unexpected $action completion message."
+                }
+                if ((-not $visibility.ShouldSerializeValue($choice)) -ne $expected -or ($expected -and -not $choice.Checked)) {
                     throw "Unexpected Control Panel launch choice on $action / $page."
                 }
             }

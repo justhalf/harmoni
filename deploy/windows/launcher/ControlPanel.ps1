@@ -35,7 +35,6 @@ if (-not $ownsPanel) {
     return
 }
 
-Repair-LegacyStartShortcut
 $iconPath = Join-Path $InstallRoot 'shared/brand/assets/harmoni.ico'
 $theme = Read-JsonFile (Join-Path $InstallRoot 'shared/theme.json')
 $appearancePath = Join-Path $OperatorRoot 'appearance.json'
@@ -379,7 +378,6 @@ function Invoke-Controller([string]$Action, $Payload = $null) {
 }
 
 function Resolve-PanelReceipt($Result) {
-    # An older controller can outlive a panel update and send {} while idle.
     # Only an actual command ID can put the panel into a waiting state.
     $checking = $Result.checking_command_id
     if ($checking -is [string] -and $checking -match '^[a-f0-9]{32}$') {

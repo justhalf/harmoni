@@ -68,32 +68,19 @@ $start.UseShellExecute = $false
 $start.CreateNoWindow = $true
 $start.RedirectStandardInput = $true
 $start.RedirectStandardOutput = $true
-foreach ($mode in @('controller', 'legacy')) {
-    $script:releasedAfterExit = $false
-    $backendProcess = [Diagnostics.Process]::Start($start)
-    try {
-        $ready = $backendProcess.StandardOutput.ReadLineAsync()
-        if (-not $ready.Wait(8000) -or $ready.Result -cne 'ready') { throw 'Runtime fixture did not start.' }
-        if ($mode -eq 'legacy') {
-            # Send a BOM-prefixed command without closing the pipe, as in Windows PowerShell 5.1.
-            $writer = $backendProcess.StandardInput
-            if (-not $writer.Encoding.GetPreamble().Length) {
-                $writer.BaseStream.Write([byte[]]@(0xEF, 0xBB, 0xBF), 0, 3)
-            }
-            $writer.WriteLine('stop')
-            $writer.Flush()
-            if (-not $backendProcess.WaitForExit(6000)) { throw 'The legacy stop command timed out.' }
-        } else {
-            Stop-OwnedRuntime
-            if ($runtimeStep -ne 'Waiting for the audio server to stop...') { throw 'Missing audio shutdown step.' }
-            if (-not $releasedAfterExit) { throw 'Capture must be released after the runtime exits.' }
-        }
-        if ($backendProcess.ExitCode -ne 0 -or $backendProcess.StandardOutput.ReadLine() -cne 'stopped') {
-            throw "The $mode stop request did not shut down the runtime gracefully."
-        }
-    } finally {
-        try { $backendProcess.StandardInput.Close() } catch [IO.IOException] { }
-        $backendProcess.Dispose()
+
+$backendProcess = [Diagnostics.Process]::Start($start)
+try {
+    $ready = $backendProcess.StandardOutput.ReadLineAsync()
+    if (-not $ready.Wait(8000) -or $ready.Result -cne 'ready') { throw 'Runtime fixture did not start.' }
+    Stop-OwnedRuntime
+    if ($runtimeStep -ne 'Waiting for the audio server to stop...') { throw 'Missing audio shutdown step.' }
+    if (-not $releasedAfterExit) { throw 'Capture must be released after the runtime exits.' }
+    if ($backendProcess.ExitCode -ne 0 -or $backendProcess.StandardOutput.ReadLine() -cne 'stopped') {
+        throw 'Closing the controller pipe did not shut down the runtime gracefully.'
     }
+} finally {
+    try { $backendProcess.StandardInput.Close() } catch [IO.IOException] { }
+    $backendProcess.Dispose()
 }
-Write-Output 'Runtime import order, controller shutdown and legacy stop checks passed.'
+Write-Output 'Runtime import order and graceful shutdown on controller pipe closure passed.'

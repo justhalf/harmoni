@@ -11,7 +11,7 @@ Harmoni transcribes the Indonesian sermon and provides an English translation du
 | Verifier | Invited verifiers reviewing the service, listening to available audio and publishing corrections |
 | Windows Control Panel | Booth operators starting and stopping the local host and checking recordings and public routes |
 
-[Audience and verifier guide](audience-and-verifier.md) · [Maintainer runbook](maintainer-runbook.md) · [Release and migration](releases-and-migration.md) · [Windows releases](https://github.com/justhalf/harmoni/releases)
+[Audience and verifier guide](audience-and-verifier.md) · [Maintainer runbook](maintainer-runbook.md) · [Releases and updates](releases-and-migration.md) · [Windows releases](https://github.com/justhalf/harmoni/releases)
 
 [Live service protocol](live-service-protocol.md) · [Control Panel integration](control-panel-integration.md) · [Hosted review and delivery](hosted-review-and-delivery.md)
 
