@@ -1,0 +1,74 @@
+/* Generated from theme.json by build-theme.mjs. */
+:root {
+    color-scheme: light;
+    --harmoni-canvas: #DEDDD6;
+    --harmoni-surface: #F0EEE7;
+    --harmoni-field: #FFFFFF;
+    --harmoni-text: #233044;
+    --harmoni-secondary: #526071;
+    --harmoni-primary: #294B73;
+    --harmoni-on-primary: #F5F1E7;
+    --harmoni-masthead: #203953;
+    --harmoni-on-masthead: #F2EEE3;
+    --harmoni-gold: #E6B94F;
+    --harmoni-gold-text: #714D0E;
+    --harmoni-focus: #806013;
+    --harmoni-boundary: #647587;
+    --harmoni-divider: #B8BDC0;
+    --harmoni-live: #24634F;
+    --harmoni-caution: #724D13;
+    --harmoni-fault: #943F3F;
+    --harmoni-link: #294B73;
+}
+
+:root[data-harmoni-theme="night"] {
+    color-scheme: dark;
+    --harmoni-canvas: #0E1824;
+    --harmoni-surface: #1B2A3D;
+    --harmoni-field: #0B1420;
+    --harmoni-text: #E3E5E0;
+    --harmoni-secondary: #ACBACA;
+    --harmoni-primary: #50779A;
+    --harmoni-on-primary: #FFFFFF;
+    --harmoni-masthead: #172536;
+    --harmoni-on-masthead: #ECEBE3;
+    --harmoni-gold: #EDC463;
+    --harmoni-gold-text: #E5BF70;
+    --harmoni-focus: #EDC463;
+    --harmoni-boundary: #8FA5BA;
+    --harmoni-divider: #46576A;
+    --harmoni-live: #A2D2BA;
+    --harmoni-caution: #E4BF80;
+    --harmoni-fault: #F4ACA6;
+    --harmoni-link: #AFCDE9;
+}
+
+@media (prefers-color-scheme: dark) {
+    :root:not([data-harmoni-theme="day"]):not([data-harmoni-theme="night"]) {
+        color-scheme: dark;
+        --harmoni-canvas: #0E1824;
+        --harmoni-surface: #1B2A3D;
+        --harmoni-field: #0B1420;
+        --harmoni-text: #E3E5E0;
+        --harmoni-secondary: #ACBACA;
+        --harmoni-primary: #50779A;
+        --harmoni-on-primary: #FFFFFF;
+        --harmoni-masthead: #172536;
+        --harmoni-on-masthead: #ECEBE3;
+        --harmoni-gold: #EDC463;
+        --harmoni-gold-text: #E5BF70;
+        --harmoni-focus: #EDC463;
+        --harmoni-boundary: #8FA5BA;
+        --harmoni-divider: #46576A;
+        --harmoni-live: #A2D2BA;
+        --harmoni-caution: #E4BF80;
+        --harmoni-fault: #F4ACA6;
+        --harmoni-link: #AFCDE9;
+    }
+}
+
+@media (forced-colors: active) {
+    :root {
+        --harmoni-focus: Highlight;
+    }
+}

@@ -1,23 +1,35 @@
+@import '../../shared/theme.css';
+@import '../../shared/web-fields.css';
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
-html {
-    /* Prevent any page-level scrolling whatsoever */
-    overflow-x: hidden;
+@layer base {
+    body {
+        @apply min-h-dvh bg-[var(--harmoni-canvas)] text-[var(--harmoni-text)] antialiased;
+    }
+
+    button, a, summary, input, textarea, select {
+        @apply focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--harmoni-focus)];
+    }
 }
 
-body {
-    position: fixed;
-    inset: 0;
-    overflow: hidden;
-    margin: 0;
-    background-color: #0f172a;
-    color: #f8fafc;
+.verifier-masthead button:focus-visible {
+    outline-color: var(--harmoni-gold);
 }
 
-#root {
-    width: 100%;
-    height: 100%;
-    overflow: hidden;
+.verifier-switch {
+    @apply inline-flex min-h-11 items-center justify-center gap-1 rounded-md border border-transparent px-2 py-2 text-sm font-semibold;
+}
+
+.verifier-switch[aria-pressed="true"] {
+    color: var(--harmoni-on-primary);
+    background-color: var(--harmoni-primary);
+    border-color: var(--harmoni-boundary);
+}
+
+@media (forced-colors: active) {
+    .verifier-masthead button:focus-visible { outline-color: Highlight; }
+    .verifier-switch[aria-pressed="true"] { border-color: Highlight; }
 }

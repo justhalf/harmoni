@@ -1,0 +1,29 @@
+{
+  "python": {
+    "version": "3.13.12",
+    "url": "https://www.python.org/ftp/python/3.13.12/python-3.13.12-embed-amd64.zip",
+    "sha256": "76f238f606250c87c6beac75dccd35ee99070a13490555936abb6cb64ecce3d0"
+  },
+  "nginx": {
+    "version": "1.28.0",
+    "url": "https://nginx.org/download/nginx-1.28.0.zip",
+    "sha256": "db8c7a529f84c819702bd1c50926b27d961a48b4f72fc7c46b30314fc2bbfd7c"
+  },
+  "cloudflared": {
+    "version": "2026.2.0",
+    "url": "https://github.com/cloudflare/cloudflared/releases/download/2026.2.0/cloudflared-windows-amd64.exe",
+    "sha256": "b3279f2186a1c3c438ad5865e802bbbec26090c5d3fdb4ac1113f1143a94837a",
+    "notice": "https://raw.githubusercontent.com/cloudflare/cloudflared/2026.2.0/LICENSE"
+  },
+  "winsw": {
+    "version": "2.12.0",
+    "url": "https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW-x64.exe",
+    "sha256": "05b82d46ad331cc16bdc00de5c6332c1ef818df8ceefcd49c726553209b3a0da",
+    "notice": "https://raw.githubusercontent.com/winsw/winsw/v2.12.0/LICENSE.txt"
+  },
+  "ffmpeg": {
+    "version": "8.0.1",
+    "url": "https://github.com/GyanD/codexffmpeg/releases/download/8.0.1/ffmpeg-8.0.1-essentials_build.zip",
+    "sha256": "e2aaeaa0fdbc397d4794828086424d4aaa2102cef1fb6874f6ffd29c0b88b673"
+  }
+}

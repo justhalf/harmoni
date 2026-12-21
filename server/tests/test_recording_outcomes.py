@@ -1,0 +1,162 @@
+"""The Control Panel and Admin both use the same per-service recording outcomes."""
+
+import asyncio
+from pathlib import Path
+import tempfile
+from threading import Event
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
+from uuid import uuid4
+
+from fastapi import HTTPException
+
+import main
+from models import ActiveSession
+import recording
+from service_store import ServiceStore
+
+
+class RecordingOutcomes(IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(ServiceStore, "today", return_value="2026-12-13"))
+        self.store = ServiceStore(self.root / "booth.sqlite3")
+        self.session = ActiveSession()
+        self.enterContext(patch.dict("os.environ", HARMONI_RECORDINGS_DIR=str(self.root / "audio")))
+        self.enterContext(patch.object(recording.shutil, "which", return_value=None))
+        self.enterContext(patch.multiple(main, RUN_ID="booth", session_state=self.session,
+                                         service_controls_lock=asyncio.Lock(), store=self.store))
+        self.enterContext(patch.object(main.app.state, "hosting_draining", False, create=True))
+        receipts = {kind: {"state": "not_queued"} for kind in ("transcript", "eligibility", "audio")}
+        self.enterContext(patch.object(main.archive_transfer, "status", return_value=receipts))
+
+    def start(self, name):
+        sid = self.store.prepare_service(name, run_id="booth")["service_id"]
+        self.store.start_service(sid, run_id="booth", action_id=f"start-{sid}")
+        self.session.current_service_id = sid
+        self.session.current_session_name = name
+        self.session.soniox_activated = True
+        self.session.begin_recording(self.store.note_capture)
+        return sid
+
+    async def end(self, sid):
+        self.store.begin_end(sid, action_id=f"end-{sid}")
+        self.session.current_session_name = None
+        self.session.soniox_activated = False
+        self.session.finish_recording()
+        await self.session.seal_capture_inventory()
+        await self.session.drain_exports()
+        self.store.end_service(sid, action_id=f"end-{sid}")
+
+    def snapshot(self):
+        return main._booth_snapshot(include_passages=False)
+
+    def command(self, sid):
+        return main.LocalCommand(command="retry_export", run_id="booth", service_id=sid,
+                                 command_id=uuid4().hex, expected_sequence=self.snapshot()["sequence"])
+
+    async def test_stale_finish_does_not_close_ku2(self):
+        first = self.start("KU1")
+        self.session.record_audio(b"\0\0" * 100)
+        await self.end(first)
+        finish = self.command(first).model_copy(update={"command": "skip_ku2"})
+        second = self.start("KU2")
+        with self.assertRaises(HTTPException) as stale:
+            await main.local_command(finish)
+        assert stale.exception.status_code == 409
+        assert self.session.soniox_activated and self.snapshot()["service_id"] == second
+        self.session.record_audio(b"\0\0" * 100)
+        await self.end(second)
+        wrong_service = self.command(first).model_copy(update={"command": "close_day"})
+        with self.assertRaises(HTTPException) as wrong:
+            await main.local_command(wrong_service)
+        assert wrong.exception.status_code == 409
+        assert self.snapshot()["service_day"]["closed_at"] is None
+
+    async def test_no_file_and_write_gap_survive_next_service_and_restart(self):
+        first = self.start("KU1")
+        with patch.object(recording.AudioRecording, "open", side_effect=OSError("unavailable")):
+            self.session.record_audio(b"\0\0" * 100)
+        assert self.snapshot()["recording"]["problem"] == "missing"
+        await self.end(first)
+        second = self.start("KU2")
+        previous, current = self.snapshot()["recording_outcomes"]
+        assert previous["service_id"] == first and previous["state"] == "failed"
+        assert not previous["retryable"] and current["state"] == "pending"
+        with self.assertRaises(HTTPException):
+            await main.local_command(self.command(first))
+        self.session.record_audio(b"\0\0" * 100)
+        with patch.object(recording.AudioRecording, "write", side_effect=OSError("disk full")):
+            self.session.record_audio(b"\0\0" * 100)
+        await self.end(second)
+        self.store.close_day("booth", self.snapshot()["sequence"], "close")
+        with patch.multiple(main, store=ServiceStore(self.store.path), session_state=ActiveSession()):
+            snapshot = self.snapshot()
+        assert not snapshot["local_safe"]
+        assert [row["problem"] for row in snapshot["recording_outcomes"]] == ["missing", "incomplete"]
+        assert len(snapshot["recordings"]) == 1 and snapshot["recordings"][0]["state"] == "ready"
+
+    async def test_missing_segment_prevents_safe_even_with_another_good_export(self):
+        sid = self.start("KU1")
+        self.session.record_audio(b"\0\0" * 100)
+        self.session.finish_recording()
+        self.session.record_audio(b"\1\0" * 100)
+        await self.end(sid)
+        self.store.close_day("booth", self.snapshot()["sequence"], "finish")
+        assert self.snapshot()["local_safe"]
+        manifest = next(self.root.rglob("*.pcm.json"))
+        manifest.unlink()
+        snapshot = self.snapshot()
+        assert not snapshot["local_safe"]
+        assert snapshot["recording"]["problem"] == "incomplete"
+        assert not snapshot["recording"]["retryable"]
+
+    async def test_online_retry_is_scoped_idempotent_and_does_not_block_ku2(self):
+        first = self.start("KU1")
+        self.session.record_audio(b"\1\0" * 100)
+        await self.end(first)
+        wav = next(self.root.rglob("*.wav"))
+        original = wav.read_bytes()
+        wav.unlink()
+        pcm = wav.with_suffix(".pcm")
+        raw = pcm.read_bytes()
+        pcm.write_bytes(raw[:-1])
+        assert not self.snapshot()["recording"]["retryable"]
+        pcm.write_bytes(raw)
+        assert self.snapshot()["recording"]["retryable"]
+        stale = self.command(first)
+        second = self.start("KU2")
+        self.session.record_audio(b"\1\0" * 100)
+        for invalid in (stale, self.command(second), self.command("another-day")):
+            with self.assertRaises(HTTPException) as raised:
+                await main.local_command(invalid)
+            assert raised.exception.status_code == 409
+        command = self.command(first)
+        release = Event()
+        recover = main.recover_recordings
+
+        def delayed(sid, **kwargs):
+            release.wait(10)
+            recover(sid, **kwargs)
+
+        with patch.object(main, "recover_recordings", side_effect=delayed) as retried:
+            try:
+                result = await asyncio.wait_for(main.local_command(command), timeout=3)
+                assert result["status"] == "acknowledged"
+                assert await main.local_command(command) == result
+                assert self.snapshot()["recording_outcomes"][0]["state"] == "finalizing"
+                with self.assertRaises(HTTPException):
+                    await main.local_command(self.command(first))
+                self.session.record_audio(b"\2\0" * 100)
+                assert self.session.soniox_activated and not main.app.state.hosting_draining
+            finally:
+                release.set()
+                await self.session.drain_exports()
+            retried.assert_called_once_with(first, recheck_ready=True)
+        assert wav.read_bytes() == original
+        snapshot = self.snapshot()
+        assert [row["state"] for row in snapshot["recording_outcomes"]] == ["ready", "recording"]
+        assert snapshot["service_day"]["closed_at"] is None
+        await self.end(second)
+        self.store.close_day("booth", self.snapshot()["sequence"], "close")
+        assert self.snapshot()["local_safe"]

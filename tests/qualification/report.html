@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Harmoni · RC16 qualification</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f5f1;color:#182e42;font:16px/1.5 "Segoe UI",system-ui,sans-serif}
+header{background:#152d41;color:white}header>div,main,nav>div{max-width:1220px;margin:auto;padding:0 28px}
+header>div{padding-block:24px 28px}h1,h2,h3,p{margin:0 0 .6em}h1{font-size:clamp(27px,4vw,42px);line-height:1.15;letter-spacing:-.03em;margin:.4em 0 .18em}
+h2{font-size:24px;line-height:1.25;letter-spacing:-.02em}h3{font-size:18px;line-height:1.3}p:last-child{margin-bottom:0}
+header p{color:#cfdeea}.line{display:flex;flex-wrap:wrap;align-items:center;gap:10px}.between{justify-content:space-between}
+small,.sub,.note{color:#516477;font-size:14px}.brand,.tag,.meta{font-weight:700;letter-spacing:.08em;font-size:12px;text-transform:uppercase}
+.brand{color:#a2ded2;letter-spacing:.16em}.meta{color:#166a62;display:block;margin-bottom:7px}
+.tag{display:inline-block;background:#e9eef1;color:#465e74;border-radius:5px;padding:4px 8px;white-space:nowrap;letter-spacing:.04em}
+.Fail,.Major{background:#f9e2df;color:#963627}.Pass{background:#d8f0e7;color:#125b45}.Blocked,.Moderate{background:#f8eacb;color:#774915}
+nav{background:white;border-bottom:1px solid #cfd8dd}nav>div{display:flex;gap:22px;overflow:auto}
+button,input,select,textarea{color:inherit;font:inherit;border:1px solid #a9b8c1;border-radius:6px;background:white;min-height:41px;padding:8px 11px;width:auto;max-width:100%}
+button,summary,select{cursor:pointer}button{font-size:14px;font-weight:600}button:hover{background:#eef6f3}
+button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible,textarea:focus-visible{outline:3px solid #c17121;outline-offset:2px}
+nav button{border:0;border-bottom:3px solid transparent;padding:13px 0;border-radius:0;color:#4d6274;white-space:nowrap;font-size:15px}
+nav button[aria-pressed=true]{border-color:#157669;color:#0f695d}
+.primary{background:#146a62;border-color:#146a62;color:white}.primary:hover{background:#0c554e}
+main{padding-block:24px 60px}.grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(min(290px,100%),1fr))}
+.cards{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));margin-bottom:20px}
+.card,article,details,.row{border:1px solid #d8dfe0;border-radius:10px;background:white;padding:18px;min-width:0}
+.card strong{font-size:27px;display:block;line-height:1.25;letter-spacing:-.025em}
+.card small{display:block;font-weight:600;margin-top:4px}.section{margin-top:24px}
+.hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(180px,30%);overflow:hidden;padding:0}
+.hero>div{padding:clamp(16px,3vw,34px)}.hero h2{font-size:clamp(23px,3vw,32px)}
+.hero>button{border-radius:0;border:0;background:#dee7e9;padding:16px 16px 0;max-height:360px;overflow:hidden}
+.hero img{max-width:100%;width:222px;box-shadow:0 0 18px #0e2c401c}.hero p{max-width:68ch;margin-bottom:14px}
+article{margin-bottom:14px}.grid article{margin:0}article p,li{max-width:82ch}
+details{margin-bottom:9px;padding:14px 16px}summary{font-weight:600}details[open]>summary{margin-bottom:12px}
+summary .tag{margin-right:6px}.id{font-weight:700;font-variant-numeric:tabular-nums;color:#10685f}
+.filters{margin:16px 0 10px;display:flex;gap:8px;flex-wrap:wrap}.filters input{flex:1;min-width:165px}.filters>*{font-size:15px}
+.gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(236px,100%),1fr));gap:14px;margin-top:14px}
+.shot{overflow:hidden;background:white;border:1px solid #d0dadf;border-radius:9px;padding:0 0 10px;min-width:0}
+.shot img{width:100%;object-fit:contain;height:176px;background:#e1e7e8}.shot div{padding:0 10px;overflow-wrap:anywhere}
+.shot button{margin:8px 4px 0 0;font-size:13px;padding:7px 9px}
+dialog{padding:14px;border:0;border-radius:10px;max-width:97vw;max-height:98dvh;background:#fafbf9;color:#152d41}
+dialog::backdrop{background:#0c1b2add}dialog img{display:block;max-width:90vw;max-height:80dvh;margin:8px auto;object-fit:contain}
+dialog.zoom img{max-width:none;max-height:none}dialog.zoom .line{position:sticky;left:0;top:0;background:white}
+label{display:grid;gap:4px;font-weight:600;color:#354e61;font-size:14px}label>*{width:100%;font-weight:400;color:#172e42}
+form{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr))}.wide{grid-column:1/-1}
+hr{border:0;border-top:1px solid #d6dfe3;margin:16px 0}code,.wrap{overflow-wrap:anywhere}ol,ul{padding-left:1.4em;margin:8px 0}li+li{margin-top:6px}
+[hidden]{display:none!important}.prompt{background:#e8f3ed;padding:14px 16px;border-radius:6px;color:#164f46}
+@media(max-width:660px){header>div,main,nav>div{padding-inline:14px}.hero{grid-template-columns:1fr}.hero>button{max-height:200px}.hero img{width:205px}.card,article{padding:15px}h2{font-size:22px}nav>div{gap:18px}.filters>*{flex-grow:1}.cards{gap:8px}.card strong{font-size:23px}}
+@media print{header{background:none;color:#132e41}header p,.brand{color:#344}button,nav,.filters{display:none}article,.card,details{break-inside:avoid}body{background:white}}
+@media(max-width:740px){nav>div{flex-wrap:wrap;gap:0 16px}nav button{font-size:14px;padding:8px 0}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
+</style>
+</head>
+<body>
+<header><div>
+<div class="line between"><span class="brand">GPBB Harmoni &nbsp; / &nbsp; RC16</span><span class="tag Blocked">Sign-off on hold</span></div>
+<h1>Sunday service readiness</h1><p id="stamp"></p>
+</div></header>
+<nav aria-label="Report"><div id="tabs"></div></nav>
+<main>
+<section id="overview">
+<div class="cards" id="metrics"></div>
+<article class="hero">
+<div><span class="meta">Release decision &nbsp; / &nbsp; Verifier</span>
+<h2>Hold sign-off until the end of service is clear.</h2>
+<p>After KU2 ends, a reopened Verifier says a handoff is pending and asks the reviewer to open a private draft. The booth has no archive and offers no draft action. After shutdown, the offline message promises publishing will resume.</p>
+<p>Finish live corrections before ending KU. Correct the guidance and repeat H03, H04 and H12. Also retest Viewer resizing in D07. The installed rehearsal and unassisted tasks are outstanding.</p>
+<div class="line"><button class="primary" data-tab="findings">Review findings</button><button data-tab="cases">Open checklist</button></div>
+</div><button data-image="day-after-verifier-phone" aria-label="Enlarge the ended Verifier screenshot"><img id="cover" alt="Ended KU2 Verifier with a pending handoff and a private draft prompt"></button>
+</article>
+<div id="execution" class="row"></div>
+<h2 class="section">What each role needs first</h2>
+<div class="grid" id="roles"></div>
+<article class="section"><h3>What the evidence covers</h3>
+<p>Automated journeys used packaged RC16 sites, independent browser sessions, a local test server and controlled speech and recording fixtures. Windows tests exercised setup and panel logic in isolation. See the coverage map for the boundaries of each check.</p>
+<p id="installed"></p><p>No participant observations were collected in this run. A real mixer, approved Soniox project, public Cloudflare routes, church Wi-Fi, cellular phone and both finished recordings remain unverified together. Hosted publishing, PDFs and email delivery are outside sign-off. Clear unavailability is required.</p>
+<button data-tab="rehearsal">Run a rehearsal</button></article>
+</section>
+<section id="cases" hidden><h2>Execution checklist</h2>
+<p>Pass requires every required method. Fail records an observed defect. Blocked needs a missing environment or check. Untested means an observation is still due. Filters refer to the original run. The observation log is separate.</p>
+<p class="sub">A · automated &nbsp; H · human &nbsp; A+H · both &nbsp; P0 · essential &nbsp; P1 · alternate or recovery &nbsp; P2 · maintenance</p>
+<div class="filters"><input id="search" placeholder="Find a case or task" aria-label="Search cases">
+<select id="role" aria-label="Role"><option value="">All roles</option><option>AV</option><option>Audience</option><option>Verifier</option></select>
+<select id="stage" aria-label="Stage"><option value="">All stages</option></select>
+<select id="priority" aria-label="Priority"><option value="">All priorities</option><option>P0</option><option>P1</option><option>P2</option></select>
+<select id="result" aria-label="Result"><option value="">All results</option><option>Pass</option><option>Fail</option><option>Blocked</option><option>Untested</option></select>
+<button id="reset">Reset</button></div>
+<p class="sub" id="shown" aria-live="polite"></p><div id="rows"></div></section>
+<section id="findings" hidden><h2>Prioritized UI findings</h2>
+<p>Technical failures and visual observations have separate labels. The proposed changes still need evaluation with unfamiliar participants.</p>
+<div id="issues"></div><p class="sub">Resize counts come from the separate 120-transition diagnostic. The shorter regression checks one cycle per layout and input type.</p></section>
+<section id="gallery" hidden><h2>Screenshot inventory</h2>
+<p>Use the five-second view before discussing controls. Ask the participant what they saw first, what was happening, what they would do next, how they would tell it worked and what was confusing.</p>
+<div class="filters"><input id="shotQuery" placeholder="Search screen names" aria-label="Screen names">
+<select id="shotRole" aria-label="Role"><option value="">All roles</option><option>AV</option><option>Audience</option><option>Verifier</option></select>
+<select id="size" aria-label="Screen size"><option value="">All sizes</option><option>phone</option><option>landscape</option><option>narrow</option><option>desktop</option><option>350</option><option>1060</option></select>
+<select id="theme" aria-label="Theme"><option value="">All appearances</option><option>day</option><option>night</option></select></div>
+<div class="line between"><span class="sub" id="shotCount"></span><div class="line"><button id="prev">Previous</button><button id="next">Next</button></div></div>
+<div class="gallery" id="pictures"></div></section>
+<section id="rehearsal" hidden>
+<h2>Run the installed rehearsal</h2>
+<p>Run one uninterrupted KU1 through KU2 on the dedicated RC16 installation. Schedule failure drills and the KU1-only and custom service variants separately. Keep the test team on rehearsal material throughout.</p>
+<div class="grid">
+<article><span class="meta">01 &nbsp; Prepare</span><h3>Set up the booth</h3><p>Confirm version and revision, local sites, public roles and physical mixer. Record Windows resolution and scaling, audio device, channels, sample rate and provider region. Use test identities and approved public routes.</p></article>
+<article><span class="meta">02 &nbsp; Assign</span><h3>Keep roles independent</h3><p>One AV operator, two readers on separate phones, one verifier and one observer. Add a third reader for C04 and a second verifier for E11. Include church Wi-Fi, cellular data, iPhone Safari and Android Chrome. Repeat critical tasks with newcomers.</p></article>
+<article><span class="meta">03 &nbsp; Observe</span><h3>Give only the objective</h3><p>Show one prompt at a time. Record first impressions and hesitation before help. Time recognition separately from loading and processing. Repeat with keyboard, touch, larger text, rotation, Day and Night.</p></article>
+</div>
+<article class="section"><h3>Unassisted task cards</h3><p class="sub">Read the objective aloud. Keep the checklist and expected controls out of view.</p>
+<div class="filters"><select id="objective" aria-label="Choose an unassisted task"></select><button id="showObjective">Show prompt only</button></div>
+<p class="prompt" id="script"></p><button id="recordTask">Log this task</button></article>
+<details open><summary>Service sequence and checkpoints</summary>
+<ol><li>Before KU, run A–C. Confirm the intended audience phrase, test private audio, verify the real input and keep three independent waiting identities. The live Reader must remain private until AV begins.</li>
+<li>Run D–E for the full service length. Time the first and settled English words from the end of an agreed spoken sentence at start, middle and end. Keep pauses. Record delay in the notes separately from task times.</li>
+<li>In the controlled correction fixture, pair “Jangan putus asa.” with “Lose hope.” Have a reader report it. The verifier should notice the flag while following the live speech, hear the matching clip, publish “Do not lose hope.” and return to current speech. Check both AV and Viewer. Never seed a deliberate error into a public service.</li>
+<li>Run G. Cancel the first end request, then end KU1 once. Confirm Waiting for KU2. Keep an old reader, add a fresh one and switch an all-service verifier. Speak a distinct KU2 reference. Verify separate histories and recordings.</li>
+<li>Run H. Compare open and reopened devices before and after shutdown. Check both recordings with headphones across opening, quiet intervals and last sentence. Require a fresh safe state before leaving.</li>
+<li>Only on a disposable test installation, repeat F and failure variants one fault at a time. Restore the initial state between attempts. Cover loss of provider, network, mixer, storage, controller replies and a delayed stop. Never interrupt a live event.</li></ol></details>
+<details><summary>Scorecard and release rules</summary>
+<p>Identify state within 3 seconds, next action within 5 and recovery within 10. At least 90% of routine attempts must succeed unaided. Require zero assistance for critical operations, accidental broadcasts or unintended stops. Count people and attempts separately.</p>
+<p>Every audience participant identifies English as primary, every verifier notices new flags while keeping live context and every operator recognizes shutdown safety. Assess hierarchy, discoverability, clarity, feedback, error prevention, recovery and accessibility.</p>
+<p>Release requires all P0 cases, no critical defects, duplicate commands, wrong service transitions or unauthorized access, clear booth-only limitations, safe recordings and a complete installed two-service rehearsal. Review each lower-priority workaround, rerun fixes and compare screenshots. A scripted pass cannot certify these gates.</p>
+<p>Critical risks worship, privacy or recordings. Major prevents independent completion. Moderate causes hesitation or avoidable navigation. Minor covers nonblocking wording and presentation.</p></details>
+<button data-tab="log" class="primary">Record observations</button></section>
+<section id="log" hidden>
+<h2>Observer log</h2><p>Use pseudonyms and short evidence references. Exclude credentials, real speech, private links and personal details. Records stay in this browser when storage is available. Export before closing or moving the file.</p>
+<article>
+<form id="observation">
+<label class="wide">Case<select required name="ID" id="obsId"></select></label>
+<label>Participant code<input required name="Participant" maxlength="40"></label><label>Role<select name="Role"><option>AV</option><option>Audience</option><option>Verifier</option></select></label>
+<label>Device and network<input required name="Device"></label><label>First thing noticed<input name="FirstSeen" required></label><label>First action<input name="FirstAction" required></label><label>Hesitation or help<input name="Hesitation"></label>
+<label>Identify state · s<input type="number" step="any" min="0" name="StateSeconds"></label><label>Find next action · s<input type="number" step="any" min="0" name="ActionSeconds"></label><label>Identify recovery · s<input type="number" step="any" min="0" name="RecoverySeconds"></label><label>Task completion · s<input type="number" step="any" min="0" name="CompletionSeconds"></label>
+<label>Outcome<select required name="Outcome"><option value="">Select outcome</option><option>Unaided</option><option>Assisted</option><option>Failed</option><option>Blocked</option></select></label>
+<label>Primary cue noticed<select name="PriorityNoticed"><option>Unmeasured</option><option>Yes</option><option>No</option></select></label>
+<label>Incident<select name="Incident"><option>None</option><option>Unintended broadcast</option><option>Unintended stop</option><option>Other</option></select></label>
+<label>Severity<select name="Severity"><option>None</option><option>Critical</option><option>Major</option><option>Moderate</option><option>Minor</option></select></label>
+<label>Evidence reference<input name="Evidence"></label><label class="wide">Observed behavior, cause, proposal and retest<textarea rows="3" name="Notes"></textarea></label>
+<div class="wide line"><button class="primary">Save observation</button><button id="download" type="button">Export CSV</button><span role="status" id="saved" class="sub"></span></div>
+</form></article><div id="score"></div><div id="entries"></div></section>
+<section id="coverage" hidden><h2>Automated evidence</h2><p>Each suite links to related scenarios. Unit checks cover parts of the task. The live review journey reports specific wording failures at the end, after earlier assertions finish. Logs remain in the local evidence folder.</p>
+<details open><summary>How the nine journeys were exercised</summary>
+<ol>
+<li><b>Two services</b> · day and booth-journey cover waiting, KU1, the break, KU2 and closure. The panel and web workflows use separate fixtures.</li>
+<li><b>KU1 only</b> · day submits the explicit skip and checks the closure receipt. The real confirmation dialog still needs a test.</li>
+<li><b>Custom service</b> · day checks a named service, three roles, the recording outcome and closure.</li>
+<li><b>Report and correct</b> · desk and review verify an audience report, attributed correction and propagation to Viewer and Admin.</li>
+<li><b>Concurrent reviewers</b> · review keeps the draft and the competing revision available for comparison.</li>
+<li><b>Reconnection</b> · review checks retained text, missed speech, a draft and an uncertain publication. H12 covers the separate ended state.</li>
+<li><b>Change the passphrase</b> · desk verifies rejection of the old phrase and re-entry. Server tests cover persistence.</li>
+<li><b>Delayed start and stop</b> · booth-journey and controller-progress exercise the current step, Retry and unconfirmed results.</li>
+<li><b>Recording recovery</b> · booth-journey and server tests check saved raw audio, recovery actions and completion. Actual recordings require headphone review.</li></ol>
+</details><div id="runs"></div><article class="section" id="identity"></article></section>
+</main>
+<dialog id="lightbox"><div class="line between"><b id="title"></b><button id="zoom">Actual size</button><button id="close">Close</button></div><div id="display"></div></dialog>
+<script>
+"use strict";
+const d=__QA_DATA__;
+const $=id=>document.getElementById(id);
+const escapeText=value=>String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const photo=name=>'data:image/png;base64,'+d.images[name];
+const badge=s=>`<span class="tag ${s}">${s}</span>`;
+const options=(obj,items)=>{for(const [value,text] of items)obj.add(new Option(text,value))};
+const tabs={overview:"Overview",cases:"Checklist",findings:"Findings",gallery:"Screens",rehearsal:"Rehearsal",log:"Observer log",coverage:"Coverage"};
+$('tabs').innerHTML=Object.entries(tabs).map(([id,name])=>`<button data-tab="${id}">${name}</button>`).join('');
+function show(id){
+  for(const section of document.querySelectorAll("main>section"))section.hidden=section.id!==id;
+  for(const b of $('tabs').children)b.setAttribute("aria-pressed",b.dataset.tab===id);
+  if(id==="gallery")renderGallery();
+  window.scrollTo(0,0);
+}
+$("stamp").textContent=d.date+"   ·   Booth only   ·   "+d.cases.length+" scenarios   ·   "+Object.keys(d.images).length+" captures";
+$("cover").src=photo("day-after-verifier-phone");
+const labels={Web:"Web tests",Server:"Server tests",Browser:"Browser suites",Windows:"Windows scripts",Package:"Setup verification"};
+$("metrics").innerHTML=d.metrics.map(m=>`<div class="card"><strong>${m.passed} / ${m.total}</strong><small>${labels[m.label]} passed</small></div>`).join('');
+$("metrics").insertAdjacentHTML("beforeend",'<div class="card"><strong>0</strong><small>People observed in run</small></div>');
+const p0=d.cases.filter(c=>c.Priority==="P0");
+$("execution").innerHTML=`<div class="line between"><b>Scenario results</b><div class="line">${['Pass','Fail','Blocked','Untested'].map(s=>`<button data-status="${s}">${badge(s)} &nbsp;${d.counts[s]||0}</button>`).join("")}</div></div><hr><p>${p0.length} essential scenarios · ${p0.filter(c=>c.Result==="Pass").length} passed in full · ${p0.filter(c=>c.Result==="Fail").map(c=>c.ID).join(" and ")} failed. Combined cases stay open until the human checks are complete.</p>`;
+$("installed").textContent="The installer verification made no installation changes. Windows reported "+d.data.installed+" during collection. No installed RC16 service was exercised.";
+const roles=[
+["AV team","Make access and the microphone easy to check. Rehearse privately, then name the service.","See the latest translation, input, listeners and recording status together.","Keep hosting for KU2. Verify both recordings before relying on the safe shutdown message.","panel-gap-day-1060"],
+["Audience","Enter the phrase and understand that waiting means connected.","Read the latest English first. Compare Indonesian, report an issue and return to live reading.","Stay with KU1 until choosing KU2. Recognize what remains available on this device.","ui-viewer-bilingual-day-phone"],
+["Verifier","Confirm identity, invitation scope and the assigned service.","Follow bilingual captions continuously. Notice reports without losing the current passage, investigate and publish.","Switch to the right KU. Recognize that live editing is over and what remains possible.","review-verifier-flag-arrived-phone"]];
+$("roles").innerHTML=roles.map(([role,before,during,after,screen])=>`<article><h3>${role}</h3><p><b>Before KU</b> · ${before}</p><p><b>During KU</b> · ${during}</p><p><b>After KU</b> · ${after}</p><button data-image="${screen}">View example</button></article>`).join('');
+const controls=["search","role","stage","priority","result"];
+options($("stage"),Object.entries(d.stages));
+function renderCases(){
+  const [q,role,stage,priority,result]=controls.map(id=>$(id).value);
+  const cases=d.cases.filter(c=>(!role||c.Role==="All"||c.Role.includes(role))&&c.ID.startsWith(stage)&&c.Priority.startsWith(priority)&&c.Result.startsWith(result)&&Object.values(c).join(" ").toLowerCase().includes(q.toLowerCase()));
+  $("shown").textContent=cases.length+" of "+d.cases.length+" scenarios";
+  let group="";
+  $("rows").innerHTML=cases.map(c=>{
+    const heading=c.Stage===group?'':`<h3 class="section">${c.Stage}</h3>`;
+    group=c.Stage;
+    const related=d.checks.filter(t=>t.Related.split(" ").includes(c.ID));
+    return heading+`<details><summary><span class="id">${c.ID} &nbsp;</span>${badge(c.Result)} <small>${c.Priority} · ${c.Method} · ${c.Role}</small><div style="margin-top:6px">${c.Goal}</div></summary>
+    <span class="meta">Primary cue</span><h3>${c.Focus}</h3><p>${c.Expected}</p><p>${c.Reason}</p>
+    <p class="sub">Automation · ${c.Automation} &nbsp; Human · ${c.Human}</p>
+    ${related.length?`<details><summary>Related checks (${related.length})</summary><ul class="sub wrap">${related.map(t=>`<li>${t.Suite} · ${escapeText(t.Check)}</li>`).join("")}</ul></details>`:""}
+    ${c.Method.includes("H")?`<button data-log="${c.ID}">Record observation</button>`:""}
+    ${d.findings.some(f=>f.Cases.includes(c.ID))?`<button data-issue="${c.ID}">See finding</button>`:""}</details>`;
+  }).join("");
+}
+controls.forEach(id=>$(id).oninput=renderCases);
+function resetCases(){controls.forEach(id=>$(id).value="");renderCases()}
+$("reset").onclick=resetCases;
+renderCases();
+$("issues").innerHTML=d.findings.map(f=>`<article data-ref="${f.Cases}"><div class="line"><b class="id">${f.Cases}</b>${badge(f.Severity)}<small>${f.Role} · ${d.stages[f.Cases[0]]} · ${f.Evidence}</small></div><h2 style="margin-top:12px">${f.Problem}</h2>
+<p>${f.Reproduce}</p><p>${f.Impact}</p><div class="grid"><div><span class="meta">Workaround</span>${f.Workaround}</div><div><span class="meta">Proposed change</span>${f.Change}</div></div><hr><p><b>Retest</b> · ${f.Retest}</p>
+<div class="line">${d.images[f.Screen]?`<button data-image="${f.Screen}">Inspect screen</button>`:""}<button data-log="${f.Cases.split(" ")[0]}">Record observation</button></div></article>`).join("");
+let timer,page=0;
+const box=$("lightbox");
+function preview(name,timed){
+  if(!d.images[name])return;
+  box.className="";$("title").textContent=timed?"":name.replaceAll("-"," ");
+  $("zoom").hidden=timed;$("zoom").textContent="Actual size";
+  const img=new Image();img.alt=timed?"Screen for a five-second task":name;
+  img.onload=()=>{if(timed&&box.open)timer=setTimeout(()=>{
+    $("title").textContent="First impression";
+    $("display").innerHTML="<p>What is happening? What did you notice first?</p><p>What would you do next? How would you tell it worked?</p><p>What, if anything, was confusing?</p>";
+  },5000)};
+  $("display").replaceChildren(img);box.showModal();img.src=photo(name)
+}
+$("close").onclick=()=>box.close();
+box.onclose=()=>{clearTimeout(timer);$("display").replaceChildren()};
+$("zoom").onclick=()=>{$("zoom").textContent=box.classList.toggle("zoom")?"Fit to screen":"Actual size"};
+const galleryControls=["shotQuery","shotRole","size","theme"];
+function renderGallery(){
+ const [q,role,size,theme]=galleryControls.map(id=>$(id).value);
+ const list=d.shots.filter(s=>(!role||s.Role===role)&&s.Screen.includes(q.toLowerCase().trim().replaceAll(" ","-"))&&s.Screen.includes(size)&&(!theme||s.Screen.includes("-"+theme+"-")));
+ const start=page*12;
+ $("prev").disabled=!page;$("next").disabled=start+12>=list.length;
+ $("shotCount").textContent=list.length?`${start+1}–${Math.min(start+12,list.length)} of ${list.length}`:"No matching screens";
+ $("pictures").innerHTML=list.slice(start,start+12).map(s=>`<div class="shot">${d.images[s.Screen]?`<img alt="${s.Screen}" loading="lazy" src="${photo(s.Screen)}">`:""}<div>
+ <b>${s.Screen.replaceAll("-"," ")}</b><br><small>${s.Width} × ${s.Height} · ${s.Compare}</small><br>
+ ${d.images[s.Screen]?`<button data-image="${s.Screen}">Enlarge</button><button data-five="${s.Screen}">5-second view</button>`:""}</div></div>`).join("");
+}
+galleryControls.forEach(id=>$(id).oninput=()=>{page=0;renderGallery()});
+$("next").onclick=()=>{page++;renderGallery()};$("prev").onclick=()=>{page--;renderGallery()};
+const tasks=[
+["C01","AV","The congregation is arriving. Help them access today’s translation."],
+["C07","AV","Check that the preacher’s microphone is reaching Harmoni."],
+["C08","AV","Check the translation without broadcasting publicly."],
+["D01","AV","The preacher has started. Make the translation public."],
+["D09","AV","Tell me what is working right now and whether anything needs attention."],
+["G03","AV","KU1 has finished. There will be another service."],
+["H08","AV","The last service is over. Make sure everything is saved. Tell me when it is safe to leave."],
+["C03","Audience","You want to follow the sermon in English."],
+["D04","Audience","Compare what you are reading with what was said in Indonesian."],
+["D07","Audience","You missed something two minutes ago. Reread it, then catch up."],
+["E02","Audience","You think a translation is incorrect. Let someone know."],
+["G07","Audience","The second service has started. Follow it."],
+["E03","Verifier","Follow the sermon and check the translation."],
+["E04","Verifier","Someone has reported a problem. Investigate it."],
+["E05","Verifier","Correct the English while preserving the Indonesian."],
+["E11","Verifier","Another verifier changed the passage you were working on. Reconcile your changes."],
+["E15","Verifier","Catch up with the speaker after finishing your correction."],
+["H03","Verifier","The sermon is over. Explain what you can still change."]];
+options($("objective"),tasks.map(([id,role],i)=>[i,role+" · "+id]));
+function task(){return tasks[Number($("objective").value)]}
+$("objective").onchange=()=>$("script").textContent=task()[2];$("objective").onchange();
+$("showObjective").onclick=()=>{
+  $("zoom").hidden=true;box.className="";$("title").textContent="Your task";
+  $("display").textContent=task()[2];box.showModal()
+};
+const form=$("observation");
+options($("obsId"),d.cases.filter(c=>c.Method.includes("H")).map(c=>[c.ID,c.ID+" · "+c.Role+" · "+c.Goal]));
+function chooseRole(){
+ const c=d.cases.find(c=>c.ID===$("obsId").value);
+ const list=c.Role==="All"?["AV","Audience","Verifier"]:c.Role.split(" + ");
+ form.elements.Role.replaceChildren();options(form.elements.Role,list.map(r=>[r,r]))
+}
+$("obsId").onchange=chooseRole;chooseRole();
+function log(id,role){$("obsId").value=id;chooseRole();if(role)form.elements.Role.value=role;show("log")}
+$("recordTask").onclick=()=>log(...task());
+document.addEventListener("click",e=>{
+ const b=e.target.closest("button");if(!b)return;
+ const a=b.dataset;
+ if(a.tab)show(a.tab);
+ if(a.status){resetCases();$("result").value=a.status;renderCases();show("cases")}
+ if(a.image||a.five)preview(a.image||a.five,!!a.five);
+ if(a.log)log(a.log);
+ if(a.issue){show("findings");document.querySelector('[data-ref*="'+a.issue+'"]').scrollIntoView()}
+});
+const storageKey="harmoni-observations-"+d.data.started;
+let records=[];
+try{records=JSON.parse(localStorage.getItem(storageKey)||"[]")}catch{}
+function scores(){
+ const people=r=>new Set(r.map(x=>x.Participant)).size;
+ const attempts=records.filter(x=>x.Outcome!=="Blocked");
+ const routine=attempts.filter(x=>x.Priority!=="P0");
+ const ok=routine.filter(x=>x.Outcome==="Unaided").length;
+ const ratio=routine.length?`${ok}/${routine.length} (${(100*ok/routine.length).toFixed(1)}%)`:"Unmeasured";
+ const prompts=attempts.filter(x=>x.Priority==="P0"&&x.Outcome!=="Unaided").length;
+ const incidents=records.filter(x=>x.Incident!=="None").length;
+ const time=(key,n)=>{const r=attempts.filter(x=>x[key]!=="");return r.length?r.filter(x=>Number(x[key])<=n).length+"/"+r.length:"Unmeasured"};
+ const cue=(id,role)=>{
+   const r=attempts.filter(x=>x.ID===id&&x.Role===role&&x.PriorityNoticed!=="Unmeasured");
+   const missed=new Set(r.filter(x=>x.PriorityNoticed==="No").map(x=>x.Participant));
+   return r.length?(people(r)-missed.size)+"/"+people(r):"Unmeasured"
+ };
+ $("score").innerHTML=`<article><h3>${people(records)} participants · ${records.length} records</h3><p>Routine unaided · ${ratio} &nbsp; P0 assisted or failed · ${prompts} &nbsp; Incidents · ${incidents}</p><p>State ≤ 3 s · ${time("StateSeconds",3)} &nbsp; Action ≤ 5 s · ${time("ActionSeconds",5)} &nbsp; Recovery ≤ 10 s · ${time("RecoverySeconds",10)}</p><p>English first · ${cue("D04","Audience")} &nbsp; Flag noticed in context · ${cue("E03","Verifier")} &nbsp; Safe shutdown · ${cue("H08","AV")}</p>
+ <p class="sub">Routine attempts use P1 and P2. Blocked tasks and missing timings do not enter rates. Cue ratios count people with observations for D04, E03 and H08. Confirm every participant has been measured before sign-off.</p></article>`;
+ $("entries").replaceChildren(...records.slice().reverse().map(x=>{const li=document.createElement("p");li.textContent=[x.ID,x.Participant,x.Role,x.Outcome,x.FirstAction].join(" · ");return li}));
+ $("download").disabled=!records.length
+}
+form.onsubmit=e=>{
+ e.preventDefault();
+ const entry=Object.fromEntries(new FormData(form));const c=d.cases.find(c=>c.ID===entry.ID);
+ records.push({...entry,Stage:c.Stage,Priority:c.Priority,Timestamp:new Date().toISOString()});
+ try{localStorage.setItem(storageKey,JSON.stringify(records));$("saved").textContent="Saved in this browser."}catch{$("saved").textContent="Session only. Export before closing."}
+ form.reset();$("obsId").value=entry.ID;chooseRole();for(const key of ["Role","Participant","Device"])form.elements[key].value=entry[key];scores()
+};
+$("download").onclick=()=>{
+ if(!records.length)return;
+ const columns=Object.keys(records[0]);
+ const cell=v=>'"'+String(v??"").replace(/^[\s]*[+=@-]/,"'$&").replaceAll('"','""')+'"';
+ const csv=[columns,...records.map(r=>columns.map(k=>r[k]))].map(row=>row.map(cell).join(",")).join("\r\n");
+ const a=document.createElement("a");a.href=URL.createObjectURL(new Blob(["\ufeff"+csv],{type:"text/csv"}));a.download="Harmoni-observations.csv";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)
+};
+scores();
+$("runs").innerHTML=Object.entries(d.data.runs).map(([name,run])=>`<details><summary>${badge(run.status==="Passed"?"Pass":"Fail")}${name} · ${run.kind} · ${run.seconds}s ${run.failed_cases?" · "+run.failed_cases.join(", "):""}</summary>
+<p class="wrap">Related cases · ${run.related||"Supplemental"}</p>
+${run.checks?`<ul class="sub wrap">${d.checks.filter(c=>c.Suite===name).map(c=>`<li><b>${c.Related}</b> · ${escapeText(c.Check)}</li>`).join("")}</ul>`:""}</details>`).join("");
+$("identity").innerHTML=`<h3>Candidate identity</h3><p>Version · ${d.data.target}<br>Revision · <code>${d.data.revision}</code></p><p>Installer SHA-256<br><code>${d.data.setup_sha256}</code></p><p>Web ZIP SHA-256<br><code>${d.data.web_sha256}</code></p>`;
+show("overview");
+</script>
+</body>
+</html>

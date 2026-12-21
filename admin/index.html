@@ -4,7 +4,17 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>GPBB Harmoni Admin Page</title>
+  <meta name="theme-color" content="#111c29" />
+  <link rel="icon" type="image/svg+xml" href="../shared/brand/assets/harmoni-app-icon.svg" />
+  <link rel="icon" type="image/png" sizes="32x32" href="../shared/brand/assets/harmoni-app-32.png" />
+  <link rel="apple-touch-icon" href="../shared/brand/assets/harmoni-app-180.png" />
+  <script>
+    try {
+      var appearance = localStorage.getItem('harmoni-admin-appearance');
+      if (appearance === 'day' || appearance === 'night') document.documentElement.dataset.harmoniTheme = appearance;
+    } catch {}
+  </script>
+  <title>Admin Dashboard | GPBB Harmoni</title>
 </head>
 
 <body>

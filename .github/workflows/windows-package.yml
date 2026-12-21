@@ -1,0 +1,150 @@
+name: Windows qualification package
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version (use v1.2.3 format for a stable release)
+        required: true
+        default: pilot
+      publish:
+        description: Publish a stable Windows update from main to GitHub Releases
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - 'deploy/windows/**'
+      - '.github/workflows/windows-package.yml'
+      - 'server/**'
+      - 'client/**'
+      - 'admin/**'
+      - 'verifier/**'
+      - 'shared/**'
+      - 'docs/**'
+      - 'audio_samples/**'
+      - 'tests/windows/**'
+      - 'README.md'
+      - 'LICENSE'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            client/package-lock.json
+            admin/package-lock.json
+            verifier/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13.12'
+          architecture: x64
+      - name: Verify PowerShell and build the Windows package
+        shell: pwsh
+        env:
+          HARMONI_PACKAGE_VERSION: ${{ inputs.version || 'pr-candidate' }}
+        run: |
+          Get-ChildItem deploy/windows -Recurse -Filter *.ps1 | ForEach-Object {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
+          }
+          python -m pip install markdown-it-py==4.0.0
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install the Help renderer.' }
+          deploy/windows/package/Build-Package.ps1 -OutputPath $env:RUNNER_TEMP/harmoni-release -Version $env:HARMONI_PACKAGE_VERSION
+      - name: Upload the Windows installer
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ runner.temp }}/harmoni-release/GPBB-Harmoni-Setup-*.exe
+          archive: false
+          if-no-files-found: error
+      - name: Upload the installer checksum
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ runner.temp }}/harmoni-release/GPBB-Harmoni-Setup-*.exe.sha256
+          archive: false
+          if-no-files-found: error
+      - name: Upload the websites and checksum
+        uses: actions/upload-artifact@v7
+        with:
+          name: harmoni-web
+          path: |
+            ${{ runner.temp }}/harmoni-release/GPBB-Harmoni-Web-*.zip
+            ${{ runner.temp }}/harmoni-release/GPBB-Harmoni-Web-*.zip.sha256
+          compression-level: 0
+          if-no-files-found: error
+      - name: Upload component archives, release manifest and checksums
+        uses: actions/upload-artifact@v7
+        with:
+          name: harmoni-components
+          path: |
+            ${{ runner.temp }}/harmoni-release/GPBB-Harmoni-Part-*.zip*
+            ${{ runner.temp }}/harmoni-release/GPBB-Harmoni-Release-*.json*
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    needs: package
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Validate stable version
+        run: |
+          [[ "$VERSION" =~ ^v(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})$ ]]
+      - uses: actions/download-artifact@v8
+        with:
+          name: GPBB-Harmoni-Setup-${{ inputs.version }}-win-x64.exe
+      - uses: actions/download-artifact@v8
+        with:
+          name: GPBB-Harmoni-Setup-${{ inputs.version }}-win-x64.exe.sha256
+      - uses: actions/download-artifact@v8
+        with:
+          name: harmoni-web
+      - uses: actions/download-artifact@v8
+        with:
+          name: harmoni-components
+      - name: Verify and publish the installer, websites and individual components
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          installer="GPBB-Harmoni-Setup-$VERSION-win-x64.exe"
+          shopt -s nullglob
+          bundles=(GPBB-Harmoni-Web-"$VERSION"-*.zip)
+          [[ ${#bundles[@]} -eq 1 && "${bundles[0]}" =~ -[0-9a-f]{64}\.zip$ ]]
+          web="${bundles[0]}"
+          manifest="GPBB-Harmoni-Release-$VERSION.json"
+          jq -e --arg tag "$VERSION" --arg sha "$GITHUB_SHA" \
+            '.version == $tag and .revision == $sha and (.parts | length == 8)' "$manifest" >/dev/null
+          host_hash=$(jq -er '.host_hash' "$manifest")
+          [[ "$web" == "GPBB-Harmoni-Web-$VERSION-$host_hash.zip" ]]
+          assets=("$installer" "$web" "$manifest")
+          for part in server config packages python nginx cloudflared ffmpeg windows; do
+            digest=$(jq -er --arg part "$part" '.parts[$part]' "$manifest")
+            [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+            assets+=("GPBB-Harmoni-Part-$part-$VERSION-$digest.zip")
+          done
+          for file in "${assets[@]}"; do
+            [[ -s "$file" && -s "$file.sha256" ]]
+            [[ "$(sha256sum "$file")" == "$(cat "$file.sha256")" ]]
+          done
+          # Creating the tag atomically fails if a prior build already owns it.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" --silent \
+            -f ref="refs/tags/$VERSION" -f sha="$GITHUB_SHA"
+          gh release create "$VERSION" "${assets[@]}" "${assets[@]/%/.sha256}" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "GPBB Harmoni $VERSION" --generate-notes

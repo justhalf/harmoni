@@ -1,7 +1,7 @@
 """Unit tests for main.py — FastAPI endpoint behavior."""
 import pytest
 import pytest_asyncio
-from unittest.mock import patch, MagicMock, AsyncMock
+from unittest.mock import patch, AsyncMock
 import asyncio
 import os
 import sys
@@ -21,26 +21,20 @@ def reset_session_state():
     session_state.admin_token = "blue-ocean-42"
     session_state.soniox_activated = False
     session_state.soniox_connected = False
+    session_state.soniox_reconnecting = False
+    session_state.current_session_name = None
+    session_state.current_service_id = None
+    session_state.session_start_ts = 0.0
     session_state.audio_device_index = None
     session_state.audio_device_channels = 1
     session_state.stop_audio_ingest = False
     yield
 
 
-@pytest.fixture
-def admin_token():
-    """Create a valid admin session JWT for use in authenticated requests."""
-    import jwt
-    import time
-    from main import session_state
-    
-    access_exp = int(time.time()) + (15 * 60)
-    token = jwt.encode(
-        {"role": "admin", "type": "access", "exp": access_exp}, 
-        session_state.jwt_secret, 
-        algorithm="HS256"
-    )
-    return token
+@pytest_asyncio.fixture
+async def admin_token(client):
+    response = await client.post("/api/admin/login", json={"password": "test-admin-password"})
+    return response.json()["access_token"]
 
 
 @pytest_asyncio.fixture
@@ -84,10 +78,7 @@ class TestAdminLogin:
     @pytest.mark.asyncio
     async def test_multiple_logins_create_separate_tokens(self, client):
         """Each login should create uniquely signed session tokens."""
-        # Due to temporal signing timestamps, successive calls should be unique
-        # We sleep for 1.1s to ensure the integer `exp` timestamp ticks over.
         res1 = await client.post("/api/admin/login", json={"password": "test-admin-password"})
-        await asyncio.sleep(1.1)
         res2 = await client.post("/api/admin/login", json={"password": "test-admin-password"})
         token1 = res1.json()["access_token"]
         token2 = res2.json()["access_token"]
@@ -123,6 +114,7 @@ class TestHealth:
         data = res.json()
         assert data["soniox_activated"] is True
         assert data["soniox_connected"] is True
+        assert data["caption_state"] == "live"
 
 
 # ============================================================
@@ -267,24 +259,26 @@ class TestSessionToggle:
         app.state.soniox_task = None
 
         with patch("main.soniox_translation_task", new_callable=AsyncMock):
-            with patch("main.asyncio.create_task") as mock_create:
-                mock_create.return_value = MagicMock()
-                res = await client.post(
-                    "/api/admin/session/toggle",
-                    headers={"Authorization": f"Bearer {admin_token}"},
-                    json={"active": True, "session_name": "KU1"}
-                )
+            res = await client.post(
+                "/api/admin/session/toggle",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"active": True, "session_name": "KU1"}
+            )
+            await app.state.soniox_task
         assert res.status_code == 200
         assert res.json()["status"] == "started"
         assert session_state.soniox_activated is True
         assert session_state.current_session_name == "KU1"
+        assert session_state.caption_status().caption_state == "starting"
+        assert session_state.caption_status().session_started_at is not None
 
     @pytest.mark.asyncio
     async def test_toggle_off_stops_task(self, client, admin_token):
         """Toggling Soniox off should cancel the task and return 'stopped'."""
-        mock_task = MagicMock()
-        app.state.soniox_task = mock_task
+        task = asyncio.create_task(asyncio.Event().wait())
+        app.state.soniox_task = task
         session_state.soniox_activated = True
+        session_state.session_start_ts = 123.0
 
         res = await client.post(
             "/api/admin/session/toggle",
@@ -294,7 +288,9 @@ class TestSessionToggle:
         assert res.status_code == 200
         assert res.json()["status"] == "stopped"
         assert session_state.soniox_activated is False
-        mock_task.cancel.assert_called_once()
+        assert task.cancelled()
+        assert session_state.caption_status().caption_state == "ended"
+        assert session_state.caption_status().session_started_at == 123.0
 
     @pytest.mark.asyncio
     async def test_toggle_no_change(self, client, admin_token):
@@ -320,22 +316,24 @@ class TestUpdateAudioDevice:
     @pytest.mark.asyncio
     async def test_update_audio_device_stops_and_starts_ingest_task(self, client, admin_token):
         """Updating device should signal cooperative shutdown and restart ingest task."""
-        mock_ingest_task = AsyncMock()
-        app.state.audio_ingest_task = mock_ingest_task
+        async def existing_ingest() -> None:
+            assert session_state.stop_audio_ingest is True
+
+        app.state.audio_ingest_task = asyncio.create_task(existing_ingest())
         app.state.soniox_task = None
         app.state.audio_queue_a = asyncio.Queue(maxsize=1)
         app.state.audio_queue_b = asyncio.Queue(maxsize=1)
         session_state.audio_device_index = None
 
         with patch("main.audio_ingest_task", new_callable=AsyncMock) as mock_task_func:
-            with patch("main.pyaudio.PyAudio"):
-                with patch("main.asyncio.create_task") as mock_create:
-                    mock_create.return_value = MagicMock()
-                    res = await client.post(
-                        "/api/admin/audio-device",
-                        headers={"Authorization": f"Bearer {admin_token}"},
-                        json={"device_index": 2}
-                    )
+            with patch("main.pyaudio.PyAudio") as audio_interface:
+                audio_interface.return_value.get_device_info_by_index.return_value = {"maxInputChannels": 1}
+                res = await client.post(
+                    "/api/admin/audio-device",
+                    headers={"Authorization": f"Bearer {admin_token}"},
+                    json={"device_index": 2}
+                )
+                await app.state.audio_ingest_task
 
         assert res.status_code == 200
         assert res.json()["status"] == "success"
@@ -343,39 +341,56 @@ class TestUpdateAudioDevice:
         # Verify cooperative shutdown flow
         assert session_state.stop_audio_ingest is False # should be reset to False
         # A new task should have been created
-        mock_create.assert_called_once()
+        mock_task_func.assert_awaited_once()
     
     @pytest.mark.asyncio
     async def test_update_audio_device_restarts_soniox_task_if_active(self, client, admin_token):
         """Updating device must restart Soniox task to propagate new num_channels."""
-        app.state.audio_ingest_task = MagicMock()
-        mock_soniox_task = MagicMock()
-        # Mock cancel on the task object
-        mock_soniox_task.cancel = MagicMock()
-        app.state.soniox_task = mock_soniox_task
+        app.state.audio_ingest_task = None
+        soniox_task = asyncio.create_task(asyncio.Event().wait())
+        app.state.soniox_task = soniox_task
+        session_state.soniox_activated = True
         app.state.audio_queue_a = asyncio.Queue(maxsize=1)
         app.state.audio_queue_b = asyncio.Queue(maxsize=1)
 
-        with patch("main.audio_ingest_task", new_callable=AsyncMock), \
-             patch("main.soniox_translation_task", new_callable=AsyncMock), \
-             patch("main.asyncio.create_task") as mock_create, \
-             patch("main.pyaudio.PyAudio") as mock_pyaudio_class:
-            
-            mock_pa_inst = MagicMock()
-            mock_pyaudio_class.return_value = mock_pa_inst
-            mock_pa_inst.get_device_info_by_index.return_value = {'maxInputChannels': 2}
-            
+        with (
+            patch("main.audio_ingest_task", new_callable=AsyncMock) as new_ingest,
+            patch("main.soniox_translation_task", new_callable=AsyncMock) as new_translation,
+            patch("main.pyaudio.PyAudio") as pyaudio_factory,
+        ):
+            pyaudio_factory.return_value.get_device_info_by_index.return_value = {"maxInputChannels": 2}
             res = await client.post(
                 "/api/admin/audio-device",
                 headers={"Authorization": f"Bearer {admin_token}"},
                 json={"device_index": 3}
             )
+            await asyncio.gather(app.state.audio_ingest_task, app.state.soniox_task)
 
         assert res.status_code == 200
         assert session_state.audio_device_channels == 2
-        
-        # Check that the old soniox task was cancelled
-        mock_soniox_task.cancel.assert_called_once()
-        
-        # create_task should be called twice: once for audio_ingest, once for soniox
-        assert mock_create.call_count == 2
+        assert soniox_task.cancelled()
+        assert session_state.caption_status().caption_state == "reconnecting"
+        new_ingest.assert_awaited_once()
+        new_translation.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_unavailable_sample_leaves_current_service_connected(self, client, admin_token):
+        task = asyncio.create_task(asyncio.Event().wait())
+        app.state.soniox_task = task
+        session_state.soniox_activated = True
+        session_state.soniox_connected = True
+        session_state.audio_device_index = 3
+        try:
+            response = await client.post(
+                "/api/admin/audio-device",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"device_index": "file:unavailable-audio-sample.wav"},
+            )
+            assert response.status_code == 400
+            assert app.state.soniox_task is task and not task.done()
+            assert session_state.soniox_connected is True
+            assert session_state.audio_device_index == 3
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            app.state.soniox_task = None

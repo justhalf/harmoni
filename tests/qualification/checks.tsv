@@ -1,0 +1,258 @@
+Suite	Check	Related
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > renders login form when unauthenticated	C01
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > shows error on invalid password	C01
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > does not call fetch with empty password	C01
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > transitions to dashboard on successful login	C01
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > shows the current saved phrase after another Admin changes it or a save reply is lost	C06
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > shows "Server unreachable" on fetch failure	F05
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > keeps the service in standby when the server rejects the start request	D01
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > opens old audience bookmarks on the live desk and rechecks before copying a passphrase	B08 C01
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > names the public source and confirms ending a rehearsal before preparing the service	D10
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > keeps a missing KU1 visible while KU2 is recording and identifies silence independently	D09 G10
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > puts the Singapore service date before the service field and retains the active day past midnight	G13
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > closes More after focus moves to another control	C01
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > includes waiting listeners in the displayed total once, and supports older hosts	C04
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > suggests KU2 after a repeat KU1 but respects an explicitly closed day	G03
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > only suggests KU2 on the same day and keeps a manual selection across status polls	G03 G13
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > keeps audience controls in Live service and verifier tools separate	C01
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > accentuates the running live workspace after the host confirms the session	D01
+admin	src/__tests__/AudioVisualizer.test.tsx / Admin audio meter status > shows reconnecting until the socket returns and accepts silent audio as a valid feed	F01
+admin	src/__tests__/AudioVisualizer.test.tsx / Admin audio meter status > asks for sign-in when the refresh token is rejected and stops reconnecting	F08
+admin	src/__tests__/AudioVisualizer.test.tsx / Admin audio meter status > uses the PCM wire rate and discards queued monitor audio when the feed catches up	C07
+admin	src/__tests__/AudioVisualizer.test.tsx / Admin audio meter status > uses a refreshed access token and asks for sign-in if it is also rejected	F08
+admin	src/__tests__/LiveTranscription.test.tsx / SRT generation > formats full timestamps and exports either language	H02
+admin	src/__tests__/LiveTranscription.test.tsx / SRT generation > uses fallback times only for cues without timestamps	H02
+admin	src/__tests__/LiveTranscription.test.tsx / SRT generation > skips paragraph breaks, archive labels and empty captions	H02
+admin	src/__tests__/LiveTranscription.test.tsx / SRT generation > selects one service timeline while retaining support for legacy saved captions	H02
+admin	src/__tests__/LiveTranscription.test.tsx / live caption batches > shows final Indonesian immediately and pairs its timing with later English packets	D01
+admin	src/__tests__/LiveTranscription.test.tsx / live caption batches > keeps repeated source text in distinct ended utterances and updates drafts separately	D01
+admin	src/__tests__/RehearsalDesk.test.tsx / Private rehearsal > uses refreshed admin access and keeps rehearsal captions out of the live preview and archive	C08
+admin	src/__tests__/RehearsalDesk.test.tsx / Private rehearsal > allows a deliberate retry after a server error and closes an active rehearsal on exit	C08
+admin	src/__tests__/RehearsalDesk.test.tsx / Private rehearsal > meters the selected input before Start and drops old readings when the source changes	C08
+admin	src/__tests__/RehearsalDesk.test.tsx / Private rehearsal > restores the private screen after reload with only its input preview connected	C08
+admin	src/__tests__/RehearsalDesk.test.tsx / Private rehearsal > refuses to start a private run when production is already active	C08
+admin	src/__tests__/TranscriptScroll.test.tsx / caption preview scroll > shows a pressed, centered size without checkmarks and closes Options from the keyboard	D04
+admin	src/__tests__/TranscriptScroll.test.tsx / caption preview scroll > picks up rehearsal text size changes when the live preview returns	D04
+admin	src/__tests__/TranscriptScroll.test.tsx / caption preview scroll > continues following when a resize moves the bottom edge upwards	D07
+admin	src/__tests__/TranscriptScroll.test.tsx / caption preview scroll > preserves a 60 px scroll in 60 px steps through new captions and corrections	D07
+admin	src/__tests__/TranscriptScroll.test.tsx / caption preview scroll > preserves a 60 px scroll in 2 px steps through new captions and corrections	D07
+admin	src/__tests__/TranscriptScroll.test.tsx / caption preview scroll > preserves a 60 px scroll in 1 px steps through new captions and corrections	D07
+admin	src/__tests__/TranscriptScroll.test.tsx / caption preview scroll > preserves a 60 px scroll in 0.5 px steps through new captions and corrections	D07
+admin	src/__tests__/TranscriptScroll.test.tsx / caption preview scroll > holds the first visible row through streaming, polling and height changes until Jump to live	D07
+admin	src/__tests__/TranscriptScroll.test.tsx / caption preview scroll > reveals the original below the last line without scrolling for an unrelated poll	D08
+admin	src/__tests__/VerifierAccess.test.tsx / Verifier access > reopens the same invitation after returning to the dashboard and uses the configured Verifier site	C12
+admin	src/__tests__/VerifierAccess.test.tsx / Verifier access > clears the private handoff when metadata shows another device accepted the invite	C12
+admin	src/__tests__/VerifierAccess.test.tsx / Verifier access > finds existing names on the roster and filters people without selecting a service	C12
+admin	src/__tests__/VerifierAccess.test.tsx / Verifier access > adds the first person and issues one invitation without preparing a service	C09
+admin	src/__tests__/VerifierAccess.test.tsx / Verifier access > withdraws pending invitations and surfaces earlier scoped access under the same person	C11
+admin	src/__tests__/VerifierAccess.test.tsx / Verifier access > deletes a never-used withdrawn verifier and removes their row after reload	C12
+admin	src/__tests__/WebUpdate.test.tsx / Live web releases > keeps draft text and focus, and remembers dismissal for the same asset	F12
+admin	src/__tests__/WebUpdate.test.tsx / Live web releases > tracks CSS-only updates and dismissal per page even when the script URL stays the same	F12
+admin	src/__tests__/WebUpdate.test.tsx / Live web releases > ignores access challenges, transient errors and incorrect roles, then reflects an update and rollback	F12
+admin	src/__tests__/WebUpdate.test.tsx / Live web releases > checks on return to a hidden tab and cancels pending work when unmounted	F12
+admin	src/__tests__/WebUpdate.test.tsx / Live web releases > skips development modules and stops polling when no metadata is available	F12
+client	src/__tests__/App.test.tsx / generateId fallback > generates a string ID when crypto.randomUUID is available	C03
+client	src/__tests__/App.test.tsx / generateId fallback > falls back to Math.random when crypto.randomUUID is unavailable	C03
+client	src/__tests__/App.test.tsx / Token Prompt > shows passphrase input on load	C03
+client	src/__tests__/App.test.tsx / Token Prompt > shows session title text	D01
+client	src/__tests__/App.test.tsx / Token Prompt > validates correct token and transitions to connected state	C03
+client	src/__tests__/App.test.tsx / Token Prompt > shows error on invalid token	C03
+client	src/__tests__/App.test.tsx / Token Prompt > disables input when server is offline	F01
+client	src/__tests__/App.test.tsx / live caption viewer > opens a late join at the live edge and lets the reader scroll back to the first sermon line	D05
+client	src/__tests__/App.test.tsx / live caption viewer > continues an open line after resuming from the saved cursor	F01
+client	src/__tests__/App.test.tsx / live caption viewer > keeps older timed captions when the browser cache predates replay cursors	F01
+client	src/__tests__/App.test.tsx / live caption viewer > keeps the reconnect gap separate from an earlier open line	F01
+client	src/__tests__/App.test.tsx / live caption viewer > skips older waiting speech and does not speak replay or cancelled lines	D06
+client	src/__tests__/App.test.tsx / live caption viewer > keeps captions during recovery and clears them for a new service	F01
+client	src/__tests__/App.test.tsx / live caption viewer > shows a single live excerpt when original and English tokens arrive across multiple frames	D04
+client	src/__tests__/App.test.tsx / live caption viewer > only restores cached captions after confirming 'the same' ended service	H12
+client	src/__tests__/App.test.tsx / live caption viewer > only restores cached captions after confirming 'a different' ended service	H12
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > gives English the primary reading pane when the original is visible	D04
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > resolves the passphrase before requesting a scoped snapshot and socket	C03
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > exposes a selected reading size without a checkmark	D06
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > retains a KU1 tab while KU2 is available and joins KU2 only on explicit request	G07
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > opens a previously joined current service without sending a second join	G07
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > holds a 60 px upward scroll in 1 steps while a new caption arrives	D07
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > holds a 60 px upward scroll in 30 steps while a new caption arrives	D07
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > opens the original for the newest English line above the persistent dock	D08
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > does not send or queue a report when opening, toggling or closing the composer	E09
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > sends one durable report when the language is null	E09
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > sends one durable report when the language is 'id'	E09
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > sends one durable report when the language is 'en'	E09
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > sends one durable report when the language is 'both'	E09
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > keeps the receipt on its passage when the composer closes before the response	E02
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > hides the email field until provisioned and follows delayed delivery through synchronization	H04
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > keeps a released PDF downloadable and confirms canceling an existing subscription	H04
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > revalidates the service and retries the same action after a lost report reply	E09
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > reads only new live machine translations and keeps just the latest waiting sentence	D06
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > applies an atomic bilingual revision to the selected passage and ignores duplicate events	E08
+verifier	src/__tests__/App.test.tsx / Verifier assignment > accepts a personal invite before the first service, then switches services on the same sign-in	C09 G08
+verifier	src/__tests__/App.test.tsx / Verifier assignment > does not admit an audience passphrase and waits for explicit named confirmation	C10
+verifier	src/__tests__/App.test.tsx / Verifier assignment > opens a code link as a preview and removes the credential from the address	C10
+verifier	src/__tests__/App.test.tsx / Verifier assignment > clears an unavailable invitation and lets the verifier choose to return to an existing session	C11
+verifier	src/__tests__/App.test.tsx / Verifier assignment > uses the server clock to clear a preview whose deadline has elapsed	C11
+verifier	src/__tests__/App.test.tsx / Verifier assignment > clears the preview when the code becomes unavailable during acceptance	C11
+verifier	src/__tests__/App.test.tsx / Verifier assignment > checks stable IDs when acceptance loses its response and the cookie belongs to the same verifier and service	C10
+verifier	src/__tests__/App.test.tsx / Verifier assignment > checks stable IDs when acceptance loses its response and the cookie belongs to a different verifier with the same name	C10
+verifier	src/__tests__/App.test.tsx / Verifier assignment > checks stable IDs when acceptance loses its response and the cookie belongs to the same verifier assigned to KU2	C10
+verifier	src/__tests__/App.test.tsx / Verifier assignment > removes previous service drafts if the assignment is revoked	F08
+verifier	src/__tests__/App.test.tsx / Following a live service > keeps the visible passage through 60 px scroll steps and rows growing above it	E01
+verifier	src/__tests__/App.test.tsx / Following a live service > keeps the visible passage through 2 px scroll steps and rows growing above it	E01
+verifier	src/__tests__/App.test.tsx / Following a live service > keeps the visible passage through 1 px scroll steps and rows growing above it	E01
+verifier	src/__tests__/App.test.tsx / Live corrections > keeps a local draft and pauses publication while the booth saves captions	F09
+verifier	src/__tests__/App.test.tsx / Live corrections > commits the Indonesian-only changed fields in one attributed revision	E05
+verifier	src/__tests__/App.test.tsx / Live corrections > commits the English-only changed fields in one attributed revision	E05
+verifier	src/__tests__/App.test.tsx / Live corrections > commits the bilingual changed fields in one attributed revision	E05
+verifier	src/__tests__/App.test.tsx / Live corrections > keeps an edit on conflict and preserves the other verifier’s field when reapplied	E11
+verifier	src/__tests__/App.test.tsx / Live corrections > checks an unconfirmed request by its existing action ID before resubmitting	F09
+verifier	src/__tests__/App.test.tsx / Private review > keeps an unknown or stale count distinct from a verified empty queue	E10
+verifier	src/__tests__/App.test.tsx / Private review > shows 'English' before expanding the flag and focuses 'English (EN)'	E04
+verifier	src/__tests__/App.test.tsx / Private review > shows 'Indonesian' before expanding the flag and focuses 'Indonesian (ID)'	E04
+verifier	src/__tests__/App.test.tsx / Private review > shows 'Indonesian and English' before expanding the flag and focuses 'Indonesian (ID)'	E04
+verifier	src/__tests__/App.test.tsx / Private review > retains changes when the verifier cancels discarding an edit or signing out	E07
+verifier	src/__tests__/App.test.tsx / Private review > explains a truncated clip and offers one playback control through to replay	E13
+verifier	src/__tests__/App.test.tsx / Private review > ignores a prior queue refresh after switching views and opening a new flag	E10
+verifier	src/__tests__/App.test.tsx / Private review > shows exclusive reporting groups and resolves a case with its reviewed version	E06
+verifier	src/__tests__/App.test.tsx / Private review > counts open flag cases and focuses the editor inside the flag chosen	E03
+verifier	src/__tests__/App.test.tsx / Private review > clears a dismissal when changing views before the response	E10
+verifier	src/__tests__/App.test.tsx / Private review > clears a dismissal when changing views after the response	E10
+server	tests.test_audience_passphrase / test_new_booth_uses_one_private_default_across_concurrent_starts	C06
+server	tests.test_audience_passphrase / test_rotation_and_revocation_are_atomic_across_booth_restarts	C06
+server	tests.test_audience_passphrase / test_windows_settings_helper_and_dashboard_share_a_single_value	C06
+server	tests.test_audience_passphrase / test_restored_unreadable_passphrase_requires_explicit_replacement	C06
+server	tests.test_audience_passphrase / test_real_app_keeps_the_dashboard_change_after_a_process_restart	C06
+server	tests.test_audio_rehearsal / test_wav_samples_are_sent_as_signed_16_bit_pcm[1-\x00\x80\xff]	C08
+server	tests.test_audio_rehearsal / test_wav_samples_are_sent_as_signed_16_bit_pcm[3-\xaa\x00\x80\xbb\x00\x00\xcc\x00\x7f]	C08
+server	tests.test_audio_rehearsal / test_meter_resampling_keeps_one_clock_across_stereo_packets	C07
+server	tests.test_audio_rehearsal / test_mp3_sample_opens_and_rewinds	C08
+server	tests.test_audio_rehearsal / test_exports_keep_same_named_recordings_and_pcm_formats_separate	H10
+server	tests.test_caption_history / test_replay_includes_service_opening_excludes_drafts_and_resumes_by_cursor	F01
+server	tests.test_caption_history / test_replay_requires_passphrase_and_resets_for_the_next_service	F01
+server	tests.test_caption_history / test_new_live_packet_waits_until_snapshot_is_sent	F01
+server	tests.test_hosted_archive / test_archived_verifier_sign_in_has_one_authority_and_survives_reveal	H04
+server	tests.test_hosted_archive / test_ku1_and_ku2_eligibility_and_private_audio	H04
+server	tests.test_hosted_archive / test_concurrent_publish_and_mail_reconciliation	H04
+server	tests.test_hosted_archive / test_suggestion_requires_named_human_and_stays_private	E16
+server	tests.test_hosted_archive / test_hosted_edit_resolves_only_the_passage_that_changed	H04
+server	tests.test_hosted_archive / test_checkpoint_prevents_new_readers_from_falling_back_during_unconfirmed_live_day	H04
+server	tests.test_hosted_archive / test_day_closure_requires_a_new_eligibility_receipt	H04
+server	tests.test_hosted_archive / test_roster_grant_and_revocation_sync_across_archived_services	H04
+server	tests.test_listener_presence / test_waiting_requires_access_and_expires_without_affecting_attendance	C05
+server	tests.test_listener_presence / test_waiting_to_live_counts_each_reader_once_across_tabs	C05
+server	tests.test_live_runtime / test_timeline_excludes_audio_that_never_reached_provider	F04
+server	tests.test_live_runtime / test_delayed_translation_uses_its_original_passage_id	G02
+server	tests.test_live_runtime / test_translations_with_early_endpoints_stay_paired_through_final_flush	G02
+server	tests.test_live_runtime / test_final_archive_attempt_is_bounded_and_outages_leave_closure_available[None]	H04
+server	tests.test_live_runtime / test_final_archive_attempt_is_bounded_and_outages_leave_closure_available[failure1]	H04
+server	tests.test_live_runtime / test_final_archive_attempt_is_bounded_and_outages_leave_closure_available[failure2]	H04
+server	tests.test_live_runtime / test_live_correction_replays_to_same_service_and_local_controls_keep_scope	E06
+server	tests.test_main.TestAdminLogin / test_valid_password_returns_session_tokens	C01
+server	tests.test_main.TestAdminLogin / test_invalid_password_returns_401	C01
+server	tests.test_main.TestAdminLogin / test_empty_password_returns_401	C01
+server	tests.test_main.TestAdminLogin / test_multiple_logins_create_separate_tokens	C01
+server	tests.test_main.TestHealth / test_health_returns_status	D09
+server	tests.test_main.TestHealth / test_health_reflects_soniox_state	D09
+server	tests.test_main.TestVerifyToken / test_valid_token	C03
+server	tests.test_main.TestVerifyToken / test_invalid_token	C03
+server	tests.test_main.TestGetToken / test_get_token_authenticated	C01
+server	tests.test_main.TestGetToken / test_get_token_unauthenticated	C01
+server	tests.test_main.TestGetToken / test_get_token_invalid_session	C01
+server	tests.test_main.TestUpdateToken / test_update_token	C06
+server	tests.test_main.TestUpdateToken / test_update_token_kicks_clients	C06
+server	tests.test_main.TestUpdateToken / test_update_token_requires_auth	C06
+server	tests.test_main.TestVerifyAdmin / test_missing_bearer_prefix	C06
+server	tests.test_main.TestVerifyAdmin / test_empty_authorization_header	C01
+server	tests.test_main.TestSessionToggle / test_toggle_on_starts_task	D12
+server	tests.test_main.TestSessionToggle / test_toggle_off_stops_task	D12
+server	tests.test_main.TestSessionToggle / test_toggle_no_change	D12
+server	tests.test_main.TestUpdateAudioDevice / test_update_audio_device_stops_and_starts_ingest_task	F03
+server	tests.test_main.TestUpdateAudioDevice / test_update_audio_device_restarts_soniox_task_if_active	F03
+server	tests.test_main.TestUpdateAudioDevice / test_unavailable_sample_leaves_current_service_connected	D10
+server	tests.test_models.TestActiveSession / test_no_shipped_audience_passphrase	C01
+server	tests.test_models.TestActiveSession / test_default_soniox_state	D09
+server	tests.test_models.TestActiveSession / test_default_audio_config	C07
+server	tests.test_models.TestConnectionManager / test_connect_client	F01
+server	tests.test_models.TestConnectionManager / test_connect_admin	F01
+server	tests.test_models.TestConnectionManager / test_disconnect_client	F01
+server	tests.test_models.TestConnectionManager / test_disconnect_admin	F01
+server	tests.test_models.TestConnectionManager / test_disconnect_nonexistent_is_safe	F01
+server	tests.test_models.TestConnectionManager / test_broadcast_sends_to_all	F01
+server	tests.test_models.TestConnectionManager / test_broadcast_cleans_dead_connections	F01
+server	tests.test_models.TestConnectionManager / test_slow_browser_receives_reconnect_without_blocking_healthy_delivery	D13
+server	tests.test_models.TestConnectionManager / test_kick_unauthorized_closes_all_clients	C06
+server	tests.test_models.TestConnectionManager / test_connect_viz	C07
+server	tests.test_models.TestConnectionManager / test_disconnect_viz	C07
+server	tests.test_models.TestConnectionManager / test_broadcast_audio_sends_bytes	C07
+server	tests.test_models.TestConnectionManager / test_broadcast_audio_cleans_dead_viz	C07
+server	tests.test_passage_clips / test_real_sermon_capture_replays_exact_stereo_frames_between_words	E04
+server	tests.test_passage_clips / test_keep_pauses_and_unbalanced_stereo_at_source_level	E04
+server	tests.test_passage_clips / test_same_segment_clip_keeps_raw_audio_omitted_by_provider	E04
+server	tests.test_passage_clips / test_mixed_format_clip_preserves_pitch_duration_and_active_channels	E04
+server	tests.test_passage_clips / test_clip_reports_loss_and_respects_recorded_frames_and_context	E13
+server	tests.test_passage_clips / test_playable_sections_remain_available_when_a_segment_is_missing	E13
+server	tests.test_passage_clips / test_private_rehearsal_mp3_decoding_and_lossless_clip_share_native_timing	E04
+server	tests.test_passage_clips / test_long_stereo_clip_is_bounded_for_private_archive_transfer	E04
+server	tests.test_private_rehearsal / test_public_passphrase_cannot_open_rehearsal	C08
+server	tests.test_private_rehearsal / test_rehearsal_runs_from_first_audio_frame_without_publishing_to_listeners	C08
+server	tests.test_private_rehearsal / test_an_active_rehearsal_yields_when_a_live_service_starts	C08
+server	tests.test_private_rehearsal / test_rehearsal_stop_returns_its_final_caption_and_a_second_admin_cannot_join	C08
+server	tests.test_private_rehearsal / test_rehearsal_reports_an_unavailable_sample_without_opening_soniox	C08
+server	tests.test_private_rehearsal / test_rehearsal_waits_for_live_provider_to_connect	C08
+server	tests.test_private_rehearsal / test_live_production_refuses_new_rehearsal	C08
+server	tests.test_private_rehearsal / test_mixer_meter_reports_current_levels_without_starting_a_rehearsal	C07
+server	tests.test_private_rehearsal / test_recording_meter_is_private_and_does_not_advance_the_rehearsal_file	C07
+server	tests.test_private_rehearsal / test_mixer_meter_rejects_reader_access_and_stops_when_production_is_live	C07
+server	tests.test_recording_outcomes.RecordingOutcomes / test_missing_segment_prevents_safe_even_with_another_good_export	F07 H07
+server	tests.test_recording_outcomes.RecordingOutcomes / test_no_file_and_write_gap_survive_next_service_and_restart	F07 H07
+server	tests.test_recording_outcomes.RecordingOutcomes / test_online_retry_is_scoped_idempotent_and_does_not_block_ku2	G10
+server	tests.test_recording_outcomes.RecordingOutcomes / test_stale_finish_does_not_close_ku2	G12
+server	tests.test_service_store_api / test_audience_resolution_tracks_live_joins_and_final_service	G05 H02
+server	tests.test_service_store_api / test_late_ku1_keeps_the_current_booth_waiting_for_ku2[KU2]	G13
+server	tests.test_service_store_api / test_late_ku1_keeps_the_current_booth_waiting_for_ku2[skip]	G13
+server	tests.test_service_store_api / test_late_ku1_keeps_the_current_booth_waiting_for_ku2[overnight]	G13
+server	tests.test_service_store_api / test_standby_restart_keeps_ku1_and_cutoff_advances_current_run	G13
+server	tests.test_service_store_api / test_invitation_acceptance_and_device_revocation_are_separate	C12
+server	tests.test_service_store_api / test_corrections_compare_revision_and_preserve_original_through_machine_tail	E11
+server	tests.test_service_store_api / test_four_flag_buckets_are_private_and_publication_and_disposition_are_atomic	E09
+server	tests.test_service_store_api / test_skipping_ku2_races_start_and_cutoff_waits_for_end	G12 D12
+server	tests.test_service_store_api / test_routes_use_scoped_secure_cookie_and_refuse_cross_origin_flags	E14
+server	tests.test_soniox_auth / test_region_uses_paired_soniox_endpoints[None-jp.soniox.com]	A02
+server	tests.test_soniox_auth / test_region_uses_paired_soniox_endpoints[jp-jp.soniox.com]	A02
+server	tests.test_soniox_auth / test_region_uses_paired_soniox_endpoints[eu-eu.soniox.com]	A02
+server	tests.test_soniox_auth / test_region_uses_paired_soniox_endpoints[us-soniox.com]	A02
+server	tests.test_soniox_auth / test_region_uses_paired_soniox_endpoints[in-in.soniox.com]	A02
+server	tests.test_soniox_auth / test_unknown_region_fails_before_building_client	A02
+server	tests.test_soniox_auth / test_harmoni_sends_soniox_key_in_websocket_handshake	F02
+server	tests.test_soniox_auth / test_clean_upstream_close_reports_reconnecting_while_audio_is_idle	F02
+server	tests.test_soniox_auth / test_finish_publishes_last_captions_without_reconnecting	G02
+server	tests.test_soniox_auth / test_idle_soniox_sends_keepalive_json_resumes_audio_then_finishes	D13
+server	tests.test_soniox_auth / test_prolonged_backlog_only_sends_fresh_audio_and_marks_exact_passage	F04
+server	tests.test_soniox_auth / test_stalled_provider_send_reconnects_and_accepts_new_audio	F02
+server	tests.test_verifier_invitations / test_reopen_and_rotate_without_storing_the_code	C11
+server	tests.test_verifier_invitations / test_concurrent_issue_and_first_access_retry_after_acceptance	C11
+server	tests.test_verifier_invitations / test_replace_is_atomic_and_retries_reuse_the_successor	C11
+server	tests.test_verifier_invitations / test_explicit_key_revocation_invalidates_only_that_keys_pending_codes	C11
+server	tests.test_verifier_invitations / test_legacy_issued_codes_can_be_spent_and_first_accept_closes_siblings	C11
+server	tests.test_verifier_invitations / test_legacy_bulk_change_ends_all_pending_credentials[False]	C11
+server	tests.test_verifier_invitations / test_legacy_bulk_change_ends_all_pending_credentials[True]	C11
+server	tests.test_verifier_invitations / test_end_closes_first_access_and_preserves_existing_assignment	C11
+server	tests.test_verifier_invitations / test_two_devices_and_a_withdrawal_cannot_spend_the_same_code	C11
+server	tests.test_verifier_invitations / test_expiry_prunes_nonce_without_affecting_other_services	C11
+server	tests.test_verifier_roster / test_roster_distinguishes_creation_and_reuse	C12
+server	tests.test_verifier_roster / test_roster_upgrade_keeps_legacy_names_and_attribution	C12
+server	tests.test_verifier_roster / test_withdrawn_row_can_be_dismissed_and_deleted	C12
+server	tests.test_verifier_roster / test_dismissal_is_service_scoped_and_archive_preserves_used_identity	C12
+server	tests.test_verifier_roster / test_private_reveal_requires_admin_and_the_right_service	C12
+server	tests.test_verifier_roster / test_invite_once_before_first_service_and_manage_all_devices	C12
+server	tests.test_verifier_roster / test_device_sign_ins_persist_until_logout_or_revocation	C12
+server	tests.test_verifier_roster / test_legacy_invites_cannot_cross_scope_and_new_grants_cover_existing_services	G09
+server	tests.test_verifier_roster / test_scope_upgrade_preserves_earlier_assignment_and_its_device	G09
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > keeps both panes live when reflow emits scroll before the resize observer	D07
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > keeps a deliberately selected reading position when resizing rewraps earlier lines	D07
+verifier	src/__tests__/App.test.tsx / Post-service editing > keeps an ended booth read-only with handoff unavailable	H03 H04
+verifier	src/__tests__/App.test.tsx / Post-service editing > keeps an ended booth read-only with handoff undefined	H03 H04
+verifier	src/__tests__/App.test.tsx / Post-service editing > explains the closure when an open live tab receives the ended snapshot	H03 H04
+verifier	src/__tests__/App.test.tsx / Post-service editing > distinguishes a pending transfer from a ready archive	H03 H04
+verifier	src/__tests__/App.test.tsx / Post-service editing > does not authorize a draft on an acknowledged booth	H03 H04
+verifier	src/__tests__/App.test.tsx / Post-service editing > offers drafts when this archive confirms review is ready	H03 H04
+verifier	src/__tests__/App.test.tsx / Post-service editing > distinguishes a failed review check from a pending transfer	H03 H04
