@@ -15,7 +15,15 @@ namespace Harmoni
         private object mouseAction, keyAction;
         private string symbol = "";
         private double scale = 1;
+        private Color surface;
 
+        // Controls share a scrollable parent, but the main pair sits on a
+        // separate card. Paint the visible area outside the rounded border.
+        public Color SurfaceColor
+        {
+            get { return surface; }
+            set { if (surface != value) { surface = value; Invalidate(); } }
+        }
         public string Symbol
         {
             get { return symbol; }
@@ -116,15 +124,16 @@ namespace Harmoni
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             Color fill = BackColor, ink = ForeColor, border = FlatAppearance.BorderColor;
+            Color canvas = surface.IsEmpty ? (Parent == null ? fill : Parent.BackColor) : surface;
             if (!Enabled) {
-                bool dark = Parent != null && Parent.BackColor.GetBrightness() < 0.5;
+                bool dark = canvas.GetBrightness() < 0.5;
                 fill = SystemInformation.HighContrast ? SystemColors.Control :
                     (dark ? Color.FromArgb(54,60,68) : Color.FromArgb(230,232,235));
                 ink = SystemInformation.HighContrast ? SystemColors.GrayText :
                     (dark ? Color.FromArgb(201,209,219) : Color.FromArgb(70,83,99));
                 border = SystemInformation.HighContrast ? ink : fill;
             }
-            g.Clear(Parent == null ? fill : Parent.BackColor);
+            g.Clear(canvas);
             float d = Math.Min(16 * s, Math.Min(Width, Height) - 2 * s);
             float right = Width - s - d, bottom = Height - s - d;
             using (GraphicsPath path = new GraphicsPath())

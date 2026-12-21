@@ -44,6 +44,10 @@ try {
     Check-Exit 'Windows controller shutdown checks failed.'
     & powershell.exe -NoProfile -NonInteractive -File (Join-Path $repository 'tests/windows/panel-priority.ps1')
     Check-Exit 'Windows panel command priority checks failed.'
+    foreach ($test in 'booth-guards','booth-journey') {
+        & powershell.exe -NoProfile -NonInteractive -STA -File (Join-Path $repository "tests/windows/$test.ps1")
+        Check-Exit "Windows $test checks failed."
+    }
     & powershell.exe -NoProfile -NonInteractive -File (Join-Path $repository 'tests/windows/setup-readiness.ps1')
     Check-Exit 'Windows booth setup readiness checks failed.'
     & powershell.exe -NoProfile -NonInteractive -STA -File (Join-Path $repository 'tests/windows/booth-settings.ps1')

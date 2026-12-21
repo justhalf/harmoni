@@ -1434,9 +1434,18 @@ function Update-PanelLayout {
     $statusHeading.ForeColor = $palette.text
     $statusHeading.Font = if ($narrow) { $compactStatusFont } else { $wideStatusFont }
     $actionY = $statusY
-    $actionY += Set-PanelLabel $statusHeading $head $controlX $actionY $controlWidth
+    $headingHeight = Set-PanelLabel $statusHeading $head $controlX $actionY $controlWidth
+    if ($stages.Count -eq 6 -and ($phase -eq 'running' -or $mainAction -eq 'start')) {
+        $reserve = Measure-PanelText 'Check KU2 in the Admin Dashboard' $statusHeading.Font $controlWidth
+        $headingHeight = [Math]::Max($headingHeight, $reserve)
+    }
+    $actionY += $headingHeight
     $actionY += 8
     $instructionHeight = Set-PanelLabel $instruction $next $controlX $actionY $controlWidth
+    if ($stages.Count -eq 6 -and ($phase -eq 'running' -or $mainAction -eq 'start')) {
+        $reserve = Measure-PanelText 'This starts the Viewer, Admin and Verifier sites. Start live captions separately in Admin.' $instruction.Font $controlWidth
+        $instructionHeight = [Math]::Max($instructionHeight, $reserve)
+    }
     $actionY += [Math]::Max(68, $instructionHeight)
     $actionY += 10
 
@@ -1455,6 +1464,7 @@ function Update-PanelLayout {
     if ($ui.error) { $messages += $ui.error }
     elseif ($phase -eq 'recovery' -and $ui.status.last_command_error) { $messages += $ui.status.last_command_error }
     if ($phase -eq 'running' -and $ui.status.error) { $messages += $ui.status.error }
+    if ($phase -eq 'running' -and $state.rehearsal_active) { $messages += 'Private rehearsal is running. Shutting down will end it.' }
     $feedback.ForeColor = if ($messages.Count) { $palette.fault } else { $palette.secondary }
     if ($messages.Count) { $messages[0] = [string][char]0x2717 + ' ' + $messages[0] }
     if ($ui.notice) { $messages += $ui.notice }
@@ -1483,7 +1493,9 @@ function Update-PanelLayout {
     }
     $actionY += Set-PanelLabel $routeFeedback $routeFeedback.Text $controlX $actionY $controlWidth
     if ($routeFeedback.Text) { $actionY += 10 }
+    $focusAdmin = $primary.Focused -and $primary.Tag -eq 'admin' -and $secondAction -eq 'admin'
     $actionY = Set-PanelActions $actionY
+    if ($focusAdmin) { [void]$secondary.Focus() }
     Set-BoothBounds $card 16 $cardTop $availableWidth ($actionY - $cardTop)
     Set-MaintenanceState -Busy:([bool]$busy)
     $summaryY = Set-Indicators ($actionY + 16)

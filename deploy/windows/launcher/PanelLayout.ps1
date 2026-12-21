@@ -37,8 +37,8 @@ function Set-PanelHeader($Title, $Phase, $Palette, [int]$Width) {
     $serverLamp.ForeColor = if ($lamp -eq 'Server on' -and -not [Windows.Forms.SystemInformation]::HighContrast) {
         [Drawing.ColorTranslator]::FromHtml('#9CE8C0')
     } else { $header.ForeColor }
-    $brand.Visible = $null -ne $brand.Image -and $Width -ge 375
-    Set-BoothBounds $brand 16 13 148 34
+    $brand.Visible = $null -ne $brand.Image -and $Width -ge 268
+    Set-BoothBounds $brand 12 13 ([Math]::Min(148, [Math]::Max(1, $Width - 176))) 34
     $linkWidth = if ($showLinks) { [Math]::Min(145,[int]($Width / 2)) } else { 0 }
     $lampX = if ($small) { [Math]::Max(8,$Width - 157) } else { $Width - 320 }
     Set-BoothBounds $serverLamp $lampX 6 ($Width - $lampX) 48
@@ -57,6 +57,7 @@ function Set-PanelHeader($Title, $Phase, $Palette, [int]$Width) {
 }
 
 function Set-PanelButton($Button, $Caption, $Action, [bool]$Strong, [int]$Width) {
+    $Button.SurfaceColor = $card.BackColor
     $Button.Visible = [bool]$Caption
     $Button.Tag = $Action
     $Button.Text = $Button.AccessibleName = [string]$Caption
@@ -119,6 +120,7 @@ function Set-PanelActions([int]$Y) {
             $left.AccessibleDescription = 'Checking current service status. Shutdown is locked.'
         }
         $height = [Math]::Max(82,[Math]::Max($mainHeight,$secondHeight))
+        if ($startScreen) { $height = [Math]::Max($height, (Measure-PanelText $startHint.Text $startHint.Font $width)) }
         Set-BoothBounds $left $controlX $Y $width $height
         $rightX = if ($columns) { $controlX + $width + $gap } else { $controlX }
         $rightY = if ($columns) { $Y } else { $Y + $height + 10 }
@@ -170,12 +172,14 @@ function Set-Indicators([int]$Y) {
             'quiet' { 'No signal' }
             default { 'Input unavailable' }
         }
-        $captions = if ($current -in 1,3 -and $stages.Count -eq 6) { 'Standby' }
+        $captions = if ($state.state -eq 'ended' -and $current -eq ($stages.Count - 1)) { 'Ended' }
+            elseif ($state.state -eq 'standby' -or ($state.state -eq 'ended' -and $current -eq 3)) { 'Standby' }
             elseif ($state.captions.caption_state) { Format-PanelStatus $state.captions.caption_state }
             else { 'Checking' }
         $record = $outcomes | Where-Object { $_.service_id -eq $state.service_id } | Select-Object -First 1
         $result = if ($record) { Get-RecordingResult $record } elseif ($protected) { 'Checking' } else { 'Standby' }
-        if ($record -and $result -in 'Saving','Saved') { $result = "$($record.service_name) $($result.ToLowerInvariant())" }
+        if ($record -and $result -eq 'Saving') { $result = "Saving $($record.service_name)" }
+        if ($record -and $result -eq 'Saved') { $result = "$($record.service_name) saved" }
         $items = @(
             @('Audio input',$audio,($audio -eq 'Signal detected'),($audio -ne 'Signal detected')),
             @('Captions',$captions,($captions -eq 'Live'),($captions -eq 'Reconnecting')),

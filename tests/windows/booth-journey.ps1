@@ -309,6 +309,26 @@ try {
     Send-FixtureStatus @{ phase = 'running'; fresh = $true; snapshot = @{ state = 'standby' }; routes = $status.routes } -Retry
     if ($ui.reconcile -or $statusHeading.Text -ne 'Go to the Admin Dashboard' -or -not $publicLinks.Enabled -or
         @($fixture.calls | Where-Object { $_ -eq 'start' }).Count -ne 2) { throw 'Reconnection replayed the command or left controls blocked.' }
+    # A confirmed pre-service stop has no completion card or skip marker.
+    $idle = @{ phase = 'running'; fresh = $true; snapshot = @{ run_id = 'new'; state = 'standby'; sequence = 0 }; routes = $status.routes }
+    Send-FixtureStatus $idle
+    if ($secondary.Tag -ne 'cancel_start' -or -not $secondary.Enabled -or $fixture.admin -ne 2) {
+        throw 'The new run did not return to ordinary standby with a single Admin launch.'
+    }
+    $stop = Get-CommandPayload
+    Invoke-Controller $secondary.Tag $stop
+    Send-FixtureStep 'Stopping the server before KU1...'
+    if ($stageList[1].Flag -ne 'Now' -or $stageList[2].Flag -ne 'Upcoming') {
+        throw 'An unconfirmed stop advanced the workflow.'
+    }
+    $off = @{ phase = 'stopped'; last_command_id = $stop.command_id }
+    Complete-Fixture $off
+    Send-FixtureStatus $off
+    if ($primary.Tag -ne 'start' -or -not $primary.Enabled -or $serverLamp.AccessibleName -ne 'Server off' -or
+        $stageList[0].Flag -ne 'Now' -or ($stageList | Select-Object -Skip 1 | Where-Object Flag -ne 'Upcoming') -or
+        @($fixture.calls | Where-Object { $_ -eq 'cancel_start' }).Count -ne 1) {
+        throw 'A verified pre-service cancellation did not return to step 1.'
+    }
     Write-Output 'Booth fixture passed startup, live KU1, gap, KU2, lost stop reply, recovery and lost restart reply.'
 } finally {
     if ($fixture.pipe) { $fixture.pipe.Dispose() }

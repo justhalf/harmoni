@@ -64,6 +64,8 @@ Between services, leave the server running and choose **Go to Admin Dashboard** 
 
 ![Windows Control Panel between services with Go to Admin Dashboard highlighted and the KU1 recording status visible](.github/images/control-panel.png)
 
+[See the live KU1 controls in night mode](.github/images/control-panel-night.png). Both panel previews use simulated service data. Fonts and window styling vary by system.
+
 ### Install on a Windows booth PC
 
 1. Get the approved x64 installer and matching SHA-256 checksum from [Windows releases](https://github.com/justhalf/harmoni/releases). Use [workflow artifacts](https://github.com/justhalf/harmoni/actions/workflows/windows-package.yml) for qualification testing. Before an upgrade, follow the [backup and rollback guide](docs/releases-and-migration.md).
