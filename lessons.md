@@ -118,6 +118,11 @@ This document catalogs all significant bugs, edge cases, and their resolutions e
 
 ## General Patterns & Best Practices
 
+### Let people check the password they type
+Mask new passwords by default. Put a keyboard-accessible eye button beside the field and label its current action **Show password** or **Hide password**. Preserve text and selection when toggling. Hide the password again on save or when the window loses focus.
+
+On a shared booth PC, keep saved passwords out of the editable field. Explain how to retain the saved password when changing other settings. Test first setup, replacement, and reopening the dialog with other credentials still hidden.
+
 ### Cooperative Shutdown over Task Cancellation
 When an asyncio task wraps blocking C-level calls (PyAudio, serial ports, etc.), **never use `task.cancel()`**. Instead, use a boolean flag that the task checks on each iteration. `await` the task's natural exit, then restart. This prevents undefined behavior from interrupting native code mid-execution.
 

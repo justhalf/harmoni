@@ -384,18 +384,20 @@ function Show-AudiencePassphraseDialog {
 }
 
 function Save-BoothAccess([string]$AdminPassword, [string]$SonioxKey, $VerifiedAt, [string]$Region = $site.soniox_region, [string[]]$Regions) {
+    $prefs = Read-JsonFile $PrivateSettings
+    if (-not $prefs) { $prefs = [pscustomobject]@{} }
+    $savedPassword = Read-ProfilePrivateValue $prefs.admin_password
+    if (-not $AdminPassword) { $AdminPassword = $savedPassword }
     if ([string]::IsNullOrWhiteSpace($AdminPassword) -or [string]::IsNullOrWhiteSpace($SonioxKey)) {
         throw 'Enter the Admin Dashboard password and Soniox project key.'
     }
     if ($Region -cnotin $sonioxRegions.Keys) { throw 'Select a supported Soniox region.' }
-    $prefs = Read-JsonFile $PrivateSettings
-    if (-not $prefs) { $prefs = [pscustomobject]@{} }
     $configured = @('jp', $Region) + @($prefs.soniox_regions) + @($Regions)
     $updates = @{
         soniox_region = $Region; soniox_verified_at = $VerifiedAt
         soniox_regions = @($sonioxRegions.Keys | Where-Object { $_ -cin $configured })
     }
-    if ($AdminPassword -cne (Read-ProfilePrivateValue $prefs.admin_password)) {
+    if ($AdminPassword -cne $savedPassword) {
         $updates.admin_password = ConvertTo-SecureString $AdminPassword -AsPlainText -Force | ConvertFrom-SecureString
     }
     if ($SonioxKey -cne (Read-ProfilePrivateValue $prefs.soniox_key)) {
@@ -457,14 +459,65 @@ function Update-BoothKeyCheck($KeyTest, $Label) {
     finally { Stop-BoothKeyCheck $KeyTest }
 }
 
+function Set-BoothSecretMask($Field, [bool]$Masked) {
+    if ($Field.UseSystemPasswordChar -eq $Masked) { return }
+    $start, $length = $Field.SelectionStart, $Field.SelectionLength
+    $Field.UseSystemPasswordChar = $Masked
+    $Field.Select($start, $length)
+}
+
 function Show-BoothSettingsDialog {
     $prefs = Read-JsonFile $PrivateSettings
     $settings = New-BoothDialog 'Set Harmoni access' 448
     $admin = Add-SetupControl $settings 'TextBox' 'Set Admin Dashboard Password' 25 -LabelWidth 240
+    Set-BoothBounds $admin 22 50 506 31
     $admin.UseSystemPasswordChar = $true
-    $admin.Text = Read-ProfilePrivateValue $prefs.admin_password
+    # Keep the saved password out of the editable field on a shared booth PC.
+    $hasPassword = [bool](Read-ProfilePrivateValue $prefs.admin_password)
+    $adminHelp = 'Sign in to the Admin Dashboard to start and end sessions.'
+    $admin.AccessibleDescription = $adminHelp
+    if ($hasPassword) {
+        $savedHint = [Windows.Forms.Label]::new()
+        $savedHint.Text = 'Leave blank to keep the saved password.'
+        Set-BoothBounds $savedHint 22 83 322 24
+        $settings.Controls.Add($savedHint)
+        $admin.AccessibleDescription += ' ' + $savedHint.Text
+    }
+    $eye = [Windows.Forms.Button]::new()
+    $eye.Cursor = [Windows.Forms.Cursors]::Hand
+    Set-BoothBounds $eye 534 50 43 31
+    $settings.Controls.Add($eye)
+    $tip = [Windows.Forms.ToolTip]::new()
+    $setMask = {
+        param([bool]$Masked)
+        Set-BoothSecretMask $admin $Masked
+        $eye.AccessibleName = if ($Masked) { 'Show password' } else { 'Hide password' }
+        $tip.SetToolTip($eye, $eye.AccessibleName)
+        $eye.Invalidate()
+    }
+    $eye.Add_Paint({
+        param($sender, $e)
+        # Draw at the actual button size so the eye also scales between monitors.
+        $g = $e.Graphics
+        $state = $g.Save()
+        $pen = [Drawing.Pen]::new($sender.ForeColor, 1.8)
+        try {
+            $g.SmoothingMode = 'AntiAlias'
+            $g.TranslateTransform($sender.Width / 2, $sender.Height / 2)
+            $scale = $sender.Height / 31
+            $g.ScaleTransform($scale, $scale)
+            $pen.StartCap = $pen.EndCap = 'Round'
+            $g.DrawBezier($pen, -11, 0, -5, -10, 5, -10, 11, 0)
+            $g.DrawBezier($pen, -11, 0, -5, 10, 5, 10, 11, 0)
+            $g.DrawEllipse($pen, -3, -3, 6, 6)
+            if (-not $admin.UseSystemPasswordChar) { $g.DrawLine($pen, -10, -10, 10, 10) }
+        } finally { $pen.Dispose(); $g.Restore($state) }
+    })
+    $eye.Add_Click({ & $setMask (-not $admin.UseSystemPasswordChar) })
+    $settings.Add_Deactivate({ & $setMask $true })
+    & $setMask $true
+
     # Reserve space beside the icon so help never covers or moves a field.
-    $admin.AccessibleDescription = 'Sign in to the Admin Dashboard to start and end sessions.'
     $info = [Windows.Forms.Button]::new()
     $info.Text = [string][char]0x24D8
     $info.Font = $settings.Typeface('Segoe UI Symbol', 14)
@@ -473,11 +526,11 @@ function Show-BoothSettingsDialog {
     $info.ForeColor = [Drawing.SystemColors]::HotTrack
     $info.Cursor = [Windows.Forms.Cursors]::Hand
     $info.AccessibleName = 'How the Admin Dashboard password is used'
-    $info.AccessibleDescription = $admin.AccessibleDescription
+    $info.AccessibleDescription = $adminHelp
     Set-BoothBounds $info 265 16 32 33
     $settings.Controls.Add($info)
     $hint = [Windows.Forms.Label]::new()
-    $hint.Text = $admin.AccessibleDescription
+    $hint.Text = $adminHelp
     $hint.AccessibleRole = 'ToolTip'
     $hint.TextAlign = 'MiddleLeft'
     $hint.Visible = $false
@@ -541,7 +594,7 @@ function Show-BoothSettingsDialog {
     $settings.Controls.Add($keySummary)
     $status = [Windows.Forms.Label]::new()
     Set-BoothBounds $status 22 281 555 55
-    if ($admin.Text -and $soniox.Text) { Set-BoothCheck $status passed 'Access saved for this Windows account.' }
+    if ($hasPassword -and $soniox.Text) { Set-BoothCheck $status passed 'Access saved for this Windows account.' }
     else { Set-BoothCheck $status pending 'Enter both credentials. Windows protects them for this AV account.' }
     $settings.Controls.Add($status)
     if ($soniox.Text -and $prefs.soniox_region -ceq $region) { $keyTest.verifiedAt = $prefs.soniox_verified_at }
@@ -616,6 +669,7 @@ function Show-BoothSettingsDialog {
     $save = Add-SetupButton $settings 'Save access' 22 347 163
     $save.Add_Click({
         try {
+            & $setMask $true
             if ($keyTest.result) { return }
             Set-BoothCheck $status checking 'Saving access for this Windows account...'
             $status.Refresh()
@@ -629,6 +683,7 @@ function Show-BoothSettingsDialog {
     $keyTimer.Start()
     try { [void]$settings.ShowDialog($form) }
     finally {
+        $tip.Dispose()
         $regionMenu.Dispose()
         $keyTimer.Dispose()
         Stop-BoothKeyCheck $keyTest -Cancel
@@ -1084,12 +1139,7 @@ function Get-CloudflareTunnelsUrl {
 function Update-ConnectorTokenCheck($Tokens, $Acknowledge, $ShowToken, $Count, $Status, $Save) {
     $Tokens.Enabled = $ShowToken.Enabled = $Acknowledge.Checked
     if (-not $Acknowledge.Checked) { $ShowToken.Checked = $false }
-    $mask = -not $ShowToken.Checked
-    if ($Tokens.UseSystemPasswordChar -ne $mask) {
-        $start, $length = $Tokens.SelectionStart, $Tokens.SelectionLength
-        $Tokens.UseSystemPasswordChar = $mask
-        $Tokens.Select($start, $length)
-    }
+    Set-BoothSecretMask $Tokens (-not $ShowToken.Checked)
     $token = $Tokens.Text.Trim()
     $Count.Text = "$($token.Length) characters"
     $Save.Enabled = $Acknowledge.Checked -and $token -cmatch '\A[A-Za-z0-9_+/=-]{30,4096}\z'
