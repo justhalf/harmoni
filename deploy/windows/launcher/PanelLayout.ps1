@@ -265,6 +265,9 @@ function Get-ArchiveDisplay($Archive, [switch]$Checking) {
         'synced'      { 'passed', 'Synced' }
         default       { 'failed', 'Needs attention' }
     }
+    if ($state -eq 'pending' -and $phase -eq 'running' -and -not $Archive.last_synced) {
+        $text = 'First backup pending'
+    }
     $scope = [string]$Archive.scope
     if ($state -eq 'partial' -and $Archive.service_date -and $count - $done -eq 1) {
         $pending = @($Archive.details | Where-Object { $_.result -eq 'Pending' })

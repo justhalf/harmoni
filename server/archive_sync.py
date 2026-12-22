@@ -219,8 +219,11 @@ class LiveArchive(ArchiveSync):
             try:
                 if self.marker.exists() and check_live_run(self.origin, self.run_id):
                     with self._lease_lock:
-                        if self.draining.is_set() or self.exiting.is_set() or not self.marker.exists():
+                        if self.draining.is_set() or self.exiting.is_set():
                             return
+                        if not self.marker.exists():
+                            self._safe_until = 0
+                            continue
                         if start >= self._safe_until:
                             self.remote.claim()
                         else:

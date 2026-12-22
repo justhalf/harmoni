@@ -399,7 +399,8 @@ function Receive-BoothArchiveCheck($Probe) {
         return @{ ok = $false; error = 'D1 did not respond. Check the connection and try again.' }
     }
     try {
-        $answer = ConvertFrom-Json -InputObject $Probe.result.GetAwaiter().GetResult() -ErrorAction Stop
+        $text = $Probe.result.GetAwaiter().GetResult()
+        $answer = ConvertFrom-Json -InputObject $text -ErrorAction Stop
         if ($answer.ok -is [bool] -and $answer.ok) {
             $Probe.entry.checked_at = [DateTime]::UtcNow.ToString('o')
             return @{ ok = $true }

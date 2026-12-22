@@ -33,6 +33,7 @@ function Write-HealthLog($Event) { if ($Event.Contains($token)) { throw 'Leaked 
 function Wait-Checked($Probe) {
     $response = $null
     do { Start-Sleep -Milliseconds 25; $response = Receive-BoothArchiveCheck $Probe } until ($response)
+    if (-not $response.ok -and $response.error) { Write-Host ("Synthetic check. " + $response.error) }
     return $response.ok
 }
 function Assert-Declined([scriptblock]$Action) {
@@ -55,7 +56,12 @@ try {
 import json, os, sys, time
 from pathlib import Path
 root = Path(os.environ['HARMONI_DATA_DIR'])
-data = json.load(sys.stdin)
+# Match archive_cli.main. Do not decode any console preamble after the request.
+try:
+    data = json.loads(sys.stdin.buffer.readline(16384).decode('utf-8-sig'))
+except ValueError:
+    print(json.dumps({'ok': False, 'error': 'Test request encoding failed.'}))
+    sys.exit(1)
 assert data['viewer_origin'] == 'https://viewer.invalid' and len(data['host_id']) == 32
 assert data['PHRASE_KEY'] == 'a'*64 and data['SNAPSHOT_KEY'] == 'b'*64
 assert data['RECEIPT_KEY'] == 'c'*64
@@ -82,6 +88,8 @@ else:
     if ($null -ne (Get-ArchiveSummary)) { throw 'Fresh install exposed archive controls.' }
     Write-JsonFile $keyPath @{ PHRASE_KEY = ('a' * 64); SNAPSHOT_KEY = ('b' * 64); RECEIPT_KEY = ('c' * 64) }
     $first = Start-BoothArchiveCheck $account $database $token $keyPath
+    if (-not $first.process.WaitForExit(10000)) { throw 'Synthetic check timed out.' }
+    if ($first.process.ExitCode -ne 0) { throw "Synthetic helper failed with exit code $($first.process.ExitCode)." }
     if (-not (Wait-Checked $first)) { throw 'The synthetic profile was not verified.' }
     Save-BoothArchiveDraft $first
     $initial = Get-BoothArchiveSettings

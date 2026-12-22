@@ -108,8 +108,10 @@ function Start-BoothArchiveHelper([ValidateSet('check','status','sync')][string]
         $process.BeginErrorReadLine()
         $result = $process.StandardOutput.ReadLineAsync()
         $bytes = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 6 -Compress) + "`n")
-        $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
-        $process.StandardInput.Close()
+        $pipe = $process.StandardInput.BaseStream
+        $pipe.Write($bytes, 0, $bytes.Length)
+        $pipe.Flush()
+        $process.StandardInput.Dispose()
         return @{ process = $process; result = $result; clock = [Diagnostics.Stopwatch]::StartNew() }
     } catch {
         $process.StandardInput.Dispose()
