@@ -1144,7 +1144,7 @@ async def verify_local(request: Request, authorization: str | None = Header(None
 
 
 class LocalCommand(BaseModel):
-    command: Literal["close_day", "skip_ku2", "emergency_end", "drain", "retry_export"]
+    command: Literal["cancel_start", "close_day", "skip_ku2", "emergency_end", "drain", "retry_export"]
     run_id: str = Field(max_length=128)
     expected_sequence: int = Field(ge=0)
     service_id: str | None = Field(default=None, max_length=128)
@@ -1270,7 +1270,18 @@ async def local_command(req: LocalCommand) -> dict:
             response = {**result, "command_id": req.command_id}
             await asyncio.to_thread(local_journal, req.command_id, payload, response)
             return response
-        if req.command in {"close_day", "skip_ku2"}:
+        if req.command == "cancel_start":
+            # Admin Start takes the same lock. Either it already won and this
+            # confirmation is stale, or admission closes before audio stops.
+            # Leave the service day, prepared services and archive untouched.
+            if (current is not None or req.service_id is not None or req.expected_sequence != snapshot["sequence"]
+                    or session_state.caption_status().caption_state != "standby"
+                    or getattr(app.state, "hosting_draining", False)):
+                raise HTTPException(409, "Hosting changed. Check the current service before stopping Harmoni.")
+            app.state.hosting_draining = True
+        elif req.command in {"close_day", "skip_ku2"}:
+            if current is None and session_state.caption_status().caption_state == "standby":
+                raise HTTPException(409, "No service has started. Check the current booth state.")
             if req.service_id != (current["service_id"] if current else None):
                 raise HTTPException(409, "The named service has changed. Review the current service before finishing.")
             if session_state.soniox_activated:

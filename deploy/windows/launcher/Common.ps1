@@ -3,18 +3,13 @@ $script:MachineRoot = Join-Path ([Environment]::GetFolderPath('CommonApplication
 $script:OperatorRoot = Join-Path $MachineRoot 'operator'
 $script:ProfilePath = Join-Path $MachineRoot 'site-profile.json'
 $script:PrivateSettings = Join-Path $OperatorRoot 'preferences.json'
-$script:LegacyIdentityPath = Join-Path $OperatorRoot 'controller.json'
-$script:IdentityPath = Join-Path $OperatorRoot 'controller-v2.json'
+$script:IdentityPath = Join-Path $OperatorRoot 'controller.json'
 $script:JournalPath = Join-Path $OperatorRoot 'resources.json'
 $script:HealthLogPath = Join-Path $OperatorRoot 'health.log'
 $script:PowerShellPath = Join-Path $PSHOME 'powershell.exe'
 $script:Sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-# Keep the panel and capture locks shared with older installations. The new
-# controller can retire on update and must never connect to an old script.
-$script:LegacyPipeName = "GpbbHarmoni-$($Sid.Value)"
-$script:MutexName = "Global\$LegacyPipeName"
-$script:PipeName = "$LegacyPipeName-v2"
-$script:ControllerMutexName = "Global\$PipeName"
+$script:PipeName = "GpbbHarmoni-$($Sid.Value)"
+$script:MutexName = "Global\$PipeName"
 $script:PythonPath = Join-Path $InstallRoot 'runtime/python.exe'
 
 function Read-JsonFile([string]$Path) {
@@ -34,7 +29,6 @@ function Current-ProcessIdentity([int]$ProcessId = $PID) {
 }
 
 function Test-ProcessIdentity($Identity) {
-    # Old Windows PowerShell journals can contain {} for an absent backend.
     if (-not $Identity.started -or [int]$Identity.id -le 0) { return $false }
     $current = Current-ProcessIdentity ([int]$Identity.id)
     return $null -ne $current -and $current.started -ceq $Identity.started
@@ -107,10 +101,9 @@ function Start-AudioHelper([string]$Action, $Body = $null) {
 }
 
 function Invoke-BoothAudiencePassphrase([string]$Action, [string]$Value) {
-    # The helper shares the booth database with the browser dashboard. The value
-    # travels over stdin, including on Windows consoles with a legacy code page.
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Value))
-    $process = Start-AudioHelper $Action @{ value = $encoded }
+    # Reads use the booth database. Only a change sends a value over the helper's UTF-8 stdin.
+    $body = if ($Action -ne 'get-passphrase') { @{ value = $Value } }
+    $process = Start-AudioHelper $Action $body
     try {
         $read = $process.StandardOutput.ReadLineAsync()
         if (-not $process.WaitForExit(10000)) {
@@ -126,18 +119,6 @@ function Invoke-BoothAudiencePassphrase([string]$Action, [string]$Value) {
 function Read-ProfilePrivateValue([string]$Cipher) {
     try { ConvertFrom-PrivateValue $Cipher }
     catch { '' }
-}
-
-function Read-BoothAudienceAccess($Preferences) {
-    $legacy = $null -ne $Preferences -and $null -ne $Preferences.PSObject.Properties['audience_passphrase']
-    $seed = if ($legacy) { Read-ProfilePrivateValue $Preferences.audience_passphrase } else { '' }
-    $access = Invoke-BoothAudiencePassphrase 'get-passphrase' $seed
-    if ($legacy -and $access.state -eq 'ready') {
-        $Preferences.PSObject.Properties.Remove('audience_passphrase')
-        try { Write-JsonFile $PrivateSettings $Preferences }
-        catch { throw 'The audience passphrase is saved. The old setting could not be removed. Check booth profile permissions.' }
-    }
-    return $access
 }
 
 function Get-RecordingDirectory($Profile, $Preferences) {
@@ -199,7 +180,7 @@ function Send-ControlRequest([string]$Action, $Payload, [int]$TimeoutMillisecond
         $writer.WriteLine(($request | ConvertTo-Json -Depth 8 -Compress))
         $writer.Flush()
         # All progress messages share the original deadline. Only the final
-        # reply can acknowledge a command, including with an older controller.
+        # reply can acknowledge a command.
         $timer = [Diagnostics.Stopwatch]::StartNew()
         while ($true) {
             $read = $reader.ReadLineAsync()

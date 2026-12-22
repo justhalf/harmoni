@@ -1,9 +1,10 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Install', 'Repair', 'Uninstall', 'Enroll', 'Update')][string]$InstallAction = 'Install',
+    [ValidateSet('Install', 'Repair', 'Uninstall', 'Enroll', 'Update', 'RestorePanel')][string]$InstallAction = 'Install',
     [string]$UpdateId,
     [string]$UpdateHash,
     [int]$PanelPid,
+    [switch]$PanelOnly,
     [switch]$Elevated,
     [string]$OperatorSid,
     [int]$OperatorPid,
@@ -15,6 +16,17 @@ param(
     [switch]$VerifyPackage
 )
 $ErrorActionPreference = 'Stop'
+if ($PanelOnly -and $InstallAction -ne 'Update') {
+    throw 'Only a Control Panel update can run while Harmoni is hosting.'
+}
+$restorePanel = $InstallAction -eq 'RestorePanel'
+$updateMode = $InstallAction -eq 'Update' -or $restorePanel
+if ($restorePanel) {
+    if ($UpdateId -cnotmatch '\A[a-f0-9]{32}\z' -or $Bundled -or $WizardPipe -or $VerifyPackage) {
+        throw 'Reopen the installed Control Panel to restore the interrupted update.'
+    }
+    $PanelOnly = $true
+}
 if ($InstallAction -eq 'Update' -and ($UpdateId -cnotmatch '\A[a-f0-9]{32}\z' -or
     $UpdateHash -cnotmatch '\A[a-f0-9]{64}\z' -or $UpdateId -cne $UpdateHash.Substring(0,32) -or $Bundled -or $WizardPipe -or $VerifyPackage)) {
     throw 'Start component updates from the installed Control Panel.'
@@ -35,6 +47,7 @@ $dedicated = @('GpbbHarmoniConnector', 'GpbbHarmoniNginx')
 $repairStage = $null
 $setupMutex = $null
 $ownsSetup = $false
+$restartPanel = $false
 
 # Each worker has its own one-way connection to the native setup dialog.
 # Only short status messages go over this channel, never input or commands.
@@ -280,7 +293,12 @@ function Invoke-AuthorizedSetup([string]$Arguments) {
             throw "The authorized step did not finish (exit code $($helper.ExitCode)). Check the reported problem, then retry."
         }
     } finally {
-        if ($helper) { $helper.Dispose() }
+        if ($helper) {
+            # Even a failed progress dialog must not release the panel lock
+            # or restart the panel while an authorized worker is still writing.
+            try { if ($PanelOnly) { $helper.WaitForExit() } }
+            finally { $helper.Dispose() }
+        }
         Close-SetupProgress
     }
 }
@@ -288,14 +306,15 @@ function Invoke-AuthorizedSetup([string]$Arguments) {
 function Set-VerifiedShortcut($Shell, $Entry, [string]$Launcher) {
     $link = $Shell.CreateShortcut($Entry.path)
     $link.TargetPath = $Launcher
-    $link.Arguments = $Entry.arguments
+    # Overwrite, rather than inherit, the options on an existing desktop link.
+    $link.Arguments = ''
     $link.WorkingDirectory = $program
     $link.IconLocation = (Join-Path $program 'shared/brand/assets/harmoni.ico') + ',0'
     $link.Save()
     $readback = $Shell.CreateShortcut($Entry.path)
     if (-not (Test-Path -LiteralPath $Entry.path -PathType Leaf) -or
         -not (Test-Path -LiteralPath $Launcher -PathType Leaf) -or
-        $readback.TargetPath -ine $Launcher -or [string]$readback.Arguments -cne $Entry.arguments) {
+        $readback.TargetPath -ine $Launcher -or [string]$readback.Arguments -cne '') {
         throw "Setup could not verify the program and launch options for $($Entry.path)."
     }
 }
@@ -407,9 +426,7 @@ function Assert-ProgramTree([IO.DirectoryInfo]$Directory, [switch]$RequireEmpty,
 }
 
 function Test-ProgramInstallation([string]$Path) {
-    if ([IO.File]::Exists([IO.Path]::Combine($Path, 'harmoni-install.json'))) { return $true }
-    return $Path -ieq $defaultProgram -and [IO.File]::Exists([IO.Path]::Combine($Path, 'release.json')) -and
-        [IO.File]::Exists([IO.Path]::Combine($Path, 'deploy\windows\installer\Install-Harmoni.ps1'))
+    return [IO.File]::Exists([IO.Path]::Combine($Path, 'harmoni-install.json'))
 }
 
 function Initialize-ProgramFolder([string]$Path, [switch]$Create) {
@@ -442,7 +459,7 @@ function Initialize-ProgramFolder([string]$Path, [switch]$Create) {
     }
 }
 
-function Get-ExistingService([string]$Name) {
+function Get-ExistingService([string]$Name, [switch]$AllowRunning) {
     $service = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction Stop
     if (-not $service) { return }
     $allowed = foreach ($location in @($registeredProgram, $previousProgram)) {
@@ -455,7 +472,7 @@ function Get-ExistingService([string]$Name) {
     if ($service.PathName -notin $allowed) {
         throw "A service named $Name belongs to a different installation. It was left untouched."
     }
-    if ($service.State -ne 'Stopped') { throw "Stop Harmoni before changing its installation. $Name is $($service.State)." }
+    if (-not $AllowRunning -and $service.State -ne 'Stopped') { throw "Stop Harmoni before changing its installation. $Name is $($service.State)." }
     return $service
 }
 function Assert-Stopped {
@@ -551,8 +568,7 @@ function Install-Service([string]$Name, [string]$Executable, [string]$Arguments,
 </service>
 "@
     [IO.File]::WriteAllText((Join-Path $directory "$Name.xml"), $config, [Text.UTF8Encoding]::new($false))
-    # WinSW 2.12 reads the XML on start. Update the Windows registration
-    # in place, including older installations that defaulted to LocalSystem.
+    # Repair and updates keep the service registration and restore its limited account.
     if ($existing) {
         $image = '"{0}"' -f (Join-Path $directory "$Name.exe")
         if ($existing.PathName -ine $image) {
@@ -673,11 +689,8 @@ function Save-ProgramInventory {
 function Remove-ProgramFiles {
     if (-not [IO.Directory]::Exists($program)) { return }
     $record = Read-JsonFile (Join-Path $program 'harmoni-install.json')
-    # A legacy installation has no inventory. Only remove matching program
-    # filenames from the bundled manifest, never the whole destination tree.
-    $files = if ($record) { $record.files }
-             else { (Read-JsonFile (Join-Path $package 'checksums.json')).files.path }
-    $names = @($files | Where-Object { $_ -and $_.Split('/')[0] -in $components })
+    if (-not $record) { return }
+    $names = @($record.files | Where-Object { $_ -and $_.Split('/')[0] -in $components })
     foreach ($name in $dedicated) { $names += @("services/$name.exe", "services/$name.xml") }
     $names += @('release.json', 'harmoni-install.json')
     $directories = [Collections.Generic.HashSet[string]]::new()
@@ -727,7 +740,7 @@ try {
         $package -ine $registeredProgram) {
         throw 'Open the Control Panel from the current Harmoni installation.'
     }
-    if ($InstallAction -eq 'Update' -and ($package -ine $registeredProgram -or -not (Get-ProgramLocation -RegisteredOnly))) {
+    if ($updateMode -and ($package -ine $registeredProgram -or -not (Get-ProgramLocation -RegisteredOnly))) {
         throw 'Run the update from the current installation.'
     }
     if (-not $Elevated) {
@@ -735,9 +748,9 @@ try {
         $identity = Current-ProcessIdentity
         $desktop = [Environment]::GetFolderPath('DesktopDirectory')
         $programs = [Environment]::GetFolderPath('Programs')
-        if (-not $desktop -or -not $programs) { throw 'Sign in to the AV user''s desktop before running setup.' }
-        if ($InstallAction -eq 'Update') {
-            # The AV user already chose Close panel and install in Updates.
+        if (-not $PanelOnly -and (-not $desktop -or -not $programs)) { throw 'Sign in to the AV user''s desktop before running setup.' }
+        if ($updateMode) {
+            # The AV user already chose to install or restore the panel.
             if ($PanelPid -gt 0) {
                 $panelProcess = Get-Process -Id $PanelPid -ErrorAction SilentlyContinue
                 if ($panelProcess) {
@@ -756,15 +769,20 @@ try {
             $installer, $InstallAction, $Sid.Value, $PID, $identity.started
         $arguments += ' -Destination "{0}"' -f $program
         if ($InstallAction -eq 'Update') { $arguments += " -UpdateId $UpdateId -UpdateHash $UpdateHash" }
+        if ($restorePanel) { $arguments += " -UpdateId $UpdateId" }
+        elseif ($PanelOnly) { $arguments += ' -PanelOnly' }
         if ($Bundled) { $arguments += ' -Bundled' }
         if ($WizardPipe) { $arguments = "-NonInteractive $arguments -WizardPipe $WizardPipe" }
-        $lockUpgrade = $InstallAction -in 'Install','Update' -or [IO.File]::Exists((Join-Path $MachineRoot 'component-update.json'))
+        $lockUpgrade = $updateMode -or $InstallAction -eq 'Install' -or [IO.File]::Exists((Join-Path $MachineRoot 'component-update.json'))
         if ($lockUpgrade) { . (Join-Path $PSScriptRoot 'Prepare-Upgrade.ps1') }
         do {
             try {
                 $upgrade = $null
                 try {
-                    if ($lockUpgrade) { $upgrade = Open-HarmoniUpgrade -InstallRoot $registeredProgram }
+                    if ($lockUpgrade) {
+                        $upgrade = Open-HarmoniUpgrade -InstallRoot $registeredProgram -PanelOnly:$PanelOnly
+                        $restartPanel = $PanelOnly
+                    }
                     Invoke-AuthorizedSetup $arguments
                 } finally {
                     if ($upgrade) { Close-HarmoniUpgrade $upgrade }
@@ -775,6 +793,7 @@ try {
                 if (-not (Confirm-SetupStep 'Authorization or setup failed' $_.Exception.Message "Retry $InstallAction" 'Close setup')) { exit 1 }
             }
         } while ($true)
+        if ($restorePanel) { return }
         if ($InstallAction -eq 'Update') {
             # Only the AV account may clean its download folder.
             $download = Join-Path $OperatorRoot "Updates/$UpdateId"
@@ -786,16 +805,11 @@ try {
                     [IO.Directory]::Delete($download)
                 }
             } catch { } # A file still open in Explorer does not undo a successful update.
-            Remove-Item -LiteralPath (Join-Path $OperatorRoot 'local-check.json') -ErrorAction SilentlyContinue
-            $updated = Read-JsonFile (Join-Path $program 'release.json')
-            if (Confirm-SetupStep 'Harmoni updated' "Harmoni $($updated.version) is ready. Open the Control Panel to check the local sites." 'Open Control Panel' 'Finish later') {
-                Start-Process -FilePath (Join-Path $program 'deploy/windows/launcher/Open-Harmoni.exe') -WindowStyle Hidden
-            }
-            return
+            if ($PanelOnly) { return } # Keep the certified local checks and existing shortcuts.
         }
         $shortcuts = @(
-            @{ path = (Join-Path $desktop 'Start Harmoni.lnk'); arguments = '-StartHosting' },
-            @{ path = (Join-Path $programs 'Harmoni Control Panel.lnk'); arguments = '' }
+            @{ path = (Join-Path $desktop 'Start Harmoni.lnk') },
+            @{ path = (Join-Path $programs 'Harmoni Control Panel.lnk') }
         )
         if ($InstallAction -eq 'Uninstall') {
             foreach ($entry in $shortcuts) {
@@ -825,19 +839,27 @@ try {
                 }
             } while ($true)
         }
+        if ($InstallAction -eq 'Update') {
+            Close-SetupProgress
+            $updated = Read-JsonFile (Join-Path $program 'release.json')
+            if (Confirm-SetupStep 'Harmoni updated' "Harmoni $($updated.version) is ready. Open the Control Panel to check the local sites." 'Open Control Panel' 'Finish later') {
+                Start-Process -FilePath $launcher -WindowStyle Hidden
+            }
+            return
+        }
         if ($WizardPipe) {
             Write-WizardLine 'DONE'
             return
         }
         Close-SetupProgress
-        $summary = @"
-Harmoni is ready to use on this account.
-Open the Control Panel to finish the booth checks now or resume later from the Start menu.
-
-Desktop shortcut: $($shortcuts[0].path)
-Start menu: $($shortcuts[1].path)
-"@
-        if (Confirm-SetupStep 'Shortcuts verified' $summary 'Finish and open Control Panel' 'Finish later' -ShowGuide) {
+        if ($InstallAction -eq 'Repair') {
+            $title = 'Repair complete'
+            $summary = 'Open the Control Panel to check your booth.'
+        } else {
+            $title = 'Installation complete'
+            $summary = 'Continue booth setup in the Control Panel.'
+        }
+        if (Confirm-SetupStep $title $summary 'Finish and open Control Panel' 'Finish later' -ShowGuide) {
             Start-Process -FilePath $launcher -WindowStyle Hidden
         }
         return
@@ -857,7 +879,7 @@ Start menu: $($shortcuts[1].path)
     $previousProgram = [Microsoft.Win32.Registry]::GetValue($locationKey, 'PreviousLocation', $null)
     if ($previousProgram) {
         $previousProgram = Resolve-ProgramFolder $previousProgram
-        if ($program -ine $registeredProgram -or $InstallAction -in 'Uninstall', 'Enroll', 'Update') {
+        if ($program -ine $registeredProgram -or $InstallAction -in 'Uninstall', 'Enroll', 'Update', 'RestorePanel') {
             throw 'Finish the interrupted installation in its current folder before changing it.'
         }
     }
@@ -867,24 +889,32 @@ Start menu: $($shortcuts[1].path)
     if ($program -ine $registeredProgram -and (Test-ProgramInstallation $registeredProgram)) {
         Initialize-ProgramFolder $registeredProgram
     }
-    Assert-Stopped
+    if (-not $PanelOnly) { Assert-Stopped }
 
     $pendingUpdate = Join-Path $MachineRoot 'component-update.json'
-    if ($InstallAction -eq 'Update' -or [IO.File]::Exists($pendingUpdate)) {
+    if ($updateMode -or [IO.File]::Exists($pendingUpdate)) {
         . (Join-Path $PSScriptRoot '../launcher/ComponentLayout.ps1')
         . (Join-Path $PSScriptRoot 'Apply-Components.ps1')
         Initialize-ProgramFolder $registeredProgram
+        if ($restorePanel) {
+            Assert-ProgramAccess ([IO.DirectoryInfo]::new($MachineRoot))
+            Set-SetupStep 'Restoring the previous Control Panel...'
+            Undo-HarmoniChanges $registeredProgram $MachineRoot -PanelId $UpdateId
+            Remove-HarmoniWorkFolder $MachineRoot $UpdateId
+            exit 0
+        }
         if ([IO.File]::Exists($pendingUpdate)) {
+            if ($PanelOnly) { throw 'An earlier update needs recovery. Reopen the Control Panel first.' }
             Set-SetupStep 'Restoring files from the interrupted update...'
             $previousId = (Read-JsonFile $pendingUpdate).id
             Undo-HarmoniChanges $registeredProgram $MachineRoot
             Remove-HarmoniWorkFolder $MachineRoot $previousId
         }
         if ($InstallAction -eq 'Update') {
-            Assert-TunnelAvailability
+            if (-not $PanelOnly) { Assert-TunnelAvailability }
             . (Join-Path $PSScriptRoot '../launcher/Updates.ps1')
             . (Join-Path $PSScriptRoot 'Stage-Components.ps1')
-            Invoke-HarmoniComponentUpgrade $program $MachineRoot $UpdateId $UpdateHash
+            Invoke-HarmoniComponentUpgrade $program $MachineRoot $UpdateId $UpdateHash -PanelOnly:$PanelOnly
             exit 0
         }
     }
@@ -989,9 +1019,7 @@ Start menu: $($shortcuts[1].path)
         throw 'The site profile does not name the dedicated services.'
     }
     Set-SetupStep 'Checking the Viewer, Admin and Verifier configuration...'
-    $webOptions = @{}
-    if ($webRoot) { $webOptions.WebRoot = $webRoot }
-    & (Join-Path $program 'deploy/windows/nginx/Render-Config.ps1') -InstallRoot $program -RuntimeRoot $runtime -SiteProfile $ProfilePath @webOptions
+    & (Join-Path $program 'deploy/windows/nginx/Render-Config.ps1') -InstallRoot $program -RuntimeRoot $runtime -SiteProfile $ProfilePath -WebRoot $webRoot
     $prefix = Join-Path $program 'nginx'
     $config = Join-Path $runtime 'nginx.conf'
     $nginx = Join-Path $prefix 'nginx.exe'
@@ -1033,4 +1061,13 @@ Start menu: $($shortcuts[1].path)
     if ($repairStage) { Remove-Item -LiteralPath $repairStage -Recurse -Force -ErrorAction SilentlyContinue }
     if ($ownsSetup) { $setupMutex.ReleaseMutex() }
     if ($setupMutex) { $setupMutex.Dispose() }
+    # The AV process reopens the panel after install, declined approval or a
+    # completed rollback. An unfinished transaction still needs recovery.
+    if ($restartPanel -and -not [IO.File]::Exists((Join-Path $MachineRoot 'component-update.json'))) {
+        try {
+            if ((Get-ProgramLocation -RegisteredOnly) -ieq $program) {
+                Start-Process -FilePath (Join-Path $program 'deploy/windows/launcher/Open-Harmoni.exe') -WindowStyle Hidden
+            }
+        } catch { Message 'The Control Panel could not reopen. Open it from your desktop.' }
+    }
 }

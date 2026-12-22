@@ -118,6 +118,16 @@ This document catalogs all significant bugs, edge cases, and their resolutions e
 
 ## General Patterns & Best Practices
 
+### Keep the next action in view
+Give the operator's next action the most emphasis. Keep controls for the same task in the same place during setup, startup, live services, shutdown and recovery. Derive those positions from the space below the Windows menu. Avoid resizing the window or moving the main actions when status text changes.
+
+Keep **Details** closed on launch and reserve no space for hidden checks. Expand the window downward when the operator opens **Details** and restore its previous height on collapse. Preserve that choice across refreshes and stage changes. Keep urgent warnings visible and page extra checks when space is limited. Test repeated toggles at the booth's display scale, near the screen edge and while maximized.
+
+### Let people check the password they type
+Mask new passwords by default. Put a keyboard-accessible eye button beside the field and label its current action **Show password** or **Hide password**. Preserve text and selection when toggling. Hide the password again on save or when the window loses focus.
+
+On a shared booth PC, keep saved passwords out of the editable field. Explain how to retain the saved password when changing other settings. Test first setup, replacement, and reopening the dialog with other credentials still hidden.
+
 ### Cooperative Shutdown over Task Cancellation
 When an asyncio task wraps blocking C-level calls (PyAudio, serial ports, etc.), **never use `task.cancel()`**. Instead, use a boolean flag that the task checks on each iteration. `await` the task's natural exit, then restart. This prevents undefined behavior from interrupting native code mid-execution.
 

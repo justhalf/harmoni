@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { browserStorage } from './browserStorage';
 import AudioVisualizer from './components/AudioVisualizer';
 import Confirmation from './components/Confirmation';
 import LiveTranscription, { type BroadcastEvent, type CaptionState, type Passage } from './components/LiveTranscription';
@@ -108,9 +109,9 @@ function CopyButton({ label, onClick, disabled }: { label: string; onClick: () =
     </button>;
 }
 
-function Masthead({ unsaved = false, busy = false }: { unsaved?: boolean; busy?: boolean }) {
+export function Masthead({ unsaved = false, busy = false, waiting = false }: { unsaved?: boolean; busy?: boolean; waiting?: boolean }) {
     const [updated, setUpdated] = useState(false);
-    useEffect(() => watchWebUpdate('admin', setUpdated), []);
+    useEffect(() => waiting ? undefined : watchWebUpdate('admin', setUpdated), [waiting]);
     return <header className="bg-harmoni-masthead text-harmoni-on-masthead">
         <div className="mx-auto flex min-h-12 max-w-[90rem] items-center gap-2 px-3 sm:gap-3 sm:px-5 lg:px-6">
             <img src={brand} alt="Harmoni" width="107" height="24" className="h-6 w-auto shrink-0" />
@@ -171,14 +172,22 @@ function useWakeLock() {
     return { hold, release };
 }
 
-export default function AdminApp() {
+export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
+    // A stale callback must never issue another command after its tab left
+    // the queue, even when the same document resumes and becomes active again.
+    const request = useCallback(async (path: string, options: RequestInit = {}) => {
+        if (!lifetime) return fetch(path, options);
+        if (lifetime.aborted) throw new DOMException('Admin tab closed', 'AbortError');
+        // The sample preview has its own cancellation on unmount.
+        return fetch(path, { ...options, signal: options.signal ?? lifetime });
+    }, [lifetime]);
     const [appearance, setAppearance] = useState<Appearance>(() => {
-        const stored = localStorage.getItem(THEME_KEY);
+        const stored = browserStorage.getItem(THEME_KEY);
         return stored === 'day' || stored === 'night' ? stored : 'system';
     });
     const updateAppearance = (value: Appearance) => {
         document.documentElement.dataset.harmoniTheme = value;
-        localStorage.setItem(THEME_KEY, value);
+        browserStorage.setItem(THEME_KEY, value);
         setAppearance(value);
     };
     const { hold, release } = useWakeLock();
@@ -200,6 +209,7 @@ export default function AdminApp() {
     const [health, setHealth] = useState<Health>({});
     const [reachable, setReachable] = useState<boolean | null>(null);
     const pollNumber = useRef(0);
+    const [confirmed, setConfirmed] = useState(false);
     const [services, setServices] = useState<Service[]>([]);
     const [serviceChoice, setServiceChoice] = useState<{ day: string; name: string }>();
     const [customName, setCustomName] = useState('');
@@ -232,13 +242,14 @@ export default function AdminApp() {
     }, []);
 
     const clearLogin = useCallback((error = '') => {
-        localStorage.removeItem(SESSION_KEY);
-        localStorage.removeItem('harmoni-transcription-v1');
+        browserStorage.removeItem(SESSION_KEY);
+        browserStorage.removeItem('harmoni-transcription-v1');
         applyToken('');
         pollNumber.current++;
         setStatus(null);
         setHealth({});
         setReachable(null);
+        setConfirmed(false);
         setServices([]);
         setServiceChoice(undefined);
         setCustomName('');
@@ -261,38 +272,39 @@ export default function AdminApp() {
 
     const refresh = useCallback((): Promise<string | null> => {
         if (refreshInFlight.current) return refreshInFlight.current;
-        const handle = localStorage.getItem(SESSION_KEY);
+        const handle = browserStorage.getItem(SESSION_KEY);
         if (!handle) return Promise.resolve(null);
-        const request = (async () => {
-            const response = await fetch('/api/admin/refresh', json({ refresh_token: handle }));
-            if (localStorage.getItem(SESSION_KEY) !== handle) return null;
+        const refreshing = (async () => {
+            const response = await request('/api/admin/refresh', json({ refresh_token: handle }));
+            if (lifetime?.aborted || browserStorage.getItem(SESSION_KEY) !== handle) return null;
             if (response.status === 401 || response.status === 403) {
                 clearLogin('Admin session expired. Sign in again.');
                 return null;
             }
             if (!response.ok) throw new Error('Admin sign-in check unavailable');
             const data = await response.json();
+            if (lifetime?.aborted || browserStorage.getItem(SESSION_KEY) !== handle) return null;
             if (typeof data.access_token !== 'string' || !data.access_token) throw new Error('Invalid admin response');
-            if (typeof data.refresh_token === 'string') localStorage.setItem(SESSION_KEY, data.refresh_token);
+            if (typeof data.refresh_token === 'string') browserStorage.setItem(SESSION_KEY, data.refresh_token);
             applyToken(data.access_token);
             return data.access_token as string;
         })();
-        refreshInFlight.current = request;
-        void request.finally(() => { if (refreshInFlight.current === request) refreshInFlight.current = null; }).catch(() => {});
-        return request;
-    }, [applyToken, clearLogin]);
+        refreshInFlight.current = refreshing;
+        void refreshing.finally(() => { if (refreshInFlight.current === refreshing) refreshInFlight.current = null; }).catch(() => {});
+        return refreshing;
+    }, [applyToken, clearLogin, lifetime, request]);
 
     const requestAdmin: RequestAdmin = useCallback(async (path, options = {}) => {
         const send = (value: string) => {
             const headers = new Headers(options.headers);
             headers.set('Authorization', `Bearer ${value}`);
-            return fetch(path, { ...options, headers, cache: 'no-store' });
+            return request(path, { ...options, headers, cache: 'no-store' });
         };
         const response = await send(tokenRef.current);
         if (response.status !== 401) return response;
         const fresh = await refresh();
         return fresh ? send(fresh) : response;
-    }, [refresh]);
+    }, [refresh, request]);
 
     useEffect(() => { void refresh().catch(() => {}); }, [refresh]);
 
@@ -302,15 +314,16 @@ export default function AdminApp() {
         setLoginError('');
         setLoginPending(true);
         try {
-            const response = await fetch('/api/admin/login', json({ password }));
+            const response = await request('/api/admin/login', json({ password }));
             if (response.status === 401 || response.status === 403) {
                 setLoginError('Invalid admin password.');
                 return;
             }
             if (!response.ok) throw new Error();
             const data = await response.json();
+            if (lifetime?.aborted) return;
             if (!data.access_token || !data.refresh_token) throw new Error();
-            localStorage.setItem(SESSION_KEY, data.refresh_token);
+            browserStorage.setItem(SESSION_KEY, data.refresh_token);
             applyToken(data.access_token);
             setPassword('');
             void hold();
@@ -341,9 +354,10 @@ export default function AdminApp() {
                 if (body.input && 'index' in body.input) setInput(body.input.index ?? 'default');
                 if (body.input?.channels) setChannels(body.input.channels);
                 setReachable(true);
+                setConfirmed(true);
                 return body;
             }
-            const legacyResponse = await fetch('/health');
+            const legacyResponse = await request('/health');
             if (!legacyResponse.ok) throw new Error();
             const legacy: Health = await legacyResponse.json();
             if (requestNumber !== pollNumber.current) return null;
@@ -351,12 +365,13 @@ export default function AdminApp() {
             if (legacy.audio_device_index !== undefined) setInput(legacy.audio_device_index ?? 'default');
             if (legacy.audio_device_channels) setChannels(legacy.audio_device_channels);
             setReachable(true);
+            setConfirmed(true);
             return null;
         } catch {
             if (requestNumber === pollNumber.current) setReachable(false);
             return null;
         }
-    }, [requestAdmin]);
+    }, [requestAdmin, request]);
 
     const loadDevices = useCallback(async () => {
         setDevicesPending(true);
@@ -726,6 +741,16 @@ export default function AdminApp() {
             </form>
         </main>
     </div>;
+
+    if (!confirmed) return <>
+        <Masthead />
+        <main className="mx-auto max-w-md px-4 py-10">
+            <div className={PANEL} role="status">
+                {reachable === false ? 'Waiting to reconnect to the host…' : 'Checking the current service…'}
+            </div>
+            <button className={`${ACTION} mt-3`} onClick={signOut}>Log out</button>
+        </main>
+    </>;
 
     return <div className="min-h-[100dvh] bg-harmoni-shell text-harmoni-ivory">
         <Masthead busy={saving || commandPending} unsaved={passphraseEdit !== null && passphraseEdit !== activePassphrase} />

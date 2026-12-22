@@ -11,7 +11,11 @@ $layout = [ordered]@{
     cloudflared = 'tools/cloudflared.exe','licenses/cloudflared-LICENSE.txt'
     ffmpeg = 'tools/ffmpeg.exe','tools/ffprobe.exe','licenses/FFmpeg-LICENSE.txt'
     windows = 'Install Harmoni.cmd','deploy/windows/launcher/Open-Harmoni.exe','deploy/windows/launcher/Controller.ps1',
-        'deploy/windows/package/ControlPanelLauncher.cs','shared/theme.css','tools/WinSW.exe','licenses/winsw-LICENSE.txt'
+        'deploy/windows/launcher/Updates.ps1','deploy/windows/launcher/SettingsStore.ps1','deploy/windows/launcher/PanelCommands.ps1','deploy/windows/installer/Install-Harmoni.ps1',
+        'deploy/windows/launcher/Common.ps1','deploy/windows/package/ControlPanelLauncher.cs','shared/brand/assets/harmoni.ico','tools/WinSW.exe','licenses/winsw-LICENSE.txt'
+    panel = 'deploy/windows/launcher/ControlPanel.ps1','deploy/windows/launcher/Settings.ps1','deploy/windows/launcher/DisplayForm.cs',
+        'deploy/windows/launcher/PanelLayout.ps1','deploy/windows/launcher/UpdateView.ps1','help/index.html','help/images/viewer-day.png',
+        'shared/theme.css','shared/theme.json'
     web = 'admin/dist/index.html','client/dist/index.html','verifier/dist/index.html'
     metadata = 'deploy/windows/package/components.json'
 }
@@ -51,14 +55,15 @@ try {
         foreach ($part in $parts.Keys) {
             if (($part -ceq $owner) -ne ($next[$part] -cne $parts[$part])) { throw "Unexpected $part change for $($entry.path)." }
         }
-        if (($owner -in $parts.Keys) -ne ($initial -cne (Get-HarmoniPartsHostHash $next))) {
+        if (($owner -in $parts.Keys -and $owner -ne 'panel') -ne ($initial -cne (Get-HarmoniPartsHostHash $next))) {
             throw "Wrong host identity after changing $($entry.path)."
         }
     }
     foreach ($bad in '../server/main.py','/nginx/nginx.exe','deployment','server/./main.py','tools/../server/main.py',
         'runtime/site-packages/CON.txt','runtime/site-packages/foo:bar','runtime/site-packages//a','server\main.py',
         'runtime/site-packages/bin/tool.exe','runtime/site-packages/module/__pycache__/mod.pyc',
-        'connector/token.txt','services/unknown.exe','operator/preferences.json','site-profile.json','shared/web-fields.css') {
+        'connector/token.txt','services/unknown.exe','operator/preferences.json','site-profile.json','shared/web-fields.css',
+        'shared/theme.json.ps1','shared/theme.css/extra','shared/theme.js') {
         Assert-Rejected { Get-HarmoniFilePart $bad }
     }
     Assert-Rejected { Get-HarmoniPartHashes ($files + $files[0]) }
@@ -70,7 +75,7 @@ try {
     [IO.File]::WriteAllText($manifest, ($release | ConvertTo-Json -Depth 5))
     Assert-Rejected { New-HarmoniComponentPackages $root $output 'v1.2.4' $files }
     $assets = @(New-HarmoniComponentPackages $root $output $version $files)
-    if ($assets.Count -ne 9) { throw 'Missing release assets.' }
+    if ($assets.Count -ne ($parts.Count + 1)) { throw 'Missing release assets.' }
     foreach ($asset in $assets) {
         $hash = (Get-FileHash -LiteralPath $asset).Hash.ToLowerInvariant()
         $expected = "$hash  $([IO.Path]::GetFileName($asset))"

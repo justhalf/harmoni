@@ -5,7 +5,7 @@ $windows = Join-Path $PSScriptRoot '../../deploy/windows'
 $renderer = Join-Path $windows 'nginx/Render-Config.ps1'
 $template = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $windows 'site-profile.example.json')
 $leaf = 'harmoni-tunnel-' + [Guid]::NewGuid().ToString('N')
-$temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+$temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)
 $root = Join-Path $temp $leaf
 $profilePath = Join-Path $root 'fixture.json'
 $configPath = Join-Path $root 'nginx.conf'
@@ -13,9 +13,9 @@ $encoding = [Text.UTF8Encoding]::new($false)
 $roles = @('viewer', 'admin', 'verifier')
 $aliases = @{ viewer = 80; admin = 8080; verifier = 8090 }
 
-function Invoke-Render($Site, [string]$WebRoot, [hashtable]$LegacyArguments = @{}) {
+function Invoke-Render($Site, [string]$WebRoot) {
     [IO.File]::WriteAllText($profilePath, ($Site | ConvertTo-Json -Depth 6), $encoding)
-    & $renderer -InstallRoot $root -RuntimeRoot $root -SiteProfile $profilePath -WebRoot $WebRoot @LegacyArguments
+    & $renderer -InstallRoot $root -RuntimeRoot $root -SiteProfile $profilePath -WebRoot $WebRoot
 }
 
 function Assert-Set([string]$Name, $Actual, $Expected) {
@@ -33,44 +33,40 @@ try {
         [void][IO.Directory]::CreateDirectory($folder)
         [IO.File]::WriteAllText((Join-Path $folder 'index.html'), $role)
     }
-    # Older Control Panels run the new renderer with the previous setting.
-    # Every upgrade path must enable all three localhost destinations.
-    foreach ($options in @(@{}, @{LocalhostPorts=$false}, @{LocalhostPorts=$true})) {
-        if (@(Invoke-Render $site -LegacyArguments $options).Count) { throw 'Unexpected pipeline output.' }
-        $config = [IO.File]::ReadAllText($configPath)
-        $lines = @($config -split '\r?\n' | ForEach-Object { $_.Trim() })
-        $blocks = @([regex]::Matches($config, '(?ms)^    server \{.*?^    \}'))
-        if ($blocks.Count -ne 3 -or $lines -cnotcontains 'map "$server_port:$host" $harmoni_host_ok {' -or
-            $lines -cnotcontains 'default 0;' -or $lines -cnotcontains 'default http;') {
-            throw 'The host or transport mapping is missing its default rule.'
-        }
-        $origins = @()
-        $schemes = @()
-        foreach ($role in $roles) {
-            $spec = $site.hosts.$role
-            $block = @($blocks | Where-Object { $_.Value.Contains("server_name $($spec.hostname) localhost 127.0.0.1;") })
-            if ($block.Count -ne 1 -or -not $block[0].Value.Contains('if ($harmoni_host_ok = 0) { return 421; }') -or
-                -not $block[0].Value.Contains('location ^~ /api/local/ { return 404; }') -or
-                -not $block[0].Value.Contains(('/{0}/dist";' -f $spec.build))) {
-                throw "Wrong role, root or host guard for $role."
-            }
-            $listeners = @("listen 127.0.0.1:$($spec.port);", "listen 127.0.0.1:$($spec.local_port);")
-            $origins += ('"{0}:{1}" 1;' -f $spec.port, $spec.hostname)
-            $origins += ('"{0}:localhost" 1;' -f $spec.local_port)
-            $origins += ('"{0}:127.0.0.1" 1;' -f $spec.local_port)
-            $schemes += "$($spec.port) https;"
-            $aliasPort = $aliases[$role]
-            $listeners += @("listen 127.0.0.1:$aliasPort;", "listen [::1]:$aliasPort;")
-            $origins += ('"{0}:{1}" 1;' -f $aliasPort, $spec.hostname)
-            $schemes += "$aliasPort https;"
-            $actual = @($block[0].Value -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^listen\s' })
-            Assert-Set "$role loopback listeners" $actual $listeners
-        }
-        Assert-Set 'allowed host and port pairs' @($lines -match '^".+" 1;$') $origins
-        Assert-Set 'HTTPS mapping' @($lines -match '^\d+ https;$') $schemes
+    if (@(Invoke-Render $site).Count) { throw 'Unexpected pipeline output.' }
+    $config = [IO.File]::ReadAllText($configPath)
+    $lines = @($config -split '\r?\n' | ForEach-Object { $_.Trim() })
+    $blocks = @([regex]::Matches($config, '(?ms)^    server \{.*?^    \}'))
+    if ($blocks.Count -ne 3 -or $lines -cnotcontains 'map "$server_port:$host" $harmoni_host_ok {' -or
+        $lines -cnotcontains 'default 0;' -or $lines -cnotcontains 'default http;') {
+        throw 'The host or transport mapping is missing its default rule.'
     }
+    $origins = @()
+    $schemes = @()
+    foreach ($role in $roles) {
+        $spec = $site.hosts.$role
+        $block = @($blocks | Where-Object { $_.Value.Contains("server_name $($spec.hostname) localhost 127.0.0.1;") })
+        if ($block.Count -ne 1 -or -not $block[0].Value.Contains('if ($harmoni_host_ok = 0) { return 421; }') -or
+            -not $block[0].Value.Contains('location ^~ /api/local/ { return 404; }') -or
+            -not $block[0].Value.Contains(('/{0}/dist";' -f $spec.build))) {
+            throw "Wrong role, root or host guard for $role."
+        }
+        $listeners = @("listen 127.0.0.1:$($spec.port);", "listen 127.0.0.1:$($spec.local_port);")
+        $origins += ('"{0}:{1}" 1;' -f $spec.port, $spec.hostname)
+        $origins += ('"{0}:localhost" 1;' -f $spec.local_port)
+        $origins += ('"{0}:127.0.0.1" 1;' -f $spec.local_port)
+        $schemes += "$($spec.port) https;"
+        $aliasPort = $aliases[$role]
+        $listeners += @("listen 127.0.0.1:$aliasPort;", "listen [::1]:$aliasPort;")
+        $origins += ('"{0}:{1}" 1;' -f $aliasPort, $spec.hostname)
+        $schemes += "$aliasPort https;"
+        $actual = @($block[0].Value -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^listen\s' })
+        Assert-Set "$role loopback listeners" $actual $listeners
+    }
+    Assert-Set 'allowed host and port pairs' @($lines -match '^".+" 1;$') $origins
+    Assert-Set 'HTTPS mapping' @($lines -match '^\d+ https;$') $schemes
 
-    if ($config.Contains('harmoni_site')) { throw 'A legacy installation should use only its installed files.' }
+    if ($config.Contains('harmoni_site')) { throw 'A build without a web cache should use the packaged files.' }
     $web = (Join-Path $root 'web cache').Replace('\','/')
     Invoke-Render $site -WebRoot $web
     $config = [IO.File]::ReadAllText($configPath)
@@ -111,4 +107,4 @@ try {
         Remove-Item -LiteralPath $created.FullName -Recurse -Force
     }
 }
-Write-Output 'Automatic dual-loopback ports, legacy updates, host guards, web roots, slot priority and conflicting profiles passed.'
+Write-Output 'Automatic dual-loopback ports, host guards, web roots, slot priority and conflicting profiles passed.'

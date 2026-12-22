@@ -21,8 +21,7 @@ function ConvertFrom-SecureString {
 }
 function Read-ProfilePrivateValue([string]$Cipher) { return $protected[$Cipher] }
 function New-PrivateInvitationKey { return 'fixture-invitation' | ConvertFrom-SecureString }
-function Read-BoothAudienceAccess { throw 'Setup tried to read the audience database.' }
-function Invoke-BoothAudiencePassphrase { throw 'Setup tried to change the audience passphrase.' }
+function Invoke-BoothAudiencePassphrase { throw 'Setup tried to use the audience database.' }
 function Start-AudioHelper { throw 'Saving a setup step should not launch a helper.' }
 
 try {
@@ -36,11 +35,18 @@ try {
     }
     & {
         $PrivateSettings = Join-Path $OperatorRoot 'access-first.json'
+        try { Save-BoothAccess '' 'fixture-key' $null; throw 'Accepted a missing first password.' }
+        catch { if ($_.Exception.Message -notlike 'Enter the Admin Dashboard password*') { throw } }
+        if (Test-Path -LiteralPath $PrivateSettings) { throw 'An incomplete first save wrote settings.' }
         Save-BoothAccess 'fixture-admin' 'fixture-key' $null
         $fresh = Read-JsonFile $PrivateSettings
         if (-not (Get-BoothSetup).canStart -or $fresh.recording_checked_at -or $fresh.audience_passphrase) {
             throw 'A fresh access save should keep recordings and audience access separate.'
         }
+        Save-BoothAccess 'replacement' 'fixture-key' $null
+        $replaced = Read-JsonFile $PrivateSettings
+        if ((Read-ProfilePrivateValue $replaced.admin_password) -cne 'replacement' -or
+            $replaced.soniox_key -cne $fresh.soniox_key) { throw 'Replacing the Admin password failed.' }
     }
     $protected.Clear()
     foreach ($code in @('jp','eu','us','in')) {
@@ -92,21 +98,27 @@ try {
         throw 'A failed write check replaced the last good folder.'
     }
 
-    # A restored profile may have an unreadable legacy passphrase and a saved input.
-    $prefs | Add-Member -NotePropertyMembers @{
-        audience_passphrase = 'opaque-legacy'
-        audio_device = @{ name = 'Mixer' }
-        audio_test = @{ state = 'Listening' }
+    # Only data needed by the dialogs crosses the view boundary.
+    Save-BoothAudioInput @{ name = 'Mixer' } @{ state = 'Listening' }
+    $inputChoice = Get-BoothAudioInput
+    if ($inputChoice.audio_device.name -ne 'Mixer' -or $inputChoice.audio_test.state -ne 'Listening' -or
+        $inputChoice.Count -ne 2 -or (Get-BoothRecordingFolder).path -ne $first) {
+        throw 'Saving the mixer changed the recording folder or returned unrelated settings.'
     }
-    Write-JsonFile $PrivateSettings $prefs
     Save-BoothAccess 'fixture-admin' 'fixture-key' '2026-12-11T12:00:00Z'
     $access = Read-JsonFile $PrivateSettings
+    $editor = Get-BoothAccess
+    $fields = $editor | ConvertTo-Json -Depth 4
+    if (-not $editor.hasPassword -or $editor.key -cne 'fixture-key' -or -not $editor.verifiedAt -or
+        $fields.Contains('fixture-admin') -or $fields.Contains($access.admin_password)) {
+        throw 'The settings view must only receive an indication of whether an Admin password is saved.'
+    }
     if (((Get-BoothSetup).rows.check -join ',') -ne 'passed,pending,passed,passed,passed,pending') {
         throw 'Saved folder, audio and key checks should be distinct from the remaining checks.'
     }
     if (-not (Get-BoothSetup).key -or $access.recordings_directory -ne $first -or
-        $access.audience_passphrase -ne 'opaque-legacy' -or $access.audio_device.name -ne 'Mixer') {
-        throw 'Saving access lost the recording selection, legacy access or input.'
+        $access.audience_passphrase -or $access.audio_device.name -ne 'Mixer') {
+        throw 'Access settings must stay separate from recordings, input and audience access.'
     }
     Save-BoothRecordingFolder $second
     $changed = Read-JsonFile $PrivateSettings
@@ -115,7 +127,7 @@ try {
         $changed.soniox_verified_at -cne $access.soniox_verified_at -or $changed.audio_test.state -ne 'Listening') {
         throw 'Changing folders lost a prior credential or check.'
     }
-    Save-BoothAccess 'fixture-admin' 'new-fixture-key' $null
+    Save-BoothAccess '' 'new-fixture-key' $null
     $updated = Read-JsonFile $PrivateSettings
     if ((Get-BoothSetup).rows[2].check -ne 'pending') { throw 'A new key retained a green indicator.' }
     $updated.audio_test.state = 'No signal'
@@ -123,7 +135,7 @@ try {
     if ((Get-BoothSetup).rows[4].check -ne 'failed') { throw 'A failed audio check was not flagged.' }
     if ((Get-BoothSetup).key -or $updated.soniox_key -ceq $access.soniox_key -or
         $updated.admin_password -cne $access.admin_password -or $updated.invitation_key -cne $access.invitation_key -or
-        $updated.signing_secret -cne $access.signing_secret -or $updated.audience_passphrase -ne 'opaque-legacy') {
+        $updated.signing_secret -cne $access.signing_secret -or $updated.audience_passphrase) {
         throw 'Changing the Soniox key retained stale verification or replaced unrelated credentials.'
     }
 } finally {
@@ -200,7 +212,9 @@ function New-BoothDialog {
     $hostDialog = [pscustomobject]@{
         Controls = [Collections.Generic.List[Windows.Forms.Control]]::new()
         points = 0; CancelButton = $null; AcceptButton = $null
+        onDeactivate = $null
     }
+    $hostDialog | Add-Member ScriptMethod Add_Deactivate { param($handler) $this.onDeactivate = $handler }
     $hostDialog | Add-Member ScriptMethod InputFont {
         param($points)
         $this.points = $points
@@ -246,6 +260,32 @@ function New-BoothDialog {
             $marker = $this.Controls | Where-Object AccessibleName -like 'Passed.*verified*'
             $saved = $this.Controls | Where-Object AccessibleName -like 'Passed.*Access saved*'
             if (-not $marker -or -not $saved -or -not $keyBox.UseSystemPasswordChar) { throw 'Saved key state missing.' }
+            $toggle = $this.Controls | Where-Object AccessibleName -eq 'Show password'
+            if (-not $toggle.TabStop -or $toggle.Left -lt $adminBox.Right -or $adminBox.Text -or
+                $adminBox.AccessibleDescription -notlike '*Leave blank to keep the saved password*') {
+                throw 'Expected a keyboard-accessible eye and an empty password field on reopen.'
+            }
+            $toggle.PerformClick()
+            if ($adminBox.Text -or $saved.AccessibleName -notlike 'Passed.*') {
+                throw 'The eye exposed the stored password or marked unchanged access as edited.'
+            }
+            $toggle.PerformClick()
+            $draft = 'My test & #42'
+            $adminBox.Text = $draft
+            $adminBox.Select(3, 4)
+            foreach ($masked in $false, $true, $false) {
+                $toggle.PerformClick()
+                $expected = if ($masked) { 'Show password' } else { 'Hide password' }
+                if ($toggle.AccessibleName -cne $expected -or $adminBox.UseSystemPasswordChar -ne $masked -or
+                    $adminBox.Text -cne $draft -or $adminBox.SelectionStart -ne 3 -or $adminBox.SelectionLength -ne 4 -or
+                    -not $keyBox.UseSystemPasswordChar -or $marker.AccessibleName -notlike 'Passed.*') {
+                    throw 'The eye failed to toggle only the new Admin password or disturbed the selection.'
+                }
+            }
+            & $this.onDeactivate
+            if (-not $adminBox.UseSystemPasswordChar -or $toggle.AccessibleName -cne 'Show password' -or $adminBox.Text -cne $draft) {
+                throw 'Switching away should hide the password without losing edits.'
+            }
             $pickerButton = $this.Controls | Where-Object AccessibleName -eq 'Change Soniox region'
             $menu = $pickerButton.ContextMenuStrip
             if (($menu.Items.Text -join '|') -ne 'Japan|+ Setup region...' -or -not $menu.Items[0].Checked) {
@@ -351,7 +391,7 @@ foreach ($boothScale in @(1, 1.25, 1.5, 2)) {
             }
             $check = $this.Controls['testPublic']
             $result = $this.Controls['testResult']
-            if ($check.Enabled -or $result.Text -notlike '*Start Harmoni*') { throw 'Offline site test must be disabled.' }
+            if ($check.Enabled -or $result.Text -notlike '*Start server*') { throw 'Offline site test must be disabled.' }
             if (-not [Windows.Forms.SystemInformation]::HighContrast) {
                 $expected = if ($appearance -eq 'Day') { '#BCBEC0' } else { '#34393F' }
                 $bitmap = [Drawing.Bitmap]::new($check.Width, $check.Height)

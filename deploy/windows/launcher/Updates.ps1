@@ -16,23 +16,41 @@ function Test-NewerRelease([string]$Current, [string]$Tag) {
     return $true
 }
 
-function Get-HarmoniUpdate($Current, $Release, [string]$HostHash = '', $Base = $null) {
+function Get-HarmoniUpdate($Active, $Release, $Base = $null) {
     if (-not $Release -or $Release.draft -or $Release.prerelease) {
         return @{ state = 'empty'; message = 'No stable Windows release has been published yet.' }
     }
     $tag = [string]$Release.tag_name
-    if (-not (Test-NewerRelease $Current $tag)) {
-        return @{ state = 'current'; version = $tag; message = 'You are up to date.' }
+    $HostHash = $Base.host_hash
+    $current = $Active.version
+    $newer = Test-NewerRelease $current $tag
+    $currentResult = @{ state = 'current'; version = $tag; message = 'You are up to date.' }
+    $recover = Test-WebRecovery $Base $Active $tag
+    $panelCurrent = $Base.panel_version -and -not (Test-NewerRelease $Base.panel_version $tag)
+    if ($Active.incomplete -and -not $recover -and (-not $newer -or $panelCurrent)) {
+        throw 'Website files are missing. A matching or newer release is required.'
     }
+    if ($panelCurrent -and -not $recover) { return $currentResult }
+    # If websites switched first, a restart or declined Windows prompt
+    # must not hide a pending panel update from the same release.
+    if (-not $newer -and -not $recover -and ($tag -cne $current -or -not $Base.parts -or
+        -not (Test-NewerRelease $Base.version $tag))) { return $currentResult }
     # Compare this PC with the target release, including any skipped versions.
     # A compatible website bundle can switch live. Other updates must use
     # one consistent target release, even when the booth skipped a version.
     $webName = "GPBB-Harmoni-Web-$tag-$HostHash.zip"
     $web = $HostHash -cmatch '\A[a-f0-9]{64}\z' -and $Release.assets.name -ccontains $webName
-    if ($Base -and $Base.host_hash -ceq $HostHash) {
-        $plan = Get-HarmoniPartPlan $Base $Release
-        if ($plan) { return $plan }
+    if ($recover -and -not $web) {
+        throw 'The matching website package is unavailable. Check again later.'
     }
+    if (-not $panelCurrent -and $Base) {
+        $plan = Get-HarmoniPartPlan $Base $Release
+        if ($plan -and ($newer -or ($plan.changed.Count -eq 1 -and $plan.changed[0] -ceq 'panel'))) {
+            $plan.active_web_hash = if (-not $Active.incomplete) { $Active.web_hash }
+            return $plan
+        }
+    }
+    if (-not $newer -and -not $recover) { return $currentResult }
     $expected = if ($web) { $webName } else { "GPBB-Harmoni-Setup-$tag-win-x64.exe" }
     $kind = if ($web) { 'web' } else { 'host' }
     $limit = if ($web) { 64MB } else { 1GB }
@@ -61,8 +79,8 @@ function Get-HarmoniLatestRelease {
     return $releaseData
 }
 
-function Request-HarmoniUpdate([string]$Current, [string]$HostHash = '', $Base = $null) {
-    Get-HarmoniUpdate $Current (Get-HarmoniLatestRelease) $HostHash $Base
+function Request-HarmoniUpdate($Active, $Base = $null) {
+    Get-HarmoniUpdate $Active (Get-HarmoniLatestRelease) $Base
 }
 
 function Assert-HarmoniDownload($Update, [IO.Stream]$Stream) {
@@ -147,13 +165,27 @@ function Start-UpdateTask([switch]$Download) {
             try {
                 . $path
                 if ($mode -eq 'check') {
+                    if ($base.host_hash -and -not [IO.Directory]::Exists($webRoot)) {
+                        throw 'Repair Harmoni to restore its website folder, then check for updates again.'
+                    }
                     $active = Get-ActiveWebRelease $base $webRoot
-                    $fingerprint = if ($webRoot) { $base.host_hash } else { '' }
-                    return Request-HarmoniUpdate $active.version $fingerprint $base
+                    return Request-HarmoniUpdate $active $base
                 }
                 if ($available.kind -eq 'parts') {
                     $batch = Save-HarmoniParts $available $progress $dataRoot
-                    return @{ file = $batch; size = $progress.total }
+                    $result = @{ file = $batch; size = $progress.total }
+                    if ($progress.viewWeb) {
+                        $asset = ($available.files | Where-Object part -eq 'web').Clone()
+                        $asset.kind = 'web'
+                        $asset.version = $available.version
+                        $asset.host_hash = $available.host_hash
+                        $asset.web_hash = $progress.viewWeb.web_hash
+                        $asset.revision = $progress.viewWeb.revision
+                        $file = Join-Path $batch $asset.filename
+                        $result.sites = Install-WebUpdate $asset $file $base $webRoot $programRoot $progress
+                        $progress.panelOnly = $true
+                    }
+                    return $result
                 }
                 $file = Save-HarmoniUpdate $available $progress
                 if ($available.kind -ne 'web') { return @{ file = $file } }
@@ -189,9 +221,12 @@ function Receive-UpdateTask {
         if (-not $result -or $updates.worker.HadErrors) { throw 'Update check interrupted.' }
         if ($result.error) { $updates.error = $result.error }
         elseif ($updates.mode -eq 'check') {
-            $updates.info = $result
+            # The same release may need a different download if the active
+            # websites changed. Revalidate the batch against the new plan.
             if ($updates.downloadHash -ine $result.hash -or $result.state -ne 'available' -or
+                $updates.info.active_web_hash -cne $result.active_web_hash -or
                 ($updates.file -and -not (Test-Path -LiteralPath $updates.file))) { $updates.file = $null }
+            $updates.info = $result
             if ($updates.file -and $result.kind -eq 'parts') {
                 foreach ($asset in $result.files) {
                     if ($asset.part -eq 'web' -and $updates.downloadSize -lt $result.size) { continue }
@@ -199,6 +234,7 @@ function Receive-UpdateTask {
                     if (-not $local.Exists -or $local.Length -ne $asset.size) { $updates.file = $null; break }
                 }
             }
+            if (-not $updates.file) { $updates.panelOnly = $false }
             $updates.checked = Get-Date -Format 'dd MMM yyyy HH:mm'
             $download = $result.state -eq 'available' -and -not $updates.file
             Update-ReleaseBadge
@@ -207,33 +243,46 @@ function Receive-UpdateTask {
             $updates.info = @{ state = 'current'; message = "Websites updated to $($result.web.version). Open tabs can refresh when ready." }
             Update-ReleaseBadge
         } else {
+            if ($result.sites) {
+                $updates.web = $result.sites
+                $updates.info.active_web_hash = $result.sites.web_hash
+            }
             $updates.file = $result.file
             $updates.downloadSize = if ($result.size) { $result.size } else { $updates.info.size }
             $updates.downloadHash = $updates.info.hash
+            # Keep this decision with the verified download across rechecks.
+            # A partially downloaded batch never reaches this branch.
+            $updates.panelOnly = $updates.progress.panelOnly -is [bool] -and $updates.progress.panelOnly
         }
     } catch { $updates.error = 'The update check was interrupted. Please try again.' }
     finally { $updates.worker.Dispose(); $updates.worker = $null }
     if ($download) { Start-UpdateTask -Download }
 }
 
+function Test-PanelOnlyUpdate {
+    return $updates.panelOnly -and $updates.file -and $updates.info.state -eq 'available' -and
+        $updates.info.kind -eq 'parts' -and $updates.info.changed.Count -eq 1 -and $updates.info.changed[0] -ceq 'panel' -and
+        $updates.downloadHash -and $updates.downloadHash -ceq $updates.info.hash
+}
+
 function Test-UpdateIdle {
-    return $ui.status.phase -in @('stopped','complete') -and -not (Get-PanelAction) -and -not $ui.status.pending_command -and
-        -not ($ui.status.checking_command_id -is [string] -and $ui.status.checking_command_id)
+    if ((Get-PanelAction) -or $ui.status.pending_command -or
+        ($ui.status.checking_command_id -is [string] -and $ui.status.checking_command_id)) { return $false }
+    if ($ui.status.phase -in 'stopped','complete') { return $true }
+    # Closing the panel is safe during a service. Wait for startup, shutdown
+    # and unconfirmed controller requests to settle before handing off.
+    return (Test-PanelOnlyUpdate) -and $ui.status.phase -eq 'running' -and $ui.status.fresh -and
+        $ui.status.snapshot.state -in 'standby','live','ended'
 }
 
 function Get-UpdatePartLabel([string]$Key) {
     $names = @{ server = 'Server code'; config = 'Site configuration'; packages = 'Python packages'
         python = 'Python runtime'; nginx = 'nginx'; cloudflared = 'cloudflared'; ffmpeg = 'FFmpeg'
-        windows = 'Windows application'; web = 'Websites'; release = 'Release information' }
+        windows = 'Windows application'; panel = 'Control Panel'; web = 'Websites'; release = 'Release information' }
     return $names[$Key]
 }
 
-function Format-UpdateSize([long]$Bytes) {
-    if ($Bytes -lt 1MB) { return ('{0:N0} KB' -f [Math]::Ceiling($Bytes / 1KB)) }
-    return ('{0:N1} MB' -f ($Bytes / 1MB))
-}
-
-function Start-HarmoniPartSetup($Plan, [string]$Folder) {
+function Start-HarmoniPartSetup($Plan, [string]$Folder, [switch]$PanelOnly) {
     $id = [IO.Path]::GetFileName($Folder)
     if ($id -cnotmatch '\A[a-f0-9]{32}\z' -or $Plan.hash -cnotmatch '\A[a-f0-9]{64}\z' -or $id -cne $Plan.hash.Substring(0,32) -or
         $Folder -ine (Join-Path $MachineRoot "operator/Updates/$id") -or -not [IO.Directory]::Exists($Folder)) {
@@ -243,108 +292,36 @@ function Start-HarmoniPartSetup($Plan, [string]$Folder) {
     # response. Neither command lines nor AV-writable files supply a URL.
     $installer = Join-Path $InstallRoot 'deploy/windows/installer/Install-Harmoni.ps1'
     $arguments = '-NoProfile -STA -ExecutionPolicy RemoteSigned -File "{0}" -InstallAction Update -UpdateId {1} -UpdateHash {2} -PanelPid {3}' -f $installer, $id, $Plan.hash, $PID
+    if ($PanelOnly) { $arguments += ' -PanelOnly' }
     Start-Process -FilePath $PowerShellPath -ArgumentList $arguments -WorkingDirectory $InstallRoot -WindowStyle Hidden -ErrorAction Stop
 }
 
-function Show-Updates {
-    $dialog = New-BoothDialog 'Harmoni updates' 457
-    $refresh = [Windows.Forms.Timer]::new()
-    try {
-        $versionLabel = [Windows.Forms.Label]::new()
-        $versionLabel.Font = $dialog.Typeface('Segoe UI Semibold', 14)
-        Set-BoothBounds $versionLabel 22 18 562 36
-        $dialog.Controls.Add($versionLabel)
-        $source = [Windows.Forms.LinkLabel]::new()
-        $source.Text = 'View releases on GitHub'
-        $source.Add_LinkClicked({ Start-Process 'https://github.com/justhalf/harmoni/releases' })
-        Set-BoothBounds $source 22 58 562 29
-        $dialog.Controls.Add($source)
-        $status = [Windows.Forms.Label]::new()
-        Set-BoothBounds $status 22 102 560 67
-        $dialog.Controls.Add($status)
-        $bar = [Windows.Forms.ProgressBar]::new()
-        Set-BoothBounds $bar 22 175 558 10
-        $dialog.Controls.Add($bar)
-        $hint = [Windows.Forms.Label]::new()
-        Set-BoothBounds $hint 22 199 558 97
-        $dialog.Controls.Add($hint)
-        $primaryUpdate = Add-SetupButton $dialog 'Check now' 22 305 243
-        $again = Add-SetupButton $dialog 'Check again' 277 305 150
-        $close = Add-SetupButton $dialog 'Close' 439 305 143
-        $close.DialogResult = 'Cancel'
-        $dialog.CancelButton = $close
-        $stamp = [Windows.Forms.Label]::new()
-        Set-BoothBounds $stamp 22 362 555 34
-        $dialog.Controls.Add($stamp)
-        $draw = {
-            $available = $updates.info.state -eq 'available'
-            $web = $available -and $updates.info.kind -eq 'web'
-            $parts = $available -and $updates.info.kind -eq 'parts'
-            $versionLabel.Text = "Host  $($release.version)      Websites  $($updates.web.version)"
-            $idle = Test-UpdateIdle
-            $busy = [bool]$updates.worker
-            $downloading = $busy -and $updates.mode -eq 'download'
-            $bar.Visible = $downloading
-            $bar.Value = $updates.progress.percent
-            $again.Visible = $available
-            $again.Enabled = -not $busy
-            $primaryUpdate.Enabled = -not $busy -and (-not $updates.file -or $idle)
-            $primaryUpdate.Text = if ($downloading) { 'Downloading...' } elseif ($updates.file) { 'Close panel and install' } elseif ($available) { 'Retry download' } else { 'Check now' }
-            if ($downloading -and $web) { Set-BoothCheck $status checking "Updating websites to $($updates.info.version)... $($bar.Value)%" }
-            elseif ($downloading -and $parts -and $updates.progress.item) { Set-BoothCheck $status checking "Downloading $(Get-UpdatePartLabel $updates.progress.item)... $($bar.Value)%" }
-            elseif ($downloading) { Set-BoothCheck $status checking "Downloading Harmoni $($updates.info.version)... $($bar.Value)%" }
-            elseif ($busy) { Set-BoothCheck $status checking 'Checking GitHub for a newer release...' }
-            elseif ($updates.error) { Set-BoothCheck $status failed $updates.error }
-            elseif ($updates.file) { Set-BoothCheck $status passed "Harmoni $($updates.info.version) is ready to install. Verified $(Format-UpdateSize $updates.downloadSize)." }
-            elseif ($available) { Set-BoothCheck $status pending "Harmoni $($updates.info.version) is available. Download size is $(Format-UpdateSize $updates.info.size)." }
-            elseif ($updates.info.state -eq 'current') { Set-BoothCheck $status passed $updates.info.message }
-            else { Set-BoothCheck $status pending $updates.info.message }
-            $hint.Text = if ($web) { 'Website updates keep hosting and recording running. Open tabs stay connected and can refresh when ready.' }
-                elseif ($updates.file -and -not $idle) { 'Ready to install. Finish the session, wait for recordings to save and stop Harmoni. Then return here to install.' }
-                elseif ($parts -and $updates.file) { 'Setup will update the changed components together and keep your booth settings. Windows will ask for approval.' }
-                elseif ($parts) { 'Updates download automatically. You can keep hosting until you are ready to install.' }
-                elseif ($updates.file) { 'The setup wizard will open. Keep your current installation folder and follow the prompts. Your recordings and settings stay in place.' }
-                elseif ($available) { 'The installer downloads automatically. Stop Harmoni before installing.' }
-                else { 'Updates download automatically. Website updates apply immediately. Other updates wait for you to stop Harmoni and choose Install.' }
-            $stamp.Text = if ($updates.checked) { "Last successful check   $($updates.checked)" } else { '' }
+function Invoke-UpdateAction {
+    if ($updates.worker) { return }
+    if ($updates.info.state -ne 'available') { Start-UpdateTask }
+    elseif (-not $updates.file) { Start-UpdateTask -Download }
+    elseif (-not (Test-UpdateIdle)) { return }
+    elseif ($updates.info.kind -eq 'parts') {
+        try {
+            Start-HarmoniPartSetup $updates.info $updates.file -PanelOnly:(Test-PanelOnlyUpdate)
+            return $true
+        } catch {
+            $updates.error = 'Unable to start the component update. Download it again or run the full installer.'
+            $updates.file = $null
         }
-        $again.Add_Click({ Start-UpdateTask; & $draw })
-        $primaryUpdate.Add_Click({
-            if ($updates.worker) { return }
-            if ($updates.info.state -ne 'available') { Start-UpdateTask }
-            elseif (-not $updates.file) { Start-UpdateTask -Download }
-            elseif (-not (Test-UpdateIdle)) { return }
-            elseif ($updates.info.kind -eq 'parts') {
-                try {
-                    Start-HarmoniPartSetup $updates.info $updates.file
-                    $dialog.DialogResult = 'OK'
-                    return
-                } catch {
-                    $updates.error = 'Unable to start the component update. Download it again or run the full installer.'
-                    $updates.file = $null
-                }
-            }
-            else {
-                try {
-                    $stream = [IO.File]::Open($updates.file, 'Open','Read','Read')
-                    try {
-                        Assert-HarmoniDownload $updates.info $stream
-                        Start-Process -FilePath $updates.file -WorkingDirectory (Split-Path -Parent $updates.file) -ErrorAction Stop
-                    } finally { $stream.Dispose() }
-                    $dialog.DialogResult = 'OK'
-                    return
-                } catch {
-                    $updates.error = 'Unable to verify or open the downloaded file. Download the update again.'
-                    $updates.file = $null
-                }
-            }
-            & $draw
-        })
-        if (-not $updates.info -and -not $updates.worker) { Start-UpdateTask }
-        & $draw
-        $refresh.Interval = 350
-        $refresh.Add_Tick($draw)
-        $refresh.Start()
-        if ($dialog.ShowDialog($form) -eq 'OK') { $form.Close() }
-    } finally { $refresh.Dispose(); $dialog.Dispose() }
+    }
+    else {
+        try {
+            $stream = [IO.File]::Open($updates.file, 'Open','Read','Read')
+            try {
+                Assert-HarmoniDownload $updates.info $stream
+                Start-Process -FilePath $updates.file -WorkingDirectory (Split-Path -Parent $updates.file) -ErrorAction Stop
+            } finally { $stream.Dispose() }
+            return $true
+        } catch {
+            $updates.error = 'Unable to verify or open the downloaded file. Download the update again.'
+            $updates.file = $null
+        }
+    }
+    return $false
 }

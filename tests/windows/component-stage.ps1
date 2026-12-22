@@ -24,7 +24,7 @@ function New-TestPackage([int]$Number, [int]$WebNumber = $Number) {
     $revision = [string]$Number * 40
     foreach ($name in 'runtime/python.exe','runtime/site-packages/library/__init__.py','wheel-manifest.json',
         'nginx/nginx.exe','tools/cloudflared.exe','tools/ffmpeg.exe','Install Harmoni.cmd',
-        'deploy/windows/package/components.json') {
+        'deploy/windows/package/components.json','deploy/windows/launcher/ControlPanel.ps1') {
         Write-TestFile "$tree/$name" "unchanged $name"
     }
     if ($Number -eq 1) { Write-TestFile "$tree/server/obsolete.py" 'removed' }

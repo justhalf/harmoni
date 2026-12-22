@@ -1,6 +1,5 @@
 """Audience access through booth starts, reader re-entry and the native settings helper."""
 
-import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -22,7 +21,7 @@ def test_new_booth_uses_one_private_default_across_concurrent_starts(tmp_path):
         a, b = pool.map(lambda store: store.booth_passphrase(), stores)
     assert a == b and len(a) >= 8
     assert ServiceStore(tmp_path / "spare.sqlite3").booth_passphrase() != a
-    assert ServiceStore(path).booth_passphrase("stale launcher seed") == a
+    assert ServiceStore(path).booth_passphrase("different initial value") == a
     if os.name != "nt":
         assert path.stat().st_mode & 0o077 == 0
 
@@ -52,23 +51,24 @@ def test_rotation_and_revocation_are_atomic_across_booth_restarts(tmp_path):
     assert next_run.resolve_reader(next_run.issue_reader(token, passphrase="next week"))["phase"] == "waiting"
 
 
-def native_settings(path, action, value):
+def native_settings(path: Path, action: str, value: str | None = None) -> dict[str, str]:
     root = Path(__file__).resolve().parents[2]
     helper = root / "deploy/windows/launcher/audio_setup.py"
     env = {**os.environ, "HARMONI_DATA_DIR": str(path), "PYTHONPATH": str(root / "server")}
     result = subprocess.run(
         [sys.executable, str(helper), action], check=True, env=env,
-        input=json.dumps({"value": base64.b64encode(value.encode()).decode()}),
-        capture_output=True, text=True, timeout=10,
+        input=json.dumps({"value": value}, ensure_ascii=False) if value is not None else "",
+        capture_output=True, encoding="utf-8", timeout=10,
     )
     return json.loads(result.stdout)
 
 
 def test_windows_settings_helper_and_dashboard_share_a_single_value(tmp_path):
-    assert native_settings(tmp_path, "get-passphrase", "previous installer")["passphrase"] == "previous installer"
+    first = native_settings(tmp_path, "get-passphrase")
     store = ServiceStore(tmp_path / "harmoni.sqlite3")
+    assert first == {"state": "ready", "passphrase": store.booth_passphrase()}
     store.set_booth_passphrase("dari dasbor")
-    assert native_settings(tmp_path, "get-passphrase", "previous installer")["passphrase"] == "dari dasbor"
+    assert native_settings(tmp_path, "get-passphrase")["passphrase"] == "dari dasbor"
     assert native_settings(tmp_path, "set-passphrase", "Sukacita é")["passphrase"] == "Sukacita é"
     assert store.booth_passphrase() == "Sukacita é"
     if os.name == "nt":
@@ -89,8 +89,8 @@ def test_restored_unreadable_passphrase_requires_explicit_replacement(tmp_path):
         db.execute("UPDATE booth_audience_access SET passphrase=?", (b"\xff\xfe",))
 
     with pytest.raises(AudiencePassphraseUnreadable):
-        store.booth_passphrase("old launcher seed")
-    assert native_settings(tmp_path, "get-passphrase", "old launcher seed") == {"state": "unreadable"}
+        store.booth_passphrase()
+    assert native_settings(tmp_path, "get-passphrase") == {"state": "unreadable"}
     assert native_settings(tmp_path, "set-passphrase", "accidental change") == {"state": "unreadable"}
     assert native_settings(tmp_path, "replace-unreadable-passphrase", "new booth") == {
         "state": "ready", "passphrase": "new booth",

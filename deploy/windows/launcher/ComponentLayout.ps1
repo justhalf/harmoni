@@ -1,7 +1,7 @@
 # Shared by the release builder and the installed updater. Each program file
 # has one owner. Machine settings, service state and credentials have none.
 function Get-HarmoniPartNames {
-    'server', 'config', 'packages', 'python', 'nginx', 'cloudflared', 'ffmpeg', 'windows'
+    'server', 'config', 'packages', 'python', 'nginx', 'cloudflared', 'ffmpeg', 'windows', 'panel'
 }
 
 function Get-HarmoniFilePart([string]$Path) {
@@ -13,6 +13,9 @@ function Get-HarmoniFilePart([string]$Path) {
     }
     # More specific rules must also match Windows case variants. For example,
     # changing the case of components.json must not move it into Windows.
+    # The panel and offline Help share the palette. Website builds bundle
+    # their own styles. Keep installer artwork and service code in the host.
+    if (Test-HarmoniPanelFile $Path) { return 'panel' }
     switch -Regex ($Path) {
         '^(release\.json|checksums\.json|deploy/windows/package/components\.json)$' { return 'metadata' }
         '^(admin|client|verifier)/dist/.+$' { return 'web' }
@@ -26,9 +29,15 @@ function Get-HarmoniFilePart([string]$Path) {
         '^(tools/cloudflared\.exe|licenses/cloudflared-LICENSE\.txt)$' { return 'cloudflared' }
         '^(tools/ff(mpeg|probe)\.exe|licenses/FFmpeg-LICENSE\.txt)$' { return 'ffmpeg' }
         '^(tools/WinSW\.exe|licenses/((winsw|Harmoni)-LICENSE\.txt|THIRD-PARTY\.md)|Install Harmoni\.cmd)$' { return 'windows' }
-        '^(deploy/windows/(installer|launcher|package)/[^/]+|audio_samples/.+|help/.+|shared/(theme\.(css|json)|brand/.+))$' { return 'windows' }
+        '^(deploy/windows/(installer|launcher|package)/[^/]+|audio_samples/.+|help/.+|shared/brand/.+)$' { return 'windows' }
         default { throw "No Harmoni component owns $Path." }
     }
+}
+
+function Test-HarmoniPanelFile([string]$Path) {
+    return $Path -match '\Adeploy/windows/launcher/((ControlPanel|PanelLayout|Settings|UpdateView)\.ps1|DisplayForm\.cs)\z' -or
+        $Path -match '\Ashared/theme\.(css|json)\z' -or
+        $Path -match '\Ahelp/([a-z0-9_-]+\.html|images/[a-z0-9_-]+\.(png|jpg|svg|webp))\z'
 }
 
 function Get-HarmoniManifestHash([string[]]$Lines) {
@@ -61,7 +70,9 @@ function Get-HarmoniPartsHostHash($Parts) {
         if ($keys -cnotcontains $name -or $Parts.$name -isnot [string] -or $Parts.$name -cnotmatch '\A[a-f0-9]{64}\z') {
             throw "Invalid fingerprint for $name."
         }
-        "$name $($Parts.$name)"
+        # A new view never changes the server's website compatibility.
+        # Its fingerprint is checked separately on every build and install.
+        if ($name -cne 'panel') { "$name $($Parts.$name)" }
     }
     return Get-HarmoniManifestHash $lines
 }

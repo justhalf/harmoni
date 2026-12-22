@@ -36,12 +36,13 @@ function Read-HarmoniCacheJson($Entry, [int]$Limit) {
     finally { $reader.Dispose() }
 }
 
-function Copy-HarmoniCachedParts($State, [string]$Cache, $Base, $Changed, [bool]$ReuseWeb) {
+function Copy-HarmoniCachedParts($State, [string]$Cache, $Base, $Changed, [bool]$ReuseWeb, [switch]$PanelOnly) {
     $zip = [IO.Compression.ZipFile]::OpenRead($Cache)
     try {
         $cached = Read-HarmoniCacheJson $zip.GetEntry('release.json') 1MB
         if ($cached.version -cne $Base.version -or $cached.revision -cne $Base.revision -or
             ($ReuseWeb -and $cached.web_hash -cne $Base.web_hash) -or
+            $cached.parts.panel -cne $Base.parts.panel -or
             $cached.host_hash -cne $Base.host_hash -or (Get-HarmoniPartsHostHash $cached.parts) -cne $Base.host_hash) {
             throw 'The saved repair package belongs to a different Harmoni release.'
         }
@@ -66,6 +67,14 @@ function Copy-HarmoniCachedParts($State, [string]$Cache, $Base, $Changed, [bool]
                 throw 'The repair package does not match its inventory.'
             }
             [void]$entries.Remove($name)
+            if ($PanelOnly) {
+                # The verified archive stays compressed during a live service.
+                # Keep its controller, launcher EXE and bundled websites intact.
+                if ($name -cne 'release.json' -and -not (Test-HarmoniPanelFile $name)) {
+                    $State.files.Add($file)
+                }
+                continue
+            }
             # Replace changed groups as a whole. This drops obsolete files too.
             if ($part -eq 'metadata' -or $part -in $Changed) { continue }
             if ($part -eq 'web' -and (-not $ReuseWeb -or $name -like '*/dist/harmoni-build.json')) { continue }
@@ -78,7 +87,7 @@ function Copy-HarmoniCachedParts($State, [string]$Cache, $Base, $Changed, [bool]
     } finally { $zip.Dispose() }
 }
 
-function New-HarmoniComponentStage($Plan, [string]$Downloads, [string]$Cache, [string]$Stage, $Base) {
+function New-HarmoniComponentStage($Plan, [string]$Downloads, [string]$Cache, [string]$Stage, $Base, [switch]$PanelOnly) {
     $ErrorActionPreference = 'Stop'
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
     $directory = [IO.DirectoryInfo]::new($Stage)
@@ -112,7 +121,7 @@ function New-HarmoniComponentStage($Plan, [string]$Downloads, [string]$Cache, [s
                 throw 'Unexpected component in the update plan.'
             }
             $seen[$part] = $true
-            if ($part -ceq 'web' -and $reuseWeb) { continue }
+            if ($part -ceq 'web' -and ($reuseWeb -or $PanelOnly)) { continue }
             $path = [IO.Path]::Combine($Downloads, $asset.filename)
             if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) {
                 throw 'Unexpected link in a component download.'
@@ -128,7 +137,11 @@ function New-HarmoniComponentStage($Plan, [string]$Downloads, [string]$Cache, [s
                     Add-HarmoniStageFile $state 'release.json' $source $source.Length
                     $release = [IO.File]::ReadAllText([IO.Path]::Combine($state.package, 'release.json'), $utf8) | ConvertFrom-Json
                     Assert-HarmoniPartRelease $Plan $release
-                    $reuseWeb = Test-HarmoniWebReuse $Plan $release
+                    if ($PanelOnly) {
+                        if (-not (Test-HarmoniPanelUpdate $Plan $release)) {
+                            throw 'This update is no longer limited to the Control Panel. Check for updates again.'
+                        }
+                    } else { $reuseWeb = Test-HarmoniWebReuse $Plan $release }
                 } elseif ($part -ceq 'web') {
                     $web = Read-WebArchive $source $Plan.version
                 } else {
@@ -147,8 +160,38 @@ function New-HarmoniComponentStage($Plan, [string]$Downloads, [string]$Cache, [s
                 }
             } finally { $source.Dispose() }
         }
-        if ($seen.Count -ne $expected.Count -or -not $release -or (-not $reuseWeb -and $web.revision -cne $release.revision)) {
+        if ($seen.Count -ne $expected.Count -or -not $release -or (-not $PanelOnly -and -not $reuseWeb -and $web.revision -cne $release.revision)) {
             throw 'The downloaded components and websites do not match the target release.'
+        }
+        if ($PanelOnly) {
+            # Recompute the full target fingerprint using ONLY the approved
+            # panel files and the original protected cache for everything else.
+            # A mislabeled controller or installer change cannot pass this test.
+            $previous = @(Copy-HarmoniCachedParts $state $Cache $Base $Plan.changed $true -PanelOnly)
+            $files = $state.files.ToArray()
+            $parts = Get-HarmoniPartHashes $files
+            if ((Get-HarmoniPartsHostHash $parts) -cne $release.host_hash -or $parts.panel -cne $release.parts.panel) {
+                throw 'The update also changes files outside the Control Panel. Stop Harmoni before installing.'
+            }
+            foreach ($name in 'deploy/windows/launcher/ControlPanel.ps1','deploy/windows/launcher/PanelLayout.ps1',
+                'deploy/windows/launcher/Settings.ps1','deploy/windows/launcher/DisplayForm.cs',
+                'deploy/windows/launcher/UpdateView.ps1','shared/theme.json','shared/theme.css') {
+                if (-not $state.names.Contains($name)) { throw "Missing panel file $name." }
+            }
+            # Retain the version and revision used for nginx and its active
+            # sites. Only the panel identity advances.
+            $installed = $Base | ConvertTo-Json -Depth 12 | ConvertFrom-Json
+            $installed | Add-Member -Force -NotePropertyMembers @{
+                panel_version = $release.version; panel_revision = $release.revision
+                panel_web_hash = $release.web_hash
+            }
+            $installed.parts.panel = $release.parts.panel
+            $manifest = Join-Path $state.package 'release.json'
+            [IO.File]::WriteAllText($manifest, ($installed | ConvertTo-Json -Depth 12), $utf8)
+            ($files | Where-Object path -ceq 'release.json').sha256 = (Get-FileHash -LiteralPath $manifest).Hash.ToLowerInvariant()
+            $index = @{ algorithm = 'SHA256'; files = $files } | ConvertTo-Json -Depth 12
+            [IO.File]::WriteAllText((Join-Path $state.package 'checksums.json'), $index, $utf8)
+            return @{ package = $state.package; release = $installed; files = $files; previous = $previous }
         }
         if ($reuseWeb) {
             # Refresh just the version records. Page and asset bytes come only
@@ -173,7 +216,7 @@ function New-HarmoniComponentStage($Plan, [string]$Downloads, [string]$Cache, [s
         $previous = @(Copy-HarmoniCachedParts $state $Cache $Base $Plan.changed $reuseWeb)
         $files = $state.files.ToArray()
         $parts = Get-HarmoniPartHashes $files
-        if ((Get-HarmoniPartsHostHash $parts) -cne $release.host_hash -or
+        if ((Get-HarmoniPartsHostHash $parts) -cne $release.host_hash -or $parts.panel -cne $release.parts.panel -or
             ($release.web_hash -and (Get-HarmoniWebHash $files) -cne $release.web_hash)) {
             throw 'The combined update does not match the release fingerprints.'
         }

@@ -317,7 +317,7 @@ internal static class SetupLauncher
                     heading.Text = action + " GPBB Harmoni";
                     body.Text = removing
                         ? "Setup will remove the Harmoni programs and dedicated services from this PC.\r\n\r\nRecordings and preferences will be kept."
-                        : "Set up the live translation tools for this Windows account.\r\n\r\nIf Harmoni is running, stop it and close the Control Panel before continuing. Setup keeps your recordings and preferences.";
+                        : "Set up Harmoni for this Windows account.\r\n\r\nIf Harmoni is running, shut it down and close the Control Panel first. Setup keeps your recordings and preferences.";
                     break;
                 case Page.Options:
                     step.Text = "Setup options";
@@ -354,9 +354,11 @@ internal static class SetupLauncher
                     break;
                 case Page.Complete:
                     step.Text = "Complete";
-                    heading.Text = removing ? "GPBB Harmoni was removed" : "GPBB Harmoni is ready";
+                    heading.Text = removing ? "GPBB Harmoni was removed"
+                        : action == "Repair" ? "Repair complete" : "Installation complete";
                     body.Text = removing ? "Your recordings and preferences were kept."
-                        : "Open the Control Panel to finish setting up your booth. You can also open it later from the Start menu.";
+                        : action == "Repair" ? "Open the Control Panel to check your booth."
+                        : "Continue booth setup in the Control Panel.";
                     next.Text = "&Finish";
                     break;
             }

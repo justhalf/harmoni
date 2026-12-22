@@ -9,9 +9,10 @@ function New-HarmoniComponentPackages([string]$Package, [string]$OutputPath, [st
     $ErrorActionPreference = 'Stop'
     $manifest = Join-Path $Package 'release.json'
     $release = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
+    $actual = Get-HarmoniPartHashes $Files
     if ($Version -cnotmatch '\A[A-Za-z0-9._-]{1,48}\z' -or $release.version -cne $Version -or
         (Get-HarmoniPartsHostHash $release.parts) -cne $release.host_hash -or
-        (Get-HarmoniPartsHostHash (Get-HarmoniPartHashes $Files)) -cne $release.host_hash) {
+        (Get-HarmoniPartsHostHash $actual) -cne $release.host_hash -or $actual.panel -cne $release.parts.panel) {
         throw 'The component manifest does not match the Windows release.'
     }
     $groups = [ordered]@{}

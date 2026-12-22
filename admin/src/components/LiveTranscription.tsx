@@ -1,4 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { browserStorage } from '../browserStorage';
 import { generateSrt, readCaptionBatch, selectSrtSpans } from './captionStream';
 import type { CaptionSpan, CaptionToken } from './captionStream';
 import useTranscriptScroll from './useTranscriptScroll';
@@ -70,7 +71,7 @@ const fontClasses: Record<FontSize, string> = { small: 'text-sm', regular: 'text
 const createId = () => Math.random().toString(36).slice(2);
 
 function savedFontSize(): FontSize {
-    const saved = localStorage.getItem('adminFontSize');
+    const saved = browserStorage.getItem('adminFontSize');
     return saved === 'large' || saved === 'small' ? saved : 'regular';
 }
 
@@ -325,7 +326,7 @@ export default function LiveTranscription({
 
     const clearPreview = () => {
         if (!window.confirm('Clear the caption preview on this device?')) return;
-        if (!isRehearsal) localStorage.removeItem(STORAGE_KEY);
+        if (!isRehearsal) browserStorage.removeItem(STORAGE_KEY);
         refreshSnapshot.current = true;
         setCacheCleared(true);
         setSpans([]);
@@ -359,7 +360,7 @@ export default function LiveTranscription({
                             {(['small', 'regular', 'large'] as const).map(size => <button key={size} type="button" aria-pressed={fontSize === size}
                                 className={`${FOCUS} min-h-11 rounded-lg border border-harmoni-border px-1 py-2 text-sm font-semibold capitalize hover:bg-harmoni-inset aria-pressed:bg-harmoni-primary aria-pressed:font-bold aria-pressed:text-harmoni-on-primary aria-pressed:hover:bg-harmoni-primary forced-colors:aria-pressed:border-[Highlight] forced-colors:aria-pressed:underline`} onClick={() => {
                                 setFontSize(size);
-                                localStorage.setItem('adminFontSize', size);
+                                browserStorage.setItem('adminFontSize', size);
                             }}>{size}</button>)}
                         </div>
                         {onAppearanceChange && <label className="grid gap-1 text-sm font-bold">Appearance<select value={appearance} className={FIELD} onChange={event => onAppearanceChange(event.target.value as Appearance)}>

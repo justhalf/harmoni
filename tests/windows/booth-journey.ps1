@@ -16,7 +16,6 @@ $site = @{ workflow = 'KU' }
 $theme = Get-Content -Raw (Join-Path $PSScriptRoot '../../shared/theme.json') | ConvertFrom-Json
 $appearance = 'Day'
 $iconPath = Join-Path $PSScriptRoot 'fixture-missing-icon.ico'
-$StartHosting = $true
 
 # Load only the production control initialization and functions needed by
 # this fixture. Exclude startup, controller creation, UI loop and updates.
@@ -31,11 +30,11 @@ $required = @(
     'Get-PanelAction','Start-NextRequest','Invoke-Controller','Complete-PanelRequest','Resolve-PanelReceipt',
     'Get-CommandPayload','Get-ProgressText','Get-RouteTime','Get-SiteVerdict','Get-RecordingResult','New-SupportReport',
     'Get-Palette','Format-PanelStatus','Set-StopButtonStyle','Get-RouteDisplay','Measure-PanelText',
-    'Set-PanelLabel','Set-PanelSummary','Set-Timeline','Update-PanelLayout','Show-Status','Show-HostProgress',
-    'Get-StepDelay','Get-TransitionRows','Invoke-ProgressRetry','Set-ProgressNotice','Get-HostTransition',
+    'Set-PanelSummary','Set-Timeline','Update-PanelLayout','Show-Status','Show-HostProgress',
+    'Get-StepDelay','Get-TransitionRows','Invoke-ProgressRetry','Get-HostTransition',
     'Write-ControllerStep'
 )
-foreach ($scriptName in 'ControlPanel','Controller') {
+foreach ($scriptName in 'ControlPanel','PanelCommands','Controller') {
     $errors = $null
     $ast = [Management.Automation.Language.Parser]::ParseFile("$launcher/$scriptName.ps1", [ref]$null, [ref]$errors)
     if ($errors) { throw ($errors -join [Environment]::NewLine) }
@@ -135,20 +134,36 @@ function Initialize-ScreenHandles($Control) {
     foreach ($child in $Control.Controls) { Initialize-ScreenHandles $child }
 }
 
+function Test-VisibleInPanel($Control) {
+    # The fixture never shows its form. Check local visibility overrides.
+    while ($Control -and $Control -ne $form) {
+        if ([ComponentModel.TypeDescriptor]::GetProperties($Control)['Visible'].ShouldSerializeValue($Control)) { return $false }
+        $Control = $Control.Parent
+    }
+    return $Control -eq $form
+}
+
 function Test-Screen([string]$Name, [string]$Heading, [int]$Stage, [int]$Seconds = 0) {
     # Freeze the synthetic elapsed time only. The pipe continues on its own deadline.
     $ui.statusAt = [DateTimeOffset]'2026-12-13T12:04:16+08:00'
     if ($ui.transition) { $ui.transition.timer = @{ Elapsed = [TimeSpan]::FromSeconds($Seconds) } }
     foreach ($appearance in 'Day','Night') {
         foreach ($width in 350,1060) {
-            $form.ClientSize = New-BoothSize $width 650
+            $form.Size = [Drawing.Size]::Add([Drawing.Size]::new($width,650), $frameSize)
             $form.PerformLayout()
             Show-Status
             $headingControl = if ($ui.transition) { $operationStep } else { $statusHeading }
+            $pane = if ($ui.transition) { $operation } else { $card }
+            $showLinks = $ui.status.phase -eq 'running' -and -not $ui.transition
+            $area = [Drawing.Rectangle]::Inflate($content.ClientRectangle, 2, 2)
             if ($headingControl.Text -cne $Heading -or ($Stage -ge 0 -and $stageList[$Stage].Tag.flag -ne 'Now') -or
-                $summary.Bottom -gt $content.Height -or $summary.Right -gt $content.Width -or
-                $summary.Bounds.IntersectsWith($timeline.Bounds)) { throw "Incorrect $Name layout at $width." }
-            if ($ui.transition -and ($operation.Bounds.IntersectsWith($summary.Bounds) -or $primary.Enabled -or
+                $viewport.AutoScroll -or $content.Bottom -gt $viewport.ClientSize.Height + 2 -or
+                $content.Right -gt $viewport.ClientSize.Width + 2 -or -not $area.Contains($pane.Bounds) -or
+                -not $area.Contains($detailsToggle.Bounds) -or -not (Test-VisibleInPanel $detailsToggle) -or
+                $form.DetailsOpen -or (Test-VisibleInPanel $summary) -or (Test-VisibleInPanel $publicLinks) -ne $showLinks) {
+                throw "Incorrect $Name layout at $width."
+            }
+            if ($ui.transition -and ($operation.Bounds.IntersectsWith($timeline.Bounds) -or $primary.Enabled -or
                 $publicLinks.Enabled -or $tunnelMenu.Enabled -or $operationStep.Font.Size -le $operationTitle.Font.Size)) {
                 throw "Stale actions or overlapping progress at $Name."
             }
@@ -178,19 +193,24 @@ function Send-FixtureStatus($Status, [switch]$Retry) {
 try {
     $form.FitDisplay(96,[Drawing.Rectangle]::new(0,0,1360,820),[Drawing.Point]::Empty)
     [void]$form.Handle
+    # Use native bounds to avoid caching a client width larger than the screen.
+    $frameSize = [Drawing.Size]::Subtract($form.Size, $form.ClientSize)
     $snapshot = @{
         run_id = 'fixture'; sequence = 1; state = 'standby'
         handoff = @{ text = 'unavailable'; eligibility = 'unavailable'; audio = 'unavailable' }
         input = @{ signal = 'moving' }; captions = @{ caption_state = 'live' }
     }
-    $status = @{ phase = 'running'; fresh = $true; snapshot = $snapshot; routes = @{}; start_request = 0 }
+    $status = @{ phase = 'running'; fresh = $true; snapshot = $snapshot; routes = @{} }
     foreach ($role in 'viewer','admin','verifier') {
         $status.routes[$role] = @{ public = 'ready'; local = 'ready'; public_checked_at = [DateTimeOffset]::UtcNow.ToString('o') }
     }
 
-    # B01-B06. A shortcut requests start only after an idle status.
-    Send-FixtureStatus @{ phase = 'stopped'; start_request = 0 }
-    if ($fixture.request.action -cne 'start') { throw 'The shortcut did not request startup.' }
+    # B01-B06. Opening the panel must leave the booth stopped.
+    Send-FixtureStatus @{ phase = 'stopped' }
+    Test-Screen stopped 'Turn on the Harmoni server' 0
+    if ($ui.job -or $ui.queued -or $fixture.calls.Count -ne 1) { throw 'Startup ran without an explicit request.' }
+    Invoke-Controller 'start'
+    if ($fixture.request.action -cne 'start') { throw 'The explicit start request was lost.' }
     $step = 'Waiting for the audio server to respond...'
     Send-FixtureStep $step
     Test-Screen startup $step 0 4
@@ -200,10 +220,9 @@ try {
     Send-FixtureStep 'Waiting for nginx to start...'
     if ($operationRetry.Enabled) { throw 'The delay leaked into the next step.' }
     Complete-Fixture $status
-    $status.start_request = 2
     Send-FixtureStatus $status
     if ($fixture.admin -ne 1 -or ($fixture.calls -join ',') -ne 'status,start,status') { throw 'Repeated shortcut launched another host or Admin.' }
-    Test-Screen waiting 'Waiting for KU1' 1
+    Test-Screen waiting 'Go to the Admin Dashboard' 1
 
     # The booth reports all KU states, including the KU1/KU2 decision.
     $snapshot.service_name = $snapshot.service_id = 'KU1'
@@ -211,9 +230,21 @@ try {
     $ku1 = @{ service_name = 'KU1'; service_id = 'KU1'; state = 'recording' }
     $snapshot.recording_outcomes = @($ku1)
     Send-FixtureStatus $status
-    Test-Screen ku1 'KU1 in progress' 2
+    Test-Screen ku1 'Check KU1 in the Admin Dashboard' 2
+    # Keep an operator's open diagnostics in place across a real status poll.
+    $closedBounds = $form.Bounds
+    Switch-PanelDetails
+    $openedBounds = $form.Bounds
     $status.routes.admin.public = 'unavailable'
     Send-FixtureStatus $status
+    if ($openedBounds.Height -le $closedBounds.Height -or $form.Bounds -ne $openedBounds -or
+        -not $form.DetailsOpen -or -not (Test-VisibleInPanel $summary) -or
+        $summary.Bounds.IntersectsWith($card.Bounds) -or $summary.Bounds.IntersectsWith($detailsToggle.Bounds) -or
+        $summary.Bottom -gt $content.ClientSize.Height + 2 -or $summary.Right -gt $content.ClientSize.Width + 2) {
+        throw 'A public route change closed Details or obscured the current action.'
+    }
+    Switch-PanelDetails
+    if ($form.Bounds -ne $closedBounds) { throw 'Details did not restore the original booth window.' }
     if ($openLocal.Tag -ne 'local' -or -not $openLocal.Enabled -or $ui.status.snapshot.service_id -ne 'KU1') {
         throw 'A lost public route did not offer local control of KU1.'
     }
@@ -225,18 +256,19 @@ try {
     $snapshot.state = 'ended'
     $ku1.state = 'ready'
     Send-FixtureStatus $status
-    Test-Screen gap 'Waiting for KU2' 3
+    Test-Screen gap 'Wait for KU2' 3
     if ($primary.Tag -ne 'admin' -or $secondary.Tag -ne 'skip_ku2') { throw 'KU1 ended the day prematurely.' }
     $snapshot.service_name = $snapshot.service_id = 'KU2'
     $snapshot.state = 'live'
     $ku2 = @{ service_name = 'KU2'; service_id = 'KU2'; state = 'recording' }
     $snapshot.recording_outcomes += $ku2
     Send-FixtureStatus $status
-    Test-Screen ku2 'KU2 in progress' 4
+    Test-Screen ku2 'Check KU2 in the Admin Dashboard' 4
     $snapshot.state = 'ended'
     $snapshot.services = @(@{ state = 'ended' },@{ state = 'ended' })
     $ku2.state = 'finalizing'
     Send-FixtureStatus $status
+    Test-Screen finish 'Shut down Harmoni' 5
     if ($primary.Tag -ne 'close_day') { throw 'No Stop option after KU2.' }
 
     # H05-H07 and F11. Lose the stop reply and reconcile the original ID.
@@ -295,18 +327,38 @@ try {
     $status.last_command_id = $recovery.command_id
     $status.last_command_error = $null
     Complete-Fixture $status
-    Test-Screen complete 'Safe to shut down' -1
-    if ($primary.Tag -ne 'close_panel' -or $secondary.Tag -ne 'start' -or $alternate.Tag -ne 'recordings' -or
-        $primary.Bottom -ge $secondary.Top -or $alternate.Top -ne $secondary.Top) { throw 'Unexpected final actions.' }
+    Test-Screen complete 'Safe to shut down the PC' -1
+    if ($primary.Tag -ne 'close_panel' -or $secondary.Tag -ne 'recordings' -or $alternate.Tag -ne 'start' -or
+        $primary.Bounds.IntersectsWith($secondary.Bounds) -or $alternate.Top -lt $secondary.Bottom) { throw 'Unexpected final actions.' }
 
     # H11. A new attempt must suppress the old shutdown confirmation even on EOF.
     Invoke-Controller 'start'
     Complete-Fixture $null
     Test-Screen restart 'Checking startup outcome...' 0 185
     if ($ui.reconcile.action -ne 'start' -or $summaryRows[0].value.Text -ne 'Unconfirmed') { throw 'Stale completion after restart.' }
-    Send-FixtureStatus @{ phase = 'running'; fresh = $true; start_request = 2; snapshot = @{ state = 'standby' }; routes = $status.routes } -Retry
-    if ($ui.reconcile -or $statusHeading.Text -ne 'Waiting for KU1' -or -not $publicLinks.Enabled -or
+    Send-FixtureStatus @{ phase = 'running'; fresh = $true; snapshot = @{ state = 'standby' }; routes = $status.routes } -Retry
+    if ($ui.reconcile -or $statusHeading.Text -ne 'Go to the Admin Dashboard' -or -not $publicLinks.Enabled -or
         @($fixture.calls | Where-Object { $_ -eq 'start' }).Count -ne 2) { throw 'Reconnection replayed the command or left controls blocked.' }
+    # A confirmed pre-service stop has no completion card or skip marker.
+    $idle = @{ phase = 'running'; fresh = $true; snapshot = @{ run_id = 'new'; state = 'standby'; sequence = 0 }; routes = $status.routes }
+    Send-FixtureStatus $idle
+    if ($secondary.Tag -ne 'cancel_start' -or -not $secondary.Enabled -or $fixture.admin -ne 2) {
+        throw 'The new run did not return to ordinary standby with a single Admin launch.'
+    }
+    $stop = Get-CommandPayload
+    Invoke-Controller $secondary.Tag $stop
+    Send-FixtureStep 'Stopping the server before KU1...'
+    if ($stageList[1].Flag -ne 'Now' -or $stageList[2].Flag -ne 'Upcoming') {
+        throw 'An unconfirmed stop advanced the workflow.'
+    }
+    $off = @{ phase = 'stopped'; last_command_id = $stop.command_id }
+    Complete-Fixture $off
+    Send-FixtureStatus $off
+    if ($primary.Tag -ne 'start' -or -not $primary.Enabled -or $serverLamp.AccessibleName -ne 'Server off' -or
+        $stageList[0].Flag -ne 'Now' -or ($stageList | Select-Object -Skip 1 | Where-Object Flag -ne 'Upcoming') -or
+        @($fixture.calls | Where-Object { $_ -eq 'cancel_start' }).Count -ne 1) {
+        throw 'A verified pre-service cancellation did not return to step 1.'
+    }
     Write-Output 'Booth fixture passed startup, live KU1, gap, KU2, lost stop reply, recovery and lost restart reply.'
 } finally {
     if ($fixture.pipe) { $fixture.pipe.Dispose() }

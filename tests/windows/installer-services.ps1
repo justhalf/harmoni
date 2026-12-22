@@ -5,6 +5,14 @@ $path = (Resolve-Path (Join-Path $PSScriptRoot '../../deploy/windows/installer/I
 $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$errors)
 if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
+$guard = $ast.EndBlock.Statements | Where-Object { $_.Extent.Text.StartsWith('if ($PanelOnly -and') }
+$validate = [scriptblock]::Create($ast.ParamBlock.Extent.Text + [Environment]::NewLine + $guard.Extent.Text)
+foreach ($action in 'Install','Repair','Uninstall','Enroll','Update') {
+    $accepted = $true
+    try { & $validate -InstallAction $action -PanelOnly }
+    catch { $accepted = $false }
+    if ($accepted -ne ($action -eq 'Update')) { throw "Invalid panel-only setup action policy for $action." }
+}
 $functions = @('Get-ExistingService', 'Assert-Stopped', 'Install-Service', 'Resolve-ProgramFolder',
     'Save-ProgramInventory', 'Remove-ProgramFiles', 'Assert-ProgramAccess',
     'Initialize-ProgramFolder', 'Assert-ProgramTree', 'Test-ProgramInstallation', 'Get-RepairArchivePath', 'Get-RepairFileHashes')
@@ -67,9 +75,9 @@ $nginx, $connector = $dedicated
 try {
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $wrapper))
     [IO.File]::WriteAllText($wrapper, 'fixture')
-    foreach ($scenario in @('fresh', 'repeat', 'legacy', 'partial')) {
+    foreach ($scenario in @('fresh', 'repeat', 'repair', 'partial')) {
         $calls.Clear()
-        if ($scenario -eq 'legacy') {
+        if ($scenario -eq 'repair') {
             $registry[$nginx].StartName = 'LocalSystem'
             $registry[$nginx].PathName = $registry[$nginx].PathName.Trim('"')
         }
@@ -93,7 +101,7 @@ try {
         }
     }
 
-    # Move a stopped legacy pair in place and simulate a retry between services.
+    # Move a stopped service pair in place and simulate a retry between services.
     $previousProgram = $program
     $program = $registeredProgram = Join-Path $root 'Different installation folder'
     [void][IO.Directory]::CreateDirectory((Join-Path $program 'tools'))
@@ -115,6 +123,10 @@ try {
     foreach ($conflict in @('running', 'foreign')) {
         $registry[$nginx].State = if ($conflict -eq 'running') { 'Running' } else { 'Stopped' }
         if ($conflict -eq 'foreign') { $registry[$nginx].PathName = Join-Path $root 'other.exe' }
+        $accepted = $true
+        try { [void](Get-ExistingService $nginx -AllowRunning) }
+        catch { $accepted = $false }
+        if ($accepted -ne ($conflict -eq 'running')) { throw "Wrong panel update service check for $conflict." }
         foreach ($check in @({ Assert-Stopped }, { Install-Service $nginx 'other.exe' 'other' })) {
             $rejected = $false
             try { & $check } catch { $rejected = $_.Exception.Message -like "*$nginx*" }
@@ -145,6 +157,12 @@ try {
         $nested = Join-Path $defaultProgram 'deploy/windows/launcher'
         [void][IO.Directory]::CreateDirectory($nested)
         Initialize-ProgramFolder $defaultProgram -Create
+        # Program names alone do not establish ownership of a directory.
+        [IO.File]::WriteAllText((Join-Path $defaultProgram 'release.json'), '{}')
+        $installer = Join-Path $defaultProgram 'deploy/windows/installer'
+        [void][IO.Directory]::CreateDirectory($installer)
+        [IO.File]::WriteAllText((Join-Path $installer 'Install-Harmoni.ps1'), '')
+        if (Test-ProgramInstallation $defaultProgram) { throw 'Accepted a folder without an installation inventory.' }
         $unowned = Join-Path $nested 'keep.txt'
         [IO.File]::WriteAllText($unowned, 'keep')
         try { Initialize-ProgramFolder $defaultProgram -Create; throw 'Accepted unrelated files.' }

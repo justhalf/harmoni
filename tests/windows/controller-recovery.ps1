@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $launcher = Join-Path $PSScriptRoot '../../deploy/windows/launcher'
 $tested = @('Start-PublicConnector', 'Check-ExitedRuntime', 'Get-ControllerStatus', 'New-SupportReport', 'Confirm-Stop', 'Check-Routes', 'Save-LocalCheck', 'Write-HealthLog', 'Get-Palette', 'Test-IdleController')
 $tested += 'Write-ControllerStep', 'Stop-OwnedService', 'Stop-HarmoniService', 'Assert-ShutdownRecordings', 'Test-CommandReceipt'
-foreach ($file in @('Common', 'Controller', 'ControlPanel')) {
+foreach ($file in @('Common', 'Controller', 'ControlPanel', 'PanelCommands')) {
     $scriptPath = (Resolve-Path (Join-Path $launcher "$file.ps1")).Path
     $ast = [Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$null, [ref]$null)
     foreach ($node in $ast.FindAll({

@@ -13,7 +13,8 @@ function Read-GuardSource([string]$Path) {
 $setup = Read-GuardSource 'installer/Install-Harmoni.ps1'
 $panel = Read-GuardSource 'launcher/ControlPanel.ps1'
 $controller = Read-GuardSource 'launcher/Controller.ps1'
-foreach ($ast in $setup, $panel, $controller) {
+$panelCommands = Read-GuardSource 'launcher/PanelCommands.ps1'
+foreach ($ast in $setup, $panel, $panelCommands, $controller) {
     foreach ($node in $ast.FindAll({
         param($item)
         $item -is [Management.Automation.Language.FunctionDefinitionAst] -and $item.Name -in @(
@@ -54,6 +55,10 @@ $start = [Array]::IndexOf($statements.Extent.Text, '$uiMutex = [Threading.Mutex]
 if ($start -lt 0 -or -not $statements[$start + 2].Extent.Text.StartsWith('if (-not $ownsPanel)')) {
     throw 'Could not isolate the panel entry guard.'
 }
+$guardEnd = $statements[$start + 2].Extent.EndOffset
+foreach ($file in 'Settings.ps1','UpdateView.ps1','PanelLayout.ps1') {
+    if ($panel.Extent.Text.IndexOf("'$file'") -lt $guardEnd) { throw "The panel must own the update lock before loading $file." }
+}
 $guard = $statements[$start..($start + 2)].Extent.Text -join [Environment]::NewLine
 $dispatch = $controller.Find({
     param($node)
@@ -79,36 +84,39 @@ function Receive-PanelPoll {
 $commands = [Collections.Generic.List[string]]::new()
 $form = [pscustomobject]@{ Enabled = $true; WindowState = 'Normal'; activations = 0 }
 $form | Add-Member ScriptMethod Activate { $this.activations++ }
-$ui = @{ focus = 0; firstLaunch = $true }
+$ui = @{ focus = 0 }
 $phase = 'stopped'
-$focusRequest = $startRequest = 0
+$focusRequest = 0
 $MutexName = 'Local\HarmoniFixture-' + [Guid]::NewGuid().ToString('N')
 . ([scriptblock]::Create($guard))
 if (-not $ownsPanel) { throw 'First panel did not acquire its own test lock.' }
 try {
     Receive-PanelPoll
-    if (($commands -join ',') -cne 'start') { throw 'First shortcut did not request a start.' }
-    $runId = 'fixture'
-    $confirmed = @{ run_id = $runId; state = 'standby' }
-    foreach ($case in 'starting','live','reopen') {
-        $phase = if ($case -eq 'starting') { 'starting' } else { 'running' }
+    if ($commands.Count) { throw 'Opening the panel started hosting without an explicit request.' }
+    foreach ($case in 'stopped','starting','live','reopen') {
+        if ($case -eq 'starting') {
+            $phase = 'starting'
+            $runId = 'fixture'
+            $confirmed = @{ run_id = $runId; state = 'standby' }
+        }
+        if ($case -in 'live','reopen') { $phase = 'running' }
         if ($case -eq 'live') { $confirmed.state = 'live'; $confirmed.service_id = 'KU1' }
         $form.WindowState = 'Minimized'
         $requests = [Collections.Generic.List[object]]::new()
         $duplicate = [PowerShell]::Create()
         try {
             [void]$duplicate.AddScript({
-                param($MutexName, $StartHosting, $requests)
+                param($MutexName, $requests)
                 function Send-ControlRequest($Action, $Payload, $TimeoutMilliseconds) {
                     $requests.Add(@{ action = $Action; payload = $Payload })
                 }
-            }).AddArgument($MutexName).AddArgument($case -ne 'reopen').AddArgument($requests)
+            }).AddArgument($MutexName).AddArgument($requests)
             [void]$duplicate.AddScript($guard + [Environment]::NewLine + "throw 'Second panel reached initialization.'")
             [void]$duplicate.Invoke()
             if ($duplicate.HadErrors) { throw ($duplicate.Streams.Error -join '; ') }
         } finally { $duplicate.Dispose() }
         $request = $requests[0]
-        if ($requests.Count -ne 1 -or $request.action -cne 'focus' -or $request.payload.start -ne ($case -ne 'reopen')) {
+        if ($requests.Count -ne 1 -or $request.action -cne 'focus' -or $request.payload.start) {
             throw "Duplicate shortcut sent an unexpected request during $case."
         }
         $prior = $form.activations
@@ -116,12 +124,12 @@ try {
         Receive-PanelPoll
         Receive-PanelPoll
         if ($form.activations -ne $prior + 1 -or $form.WindowState -ne 'Normal' -or
-            ($commands -join ',') -cne 'start' -or $ui.status.snapshot.run_id -cne $runId -or
-            ($case -ne 'starting' -and $ui.status.snapshot.service_id -cne 'KU1')) {
+            $commands.Count -or $ui.status.snapshot.run_id -cne $runId -or
+            ($case -in 'live','reopen' -and $ui.status.snapshot.service_id -cne 'KU1')) {
             throw "Lost focus or restarted the fixture during $case."
         }
     }
-    if ($ui.start_request -ne 2 -or $ui.focus -ne 3) { throw 'Incorrect focus or shortcut counters.' }
+    if ($ui.focus -ne 4) { throw 'A shortcut failed to focus the existing panel.' }
 } finally {
     $uiMutex.ReleaseMutex()
     $uiMutex.Dispose()

@@ -1,7 +1,6 @@
 """Enumerate and monitor the booth input outside the service runtime."""
 
 import asyncio
-import base64
 import json
 import os
 import sys
@@ -136,12 +135,13 @@ def main(action: str) -> None:
         from audience_access import AudiencePassphraseUnreadable
         from service_store import DomainError, ServiceStore
 
-        value = base64.b64decode(read_request()["value"], validate=True).decode()
         store = ServiceStore(Path(os.environ["HARMONI_DATA_DIR"]) / "harmoni.sqlite3")
         try:
             if action != "get-passphrase":
-                store.set_booth_passphrase(value, replace_unreadable=action == "replace-unreadable-passphrase")
-            emit({"state": "ready", "passphrase": store.booth_passphrase(value)})
+                store.set_booth_passphrase(
+                    read_request()["value"], replace_unreadable=action == "replace-unreadable-passphrase"
+                )
+            emit({"state": "ready", "passphrase": store.booth_passphrase()})
         except AudiencePassphraseUnreadable:
             emit({"state": "unreadable"})
         except DomainError as error:

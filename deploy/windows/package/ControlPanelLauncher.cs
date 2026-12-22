@@ -26,8 +26,9 @@ internal static class ControlPanelLauncher
     [DllImport("user32.dll")]
     private static extern bool AllowSetForegroundWindow(int processId);
 
+    // Old shortcuts may still carry an auto-start switch. Never forward arguments.
     [STAThread]
-    private static int Main(string[] args)
+    private static int Main()
     {
         try
         {
@@ -42,11 +43,9 @@ internal static class ControlPanelLauncher
             string directory = AppDomain.CurrentDomain.BaseDirectory;
             string script = Path.Combine(directory, "ControlPanel.ps1");
             string shell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
-            bool startHosting = args.Length == 1 && args[0].Equals("-StartHosting", StringComparison.OrdinalIgnoreCase);
             var start = new ProcessStartInfo(shell)
             {
-                Arguments = "-NoProfile -STA -ExecutionPolicy RemoteSigned -File \"" + script + "\"" +
-                            (startHosting ? " -StartHosting" : ""),
+                Arguments = "-NoProfile -STA -ExecutionPolicy RemoteSigned -File \"" + script + "\"",
                 CreateNoWindow = true,
                 UseShellExecute = false,
                 WorkingDirectory = directory

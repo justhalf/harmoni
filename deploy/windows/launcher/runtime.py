@@ -1,4 +1,4 @@
-"""Run one Uvicorn worker in the AV sign-in and accept a graceful stdin stop."""
+"""Run one Uvicorn worker until the controller closes its input pipe."""
 
 import asyncio
 import sys
@@ -18,10 +18,8 @@ async def serve(port: int) -> None:
     loop = asyncio.get_running_loop()
 
     def watch_controller() -> None:
-        # End on the fixed stop command or EOF when the owning controller dies.
-        for line in sys.stdin:
-            if line.removeprefix("\ufeff").strip() == "stop":
-                break
+        # Both a deliberate stop and an unexpected controller exit send EOF.
+        sys.stdin.buffer.read()
         if not loop.is_closed():
             loop.call_soon_threadsafe(setattr, server, "should_exit", True)
 

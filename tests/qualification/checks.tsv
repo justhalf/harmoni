@@ -16,6 +16,11 @@ admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > suggests KU2 after a re
 admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > only suggests KU2 on the same day and keeps a manual selection across status polls	G03 G13
 admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > keeps audience controls in Live service and verifier tools separate	C01
 admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > accentuates the running live workspace after the host confirms the session	D01
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > prevents a departed owner from persisting a late refresh result	D11 F08
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > waits for fresh status before displaying a promoted dashboard	C01 D11
+admin	src/__tests__/AdminTab.test.ts / Admin reload reservation > does not reserve a place for malformed, stale or future markers	C01 D11
+admin	src/__tests__/AdminTab.test.ts / Admin reload reservation > ignores unavailable storage and allows ordinary browser ordering	C01 D11
+admin	src/__tests__/AdminTab.test.ts / Admin reload reservation > uses only the remaining time and expires without an owner heartbeat	C01 D11
 admin	src/__tests__/AudioVisualizer.test.tsx / Admin audio meter status > shows reconnecting until the socket returns and accepts silent audio as a valid feed	F01
 admin	src/__tests__/AudioVisualizer.test.tsx / Admin audio meter status > asks for sign-in when the refresh token is rejected and stops reconnecting	F08
 admin	src/__tests__/AudioVisualizer.test.tsx / Admin audio meter status > uses the PCM wire rate and discards queued monitor audio when the feed catches up	C07
@@ -202,7 +207,10 @@ server	tests.test_private_rehearsal / test_live_production_refuses_new_rehearsal
 server	tests.test_private_rehearsal / test_mixer_meter_reports_current_levels_without_starting_a_rehearsal	C07
 server	tests.test_private_rehearsal / test_recording_meter_is_private_and_does_not_advance_the_rehearsal_file	C07
 server	tests.test_private_rehearsal / test_mixer_meter_rejects_reader_access_and_stops_when_production_is_live	C07
+server	tests.test_recording_outcomes.RecordingOutcomes / test_cancel_before_ku1_preserves_preparation_and_blocks_a_late_start	B03 D12
+server	tests.test_recording_outcomes.RecordingOutcomes / test_cancel_before_ku1_rechecks_live_and_ended_service	B03 D12
 server	tests.test_recording_outcomes.RecordingOutcomes / test_missing_segment_prevents_safe_even_with_another_good_export	F07 H07
+server	tests.test_recording_outcomes.RecordingOutcomes / test_new_run_after_skip_starts_on_standby_with_old_recording_intact	G11 H11
 server	tests.test_recording_outcomes.RecordingOutcomes / test_no_file_and_write_gap_survive_next_service_and_restart	F07 H07
 server	tests.test_recording_outcomes.RecordingOutcomes / test_online_retry_is_scoped_idempotent_and_does_not_block_ku2	G10
 server	tests.test_recording_outcomes.RecordingOutcomes / test_stale_finish_does_not_close_ku2	G12

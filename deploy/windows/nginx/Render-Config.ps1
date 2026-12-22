@@ -3,9 +3,6 @@ param(
     [Parameter(Mandatory)][string]$InstallRoot,
     [Parameter(Mandatory)][string]$RuntimeRoot,
     [Parameter(Mandatory)][string]$SiteProfile,
-    # A prior installed updater can invoke this staged renderer with either
-    # value. Accept that legacy argument without disabling any listeners.
-    [Parameter(DontShow)][switch]$LocalhostPorts,
     [string]$WebRoot,
     [string]$OutputFile
 )

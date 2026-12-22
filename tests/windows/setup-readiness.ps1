@@ -44,6 +44,7 @@ if ((Get-AudioCheckText $settings.audio_test) -notmatch 'No signal detected' -or
     throw 'Silent and untested inputs need separate messages.'
 }
 foreach ($name in @('admin_password', 'soniox_key', 'signing_secret', 'invitation_key')) { $settings[$name] = 'opaque' }
+if ((Get-BoothSetup).canStart) { throw 'An unsaved region must not count as a configured project.' }
 $settings.soniox_region = 'jp'
 $settings.recording_checked_at = '2026-12-11T12:00:00Z'
 $enrollment.saved = $true

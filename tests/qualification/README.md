@@ -1,5 +1,7 @@
 # RC16 booth qualification
 
+For a current build, follow the [Control Panel and Admin checks](../../docs/service-desk-qualification.md) and use [cases.tsv](cases.tsv) for a fresh rehearsal. The worksheet includes the current manual startup and tab handover steps. The collector, probe and historical findings below are pinned to RC16. To reproduce that run, use the matching checkout and its original worksheet.
+
 This is the acceptance kit for the Windows RC16 candidate based on `09dfaed9433ca54b2211ec50974deff757f6dfad`. It exercises the AV operator, audience and verifier through setup, startup, KU1, KU2, closure and recovery. Keep Verifier on the live bilingual transcript while reports arrive. Archive operation, post-service publishing and email delivery are outside acceptance. Accurate unavailable states are required.
 
 ## Collect isolated evidence

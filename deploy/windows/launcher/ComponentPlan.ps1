@@ -3,7 +3,8 @@
 function Get-HarmoniPartPlan($Base, $Release) {
     if (-not $Base.parts -or -not ($Release.assets.name -match '^GPBB-Harmoni-(Part|Release)-')) { return }
     $tag = [string]$Release.tag_name
-    if ($Release.draft -or $Release.prerelease -or -not (Test-NewerRelease $Base.version $tag)) {
+    if ($Release.draft -or $Release.prerelease -or -not (Test-NewerRelease $Base.version $tag) -or
+        ($Base.panel_version -and -not (Test-NewerRelease $Base.panel_version $tag))) {
         throw 'A newer stable release is required for component updates.'
     }
     if ((Get-HarmoniPartsHostHash $Base.parts) -cne $Base.host_hash) {
@@ -54,8 +55,14 @@ function Get-HarmoniPartPlan($Base, $Release) {
     return @{
         state = 'available'; kind = 'parts'; version = $tag; host_hash = $targetHash; parts = $parts
         changed = $changed; hash = $hash; size = $size; files = $files; message = "Harmoni $tag is available."
-        base_web_hash = $Base.web_hash
+        base_web_hash = $Base.web_hash; active_web_hash = $Base.web_hash
     }
+}
+
+function Test-HarmoniPanelUpdate($Plan, $Target) {
+    return $Plan.changed.Count -eq 1 -and $Plan.changed[0] -ceq 'panel' -and
+        $Plan.active_web_hash -is [string] -and $Plan.active_web_hash -cmatch '\A[a-f0-9]{64}\z' -and
+        $Target.web_hash -is [string] -and $Target.web_hash -ceq $Plan.active_web_hash
 }
 
 function Assert-HarmoniPartRelease($Plan, $Target) {
@@ -100,6 +107,8 @@ function Save-HarmoniParts($Update, $Progress, [Parameter(Mandatory)][string]$Da
     }
     $Progress.total = $Update.size
     $Progress.offset = 0L
+    $Progress.panelOnly = $false
+    $Progress.viewWeb = $null
     $reuseWeb = $false
     foreach ($asset in $Update.files) {
         if ($Progress.cancelled) { throw 'Download cancelled.' }
@@ -108,10 +117,22 @@ function Save-HarmoniParts($Update, $Progress, [Parameter(Mandatory)][string]$Da
         if ($asset.part -eq 'release') {
             $target = [IO.File]::ReadAllText($path) | ConvertFrom-Json
             Assert-HarmoniPartRelease $Update $target
-            $reuseWeb = Test-HarmoniWebReuse $Update $target
+            $panelOnly = Test-HarmoniPanelUpdate $Update $target
+            # A combined view release switches its sites with the existing
+            # unprivileged web updater before offering the panel restart.
+            if ($Update.changed.Count -eq 1 -and $Update.changed[0] -ceq 'panel') {
+                if ($target.web_hash -isnot [string] -or $target.web_hash -cnotmatch '\A[a-f0-9]{64}\z') {
+                    throw 'Missing website fingerprint in the panel release.'
+                }
+                $reuseWeb = $panelOnly
+                if (-not $panelOnly) {
+                    $Progress.viewWeb = @{ web_hash = $target.web_hash; revision = $target.revision }
+                }
+            } else { $reuseWeb = Test-HarmoniWebReuse $Update $target }
             if ($reuseWeb) { $Progress.total -= ($Update.files | Where-Object part -eq 'web').size }
         }
         $Progress.offset += $asset.size
     }
+    $Progress.panelOnly = $panelOnly
     return $folder
 }
