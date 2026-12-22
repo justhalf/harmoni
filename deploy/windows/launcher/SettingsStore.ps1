@@ -101,8 +101,8 @@ function Get-BoothAccess {
         hasPassword = [bool](Read-ProfilePrivateValue $prefs.admin_password)
         region = if ($valid) { $region } else { 'jp' }
         regionValid = $valid; regions = $prefs.soniox_regions
-        key = if ($valid) { Read-ProfilePrivateValue $prefs.soniox_key }
-        verifiedAt = if ($valid -and $prefs.soniox_region -ceq $region) { $prefs.soniox_verified_at }
+        key = if ($valid) { Read-ProfilePrivateValue $prefs.soniox_key } else { $null }
+        verifiedAt = if ($valid -and $prefs.soniox_region -ceq $region) { $prefs.soniox_verified_at } else { $null }
     }
 }
 
@@ -179,7 +179,7 @@ function Receive-BoothKeyCheck($KeyTest) {
             $KeyTest.verifiedAt = [DateTime]::UtcNow.ToString('o')
             return @{ state = 'passed' }
         } else {
-            return @{ state = 'failed'; reason = if ($reply.state -and -not $reply.verified) { $reply.state } }
+            return @{ state = 'failed'; reason = if ($reply.state -and -not $reply.verified) { $reply.state } else { $null } }
         }
     } catch { return @{ state = 'error' } }
     finally { Stop-BoothKeyCheck $KeyTest }

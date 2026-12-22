@@ -49,17 +49,20 @@ jobs:
         with:
           python-version: '3.13.12'
           architecture: x64
-      - name: Verify PowerShell and build the Windows package
-        shell: pwsh
-        env:
-          HARMONI_PACKAGE_VERSION: ${{ inputs.version || 'pr-candidate' }}
+      - name: Parse the booth scripts with Windows PowerShell 5.1
+        shell: powershell
         run: |
-          Get-ChildItem deploy/windows -Recurse -Filter *.ps1 | ForEach-Object {
+          Get-ChildItem deploy/windows, tests/windows -Recurse -Filter *.ps1 | ForEach-Object {
             $tokens = $null
             $errors = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors)
             if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
           }
+      - name: Build the Windows package
+        shell: pwsh
+        env:
+          HARMONI_PACKAGE_VERSION: ${{ inputs.version || 'pr-candidate' }}
+        run: |
           python -m pip install markdown-it-py==4.0.0
           if ($LASTEXITCODE -ne 0) { throw 'Could not install the Help renderer.' }
           deploy/windows/package/Build-Package.ps1 -OutputPath $env:RUNNER_TEMP/harmoni-release -Version $env:HARMONI_PACKAGE_VERSION
