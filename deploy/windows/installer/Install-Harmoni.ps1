@@ -404,7 +404,7 @@ function Get-RepairFileHashes([string]$Path) {
         $hashes = @{}
         foreach ($entry in $manifest.files) {
             if ($entry.path.Split('/')[0] -in $components -and $entry.sha256 -match '^[a-f0-9]{64}$') {
-                $hashes[[IO.Path]::Combine($Path, $entry.path.Replace('/', '\'))] = $entry.sha256
+                $hashes[[IO.Path]::Combine($Path, $entry.path.Replace('/', [IO.Path]::DirectorySeparatorChar))] = $entry.sha256
             }
         }
         return $hashes
@@ -696,6 +696,34 @@ function Save-ProgramInventory {
         install_location = $program
         files = @($files | Where-Object { $_ -and $_.Split('/')[0] -in $components } | Sort-Object -Unique)
     }
+}
+
+function Remove-RetiredArchiveFiles {
+    # Full setup copies files in place. Only clean up the previous archive
+    # installation after setup passes and before replacing its repair image.
+    if ($program -ine $registeredProgram) { return }
+    $inventory = Join-Path $program 'harmoni-install.json'
+    $record = Read-JsonFile $inventory
+    if ('server/hosted_main.py' -notin $record.files) { return }
+    $hashes = Get-RepairFileHashes $program
+    if (-not $hashes.Count) { return }
+    $current = @{}
+    foreach ($entry in (Read-JsonFile (Join-Path $package 'checksums.json')).files) { $current[$entry.path] = $true }
+    $retired = @{}
+    foreach ($name in $record.files) {
+        if ($current[$name] -or $name -match '[\\:]|(^|/)\.\.?(/|$)') { continue }
+        if ($name -notmatch '\Aserver/hosted_([a-z_]+\.py|requirements\.txt)\z' -and
+            $name -notmatch '\Aruntime/site-packages/reportlab(-[0-9.]+\.dist-info)?/.+\z' -and
+            $name -ne 'help/hosted-review-and-delivery.html' -and
+            $name -notmatch '\A(client|admin|verifier)/dist/assets/[a-z0-9._-]+\.js\z') { continue }
+        $path = [IO.Path]::Combine($program, $name.Replace('/', [IO.Path]::DirectorySeparatorChar))
+        if (-not $hashes[$path] -or -not [IO.File]::Exists($path)) { continue }
+        if ((Get-FileHash -LiteralPath $path).Hash -ine $hashes[$path]) { continue }
+        [IO.File]::Delete($path)
+        $retired[$name] = $true
+    }
+    $record.files = @($record.files | Where-Object { -not $retired.ContainsKey($_) })
+    Write-JsonFile $inventory $record
 }
 function Remove-ProgramFiles {
     if (-not [IO.Directory]::Exists($program)) { return }
@@ -1047,6 +1075,7 @@ try {
     Install-Watchdog
     Write-EnrollmentStatus
     Set-SetupStep 'Saving the verified repair package...'
+    Remove-RetiredArchiveFiles
     if (-not $installedSetup) { Save-RepairSource $repairReference }
     Clear-ProgramLocation
     exit 0

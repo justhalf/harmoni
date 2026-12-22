@@ -8,7 +8,7 @@ Key design decisions:
   and admin audio visualizers separately.
 """
 from pydantic import BaseModel, Field, PrivateAttr
-from typing import Literal, Optional, List, Set, Dict, Union
+from typing import Literal, Optional, Set, Union
 from fastapi import WebSocket
 from dataclasses import dataclass
 from collections import OrderedDict
@@ -51,19 +51,11 @@ class CaptionStatus(BaseModel):
     session_started_at: Optional[float]
 
 
-class CaptionSubscription(BaseModel):
-    token: str
-    is_admin: bool = False
-    caption_history: bool = False
-    caption_history_session: float | None = None
-    caption_history_after: int | None = Field(default=None, ge=0)
-
-
 class ActiveSession(BaseModel):
     """Mutable singleton holding all server-side session state.
     
     This model is NOT persisted. A server restart resets all fields to defaults.
-    The admin_token is the public passphrase that clients use to connect via WebSocket.
+    The admin_token is the audience passphrase for issuing reader cookies.
     """
     admin_token: str = ""
     
@@ -199,12 +191,10 @@ class ActiveSession(BaseModel):
 @dataclass
 class ConnectionManager:
     """Manages the connected React WebSocket clients."""
-    active_connections: Set[WebSocket]
     admin_connections: Set[WebSocket]
     admin_viz_connections: Set[WebSocket]
 
     def __init__(self):
-        self.active_connections = set()
         self.admin_connections = set()
         self.admin_viz_connections = set()
         # HTTP resolution and booth status run in worker threads, while live
@@ -255,47 +245,22 @@ class ConnectionManager:
             live = set(self._reader_sockets.values())
             waiting = len(self._waiting.keys() - live)
         return {
-            "active_clients": len(self.active_connections) + len(live) + waiting,
+            "active_clients": len(live) + waiting,
             "waiting_clients": waiting,
         }
-
-    async def connect_caption_stream(
-        self,
-        websocket: WebSocket,
-        session: ActiveSession,
-        subscription: CaptionSubscription,
-    ) -> bool:
-        # Publish the starting snapshot and then enroll the socket under the same
-        # lock as live broadcast, so no packets can slip between those steps.
-        async with self._caption_stream_lock:
-            if session.current_service_id:
-                await self._close_browser(websocket, 1008, "Refresh Harmoni to follow this service.")
-                return False
-            if not subscription.token or subscription.token != session.admin_token:
-                await self._close_browser(websocket, 1008, "Invalid session token.")
-                return False
-            status = session.caption_status_message()
-            history = None
-            if subscription.caption_history and not subscription.is_admin:
-                history = self._caption_history.snapshot(
-                    status["session_started_at"],
-                    subscription.caption_history_session,
-                    subscription.caption_history_after,
-                )
-            if not await self._send_to_browser(websocket, status):
-                return False
-            if history is not None and not await self._send_to_browser(websocket, history):
-                return False
-            await self.connect(websocket, subscription.is_admin)
-            return True
 
     async def connect_admin_captions(self, websocket: WebSocket, session: ActiveSession) -> None:
         async with self._caption_stream_lock:
             status = session.caption_status_message()
-            history = self._caption_history.snapshot(status["session_started_at"], None, None)
+            history = self._caption_history.snapshot(status["session_started_at"])
             if not await self._send_to_browser(websocket, status) or not await self._send_to_browser(websocket, history):
                 raise ConnectionError("The Admin caption socket closed during initial delivery.")
-            await self.connect(websocket, is_admin=True)
+            self.admin_connections.add(websocket)
+            await self._broadcast_health_to_admins()
+
+    async def disconnect_admin_captions(self, websocket: WebSocket) -> None:
+        self.admin_connections.discard(websocket)
+        await self._broadcast_health_to_admins()
 
     @staticmethod
     async def _close_browser(websocket: WebSocket, code: int, reason: str) -> None:
@@ -324,7 +289,7 @@ class ConnectionManager:
         results = await asyncio.gather(*(self._send_to_browser(peer, message) for peer in peers))
         connections.difference_update(peer for peer, sent in zip(peers, results) if not sent)
 
-    async def _broadcast_health_to_admins(self):
+    async def _broadcast_health_to_admins(self) -> None:
         message = {
             "type": "health",
             **self.listener_counts(),
@@ -332,49 +297,14 @@ class ConnectionManager:
         }
         await self._broadcast_to_browsers(self.admin_connections, message)
 
-    async def connect(self, websocket: WebSocket, is_admin: bool = False):
-        if is_admin:
-            self.admin_connections.add(websocket)
-            logger.info(f"Admin connected. Total admins: {len(self.admin_connections)}")
-        else:
-            self.active_connections.add(websocket)
-            logger.info(f"Client connected. Total clients: {len(self.active_connections)}")
-        await self._broadcast_health_to_admins()
-
-    def disconnect(self, websocket: WebSocket, is_admin: bool = False):
-        if is_admin and websocket in self.admin_connections:
-            self.admin_connections.remove(websocket)
-            logger.info(f"Admin disconnected. Total admins: {len(self.admin_connections)}")
-        elif not is_admin and websocket in self.active_connections:
-            self.active_connections.remove(websocket)
-            logger.info(f"Client disconnected. Total clients: {len(self.active_connections)}")
-            
-        try:
-            loop = asyncio.get_running_loop()
-            loop.create_task(self._broadcast_health_to_admins())
-        except Exception:
-            pass
-
     async def connect_viz(self, websocket: WebSocket):
         self.admin_viz_connections.add(websocket)
 
     def disconnect_viz(self, websocket: WebSocket):
         self.admin_viz_connections.discard(websocket)
 
-    async def kick_unauthorized(self):
-        """Forcefully disconnect all standard client connections. Admins are immune.
-        
-        Uses WebSocket close code 1008 (Policy Violation). The client-side onclose
-        handler checks for code 1008 and suppresses auto-reconnect, instead clearing
-        the session token and returning to the passphrase prompt. See Lesson #8.
-        """
-        peers = tuple(self.active_connections)
-        await asyncio.gather(*(self._close_browser(peer, 1008, "Token revoked") for peer in peers))
-        self.active_connections.difference_update(peers)
-        logger.info("Kicked %d clients. Active clients: %d", len(peers), len(self.active_connections))
-
-    async def broadcast(self, message: dict):
-        """Send a JSON event to a stable snapshot of live caption sockets."""
+    async def broadcast(self, message: dict) -> None:
+        """Persist service passages and send raw captions only to authenticated Admin sockets."""
         if self.caption_observer is not None:
             await self.caption_observer(message)
         if "tokens" in message:
@@ -384,10 +314,7 @@ class ConnectionManager:
             ]}
         async with self._caption_stream_lock:
             message = self._caption_history.observe(message)
-            await asyncio.gather(
-                self._broadcast_to_browsers(self.active_connections, message),
-                self._broadcast_to_browsers(self.admin_connections, message),
-            )
+            await self._broadcast_to_browsers(self.admin_connections, message)
 
     async def broadcast_audio(self, chunk: bytes):
         """Fan-out binary audio PCM chunk to all admin dashboard visualizers."""

@@ -87,14 +87,14 @@ flowchart LR
     Booth <-->|HTTP and WebSockets| Proxy["nginx"]
     Proxy <--> Tunnel["Cloudflare Tunnel"]
     Tunnel <--> Apps["Viewer, Admin and Verifier"]
-    Booth -.-> Archive["Optional hosted archive"]
+    Booth -.-> D1["Optional private D1 backups"]
 ```
 
 The Windows controller manages the local server, nginx and the tunnel. Each React app has its own address. When a reader reconnects, the server can replay missed passages and corrections for that service. The booth saves the recording and timed subtitles locally.
 
-Access after the booth shuts down requires a separate archive. Post-service editing depends on a confirmed handoff. Email delivery of bilingual PDFs also requires a configured mail service and the reader’s consent.
+The booth works with the online archive off. Once hosting stops, new visits cannot load the transcript. The optional D1 connection stores private backups. Public access after shutdown, post-service editing and PDF delivery are planned for a later release.
 
-[Live service protocol](docs/live-service-protocol.md) · [Control Panel integration](docs/control-panel-integration.md) · [Hosted review and delivery](docs/hosted-review-and-delivery.md)
+[Live service protocol](docs/live-service-protocol.md) · [Control Panel integration](docs/control-panel-integration.md) · [Private D1 intake](cloudflare/README.md)
 
 ## Developer setup
 

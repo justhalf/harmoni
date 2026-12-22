@@ -3,10 +3,10 @@
 Architecture overview:
   - Audio ingest task reads from a local microphone and pushes PCM chunks into two queues.
   - Soniox translation task (toggled by admin) pulls from Queue A and streams to the
-    Soniox API, broadcasting transcription tokens to all connected WebSocket clients.
+    Soniox API. Raw tokens feed Admin captions and service-scoped passage storage.
   - Audio visualizer task pulls from Queue B and broadcasts raw PCM to admin dashboards.
   - Admin endpoints are protected by session tokens issued via POST /api/admin/login.
-  - Public WebSocket clients authenticate with the session passphrase (admin_token).
+  - Viewer sockets require a reader cookie and access to the requested service.
 
 See lessons.md for detailed bug history and design rationale.
 """
@@ -33,18 +33,13 @@ from pydantic import BaseModel, Field
 import pyaudio
 from uvicorn.logging import DefaultFormatter
 
-from models import ActiveSession, CaptionSubscription, ConnectionManager
+from models import ActiveSession, ConnectionManager
 from audio_buffer import LiveAudioBuffer
 from clip_result import PassageClip
 from audio_ingest import RATE, audio_ingest_task
 from audio_samples import audio_sample_path, list_audio_samples, open_audio_sample
-from hosted_api import load_producer_grants, make_hosted_router
-from hosted_archive import ArchiveTransfer
 from archive_sync import LiveArchive
-from hosted_editorial import HostedStore
-from invitation_authority import (
-    DEFAULT_VERIFIER_ORIGIN, BoothServiceStore, HostedInvitationAuthority, configured_origin, invitation_key_settings,
-)
+from invitation_authority import DEFAULT_VERIFIER_ORIGIN, configured_origin, invitation_key_settings
 from live_passages import LivePassages
 from recording import passage_clip, recording_outcome, recording_status, recover_recordings
 from rehearsal import (
@@ -55,7 +50,7 @@ from rehearsal import (
     run_rehearsal_meter,
     stop_rehearsal_for_live_start,
 )
-from service_store import DomainError
+from service_store import DomainError, ServiceStore
 from service_api import check_write_origin, make_service_router, same_origin, verifier_identity, viewer_identity
 from soniox_client import soniox_translation_task
 from subtitle_export import export_subtitles, subtitle_path, subtitle_status
@@ -179,11 +174,7 @@ async def lifespan(app: FastAPI):
 
 manager = ConnectionManager()
 service_controls_lock = asyncio.Lock()
-store = BoothServiceStore(DATA_DIR / "harmoni.sqlite3", **invitation_key_settings())
-# Keep the old external archive and its all-services scanner out of the booth.
-# D1 enrolment happens in the local service transaction, never on a later scan.
-store.legacy_outbox = False
-store.archive_enabled = False
+store = ServiceStore(DATA_DIR / "harmoni.sqlite3", **invitation_key_settings())
 archive_profile = None
 if _d1_profile and LOCAL_TOKEN and os.getenv("HARMONI_LOCAL_PROBE") != "1":
     try:
@@ -192,9 +183,6 @@ if _d1_profile and LOCAL_TOKEN and os.getenv("HARMONI_LOCAL_PROBE") != "1":
         logger.warning("Archive settings are unreadable. Local hosting continues.")
 del _d1_profile
 session_state = ActiveSession(admin_token=store.booth_passphrase(os.getenv("HARMONI_AUDIENCE_PASSPHRASE")))
-hosted_store = HostedStore(store)
-archive_transfer = ArchiveTransfer(hosted_store)
-invitation_authority = HostedInvitationAuthority(store, None, None)
 verifier_origin = configured_origin(os.getenv("HARMONI_VERIFIER_ORIGIN", DEFAULT_VERIFIER_ORIGIN))
 live_passages = LivePassages()
 admin_sessions: dict[str, tuple[int, str]] = {}
@@ -242,49 +230,18 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     await websocket.accept()
     try:
         auth_data = await asyncio.wait_for(websocket.receive_json(), timeout=5.0)
-        if not isinstance(auth_data, dict):
-            raise ValueError("Caption subscription must be an object.")
-    except Exception:
-        await websocket.close(code=1008, reason="Authentication timeout or invalid format")
+    except (TimeoutError, ValueError, KeyError, WebSocketDisconnect):
+        await close_socket(websocket, 1008, "Authentication timeout or invalid format")
         return
+    if not isinstance(auth_data, dict) or auth_data.get("version") != 2:
+        await close_socket(websocket, 1008, "Refresh Harmoni to follow this service.")
+        return
+    await durable_listener(websocket, auth_data)
 
-    if auth_data.get("version") == 2:
-        await durable_listener(websocket, auth_data)
-        return
-    if session_state.current_service_id:
-        await websocket.close(code=1008, reason="Refresh Harmoni to follow this service.")
-        return
-    try:
-        subscription = CaptionSubscription.model_validate(auth_data)
-        # Legacy clients use the audience passphrase. Only the dedicated
-        # authenticated Admin socket may join the privileged connection pool.
-        subscription.is_admin = False
-    except ValueError:
-        await websocket.close(code=1008, reason="Invalid caption subscription.")
-        return
-    connected = False
-    try:
-        connected = await manager.connect_caption_stream(websocket, session_state, subscription)
-        if connected:
-            while True:
-                await websocket.receive_text()
-    except WebSocketDisconnect:
-        pass
-    finally:
-        if connected:
-            manager.disconnect(websocket, subscription.is_admin)
-
-class TokenVerifyReq(BaseModel):
-    token: str
 
 class TokenUpdateReq(BaseModel):
     new_token: str = Field(min_length=1, max_length=128)
 
-@app.post("/api/verify-token")
-async def verify_token(req: TokenVerifyReq):
-    return {"valid": bool(session_state.admin_token) and secrets.compare_digest(
-        req.token.encode(), session_state.admin_token.encode(),
-    )}
 
 @app.get("/health")
 async def get_health():
@@ -479,8 +436,6 @@ async def _start_capture(name: str, service_id: str | None, started_at: float | 
     session_state.begin_recording(store.note_capture)
     session_state.session_start_ts = started_at or time.time()
     live_passages = LivePassages()
-    if service_id:
-        await manager.kick_unauthorized()
     await manager.broadcast(session_state.caption_status_message())
     start_soniox_task()
 
@@ -584,9 +539,7 @@ async def update_token(req: TokenUpdateReq):
         except (OSError, sqlite3.Error) as error:
             raise HTTPException(503, "Could not save audience access. The prior passphrase still works.") from error
         session_state.admin_token = new_passphrase
-        readers = manager.revoke_readers()
-        await manager.kick_unauthorized()
-        for websocket in readers:
+        for websocket in manager.revoke_readers():
             await close_socket(websocket, 1008, "Audience passphrase changed.")
     
     return {"status": "success", "active_token": session_state.admin_token}
@@ -842,7 +795,7 @@ async def admin_stream(websocket: WebSocket, *, audio: bool) -> None:
             if audio:
                 manager.disconnect_viz(websocket)
             else:
-                manager.disconnect(websocket, is_admin=True)
+                await manager.disconnect_admin_captions(websocket)
 
 
 @app.websocket("/ws/admin/audio")
@@ -1057,10 +1010,6 @@ def _booth_snapshot(include_passages: bool) -> dict:
             outcome["subtitles"] = subtitle_status(sid) or {"state": "pending"}
         outcomes[sid] = outcome
 
-    receipts = {"text": "unavailable", "eligibility": "unavailable", "audio": "unavailable"}
-    if service_id and current["state"] == "ended":
-        receipts = archive_transfer.booth_handoff(service_id)
-
     now = time.time()
     service_day = snapshot.get("service_day") or {}
     safe = (not session_state.soniox_activated and not session_state.recording_error
@@ -1080,7 +1029,6 @@ def _booth_snapshot(include_passages: bool) -> dict:
         "recording": outcomes.get(service_id),
         "recording_outcomes": list(outcomes.values()),
         "recordings": records,
-        "handoff": receipts,
         "captions": runtime,
         "interim": dict(live_passages.interim) if service_id == session_state.current_service_id else {"id": "", "en": ""},
         "passages": store.snapshot(service_id)["passages"] if include_passages and service_id else [],
@@ -1230,12 +1178,9 @@ async def command_receipt(command_id: str) -> dict:
 
 app.include_router(make_service_router(
     store, verify_admin, None, lambda: RUN_ID,
-    clip_provider=lookup_clip, email_delivery=hosted_store.email_delivery, resolve_suggestion=hosted_store.resolve_live_suggestion,
-    invitation_authority=invitation_authority.request, verifier_base_url=verifier_origin,
+    clip_provider=lookup_clip, verifier_base_url=verifier_origin,
     on_reader_resolved=lambda identity, phase: manager.reader_resolved(identity, phase),
 ))
-app.include_router(make_hosted_router(hosted_store, producer_grants=load_producer_grants(),
-                                      booth_handoff=archive_transfer.booth_handoff))
 
 
 async def recover_service_day_recordings(service_id: str | None) -> None:

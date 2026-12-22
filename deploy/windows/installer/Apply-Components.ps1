@@ -192,7 +192,7 @@ function Test-HarmoniRuntimeUpdate([string]$Root, [string]$Work, $Changed) {
         $env:HARMONI_JWT_SECRET = [guid]::NewGuid().ToString('N')
         Push-Location -LiteralPath $check
         try {
-            Invoke-Checked (Join-Path $Root 'runtime/python.exe') @('-I','-B','-c','import main, pyaudio, numpy, soxr, soniox, qrcode, PIL, reportlab')
+            Invoke-Checked (Join-Path $Root 'runtime/python.exe') @('-I','-B','-c','import main, pyaudio, numpy, soxr, soniox, qrcode, PIL')
         } finally { Pop-Location }
     }
     if ($Changed -contains 'cloudflared') {

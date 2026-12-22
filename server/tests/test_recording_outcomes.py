@@ -27,8 +27,6 @@ class RecordingOutcomes(IsolatedAsyncioTestCase):
         self.enterContext(patch.multiple(main, RUN_ID="booth", session_state=self.session,
                                          service_controls_lock=asyncio.Lock(), store=self.store))
         self.enterContext(patch.object(main.app.state, "hosting_draining", False, create=True))
-        receipts = {kind: {"state": "not_queued"} for kind in ("transcript", "eligibility", "audio")}
-        self.enterContext(patch.object(main.archive_transfer, "status", return_value=receipts))
 
     def start(self, name):
         sid = self.store.prepare_service(name, run_id="booth")["service_id"]

@@ -9,7 +9,6 @@ export interface Draft {
     pending?: Correction;
     caseTarget?: Pick<ReviewCase, 'case_id' | 'version'>;
     suggestionId?: string;
-    editorialRevision?: number;
 }
 
 export function BilingualText({ text, labelled = false }: { text: Bilingual; labelled?: boolean }) {
@@ -162,14 +161,10 @@ interface Props {
     serviceId: string;
     inline: boolean;
     passage: Passage;
-    liveText?: Passage;
     draft?: Draft;
     ready: boolean;
-    livePaused: boolean;
+    live: boolean;
     canWrite: boolean;
-    canAdjudicate: boolean;
-    editorial: boolean;
-    editorialRevision?: number;
     busy: boolean;
     panel: RefObject<HTMLElement | null>;
     notice: string;
@@ -192,24 +187,21 @@ interface Props {
     onUndo: () => void;
 }
 
-export default function PassageEditor({ serviceId, inline, passage, liveText, draft, ready, livePaused, canWrite, canAdjudicate, editorial, editorialRevision, busy, panel, notice, report, suggestion, receipt, undoAvailable, backToLive, onClose, onEdit, onUpdate, onReconcileReport, onReapply, onDiscard, onSave, onFlag, onDisposition, onUseSuggestion, onNextReport, onUndo }: Props) {
+export default function PassageEditor({ serviceId, inline, passage, draft, ready, live, canWrite, busy, panel, notice, report, suggestion, receipt, undoAvailable, backToLive, onClose, onEdit, onUpdate, onReconcileReport, onReapply, onDiscard, onSave, onFlag, onDisposition, onUseSuggestion, onNextReport, onUndo }: Props) {
     const title = useId();
     const draftChanges = draft && changedFields(draft.base, draft.edited);
     const dirty = Boolean(draftChanges?.id !== undefined || draftChanges?.en !== undefined);
-    const privateDraftChanged = draft?.editorialRevision != null && draft.editorialRevision !== editorialRevision;
-    const changedSinceDraft = draft && (draft.base.revision !== passage.revision || (editorial && privateDraftChanged));
+    const changedSinceDraft = draft && draft.base.revision !== passage.revision;
     const changedReport = draft?.caseTarget && (!report || draft.caseTarget.version !== report.version);
-    const titleText = draft ? 'Edit passage' : 'Selected passage';
-    const saveLabel = editorial
-        ? draft?.caseTarget ? 'Save private draft and resolve flag' : 'Save private draft'
-        : draft?.caseTarget ? 'Publish and resolve flag' : 'Publish correction';
+    const titleText = draft ? (live ? 'Edit passage' : 'Unsent draft') : 'Selected passage';
+    const saveLabel = draft?.caseTarget ? 'Publish and resolve flag' : 'Publish correction';
 
     const reported = reportedLanguages(report);
     const initialLanguage = reported[0] ?? 'id';
     const firstField = useRef<HTMLTextAreaElement>(null);
     const focusEditOnMount = useRef(false);
     const isEditing = Boolean(draft);
-    const canStartEdit = !isEditing && (livePaused || canWrite);
+    const canStartEdit = !isEditing && live;
 
     function focusEditor() {
         const node = firstField.current;
@@ -273,7 +265,7 @@ export default function PassageEditor({ serviceId, inline, passage, liveText, dr
     }, [inline, isEditing, panel]);
 
     const fields = draft && <div className="grid min-w-0 gap-3">
-        {changedReport && !draft.pending && <section className="grid gap-2 rounded-md border border-[var(--harmoni-boundary)] p-3">
+        {live && changedReport && !draft.pending && <section className="grid gap-2 rounded-md border border-[var(--harmoni-boundary)] p-3">
             <p role="status" className="text-sm">The flag changed while you were editing. Your draft is still here.</p>
             <div className="flex flex-wrap gap-2">
                 {report && <button className={secondary} type="button" disabled={busy} onClick={() => onReconcileReport(true)}>Use current flag version</button>}
@@ -281,10 +273,10 @@ export default function PassageEditor({ serviceId, inline, passage, liveText, dr
             </div>
         </section>}
         {changedSinceDraft && <section className="grid gap-2 rounded-md border border-[var(--harmoni-boundary)] p-3">
-            <p className="font-semibold" role="status">{editorial ? 'The private draft changed. Your edit is still here.' : 'A newer revision is published. Your draft is still here.'}</p>
+            <p className="font-semibold" role="status">A newer revision is published. Your draft is still here.</p>
             <p className="text-sm">Current revision {passage.revision}</p>
             <BilingualText text={passage} labelled />
-            <button className={`${secondary} justify-self-start`} type="button" disabled={busy || Boolean(draft.pending)} onClick={onReapply}>{editorial ? 'Reapply changed fields to the current draft' : `Reapply changed fields to revision ${passage.revision}`}</button>
+            {live && <button className={`${secondary} justify-self-start`} type="button" disabled={busy || Boolean(draft.pending)} onClick={onReapply}>Reapply changed fields to revision {passage.revision}</button>}
         </section>}
         {languages.map((language) => <div key={language} className="grid gap-1">
             <label className="flex flex-wrap items-center justify-between gap-1">
@@ -292,7 +284,7 @@ export default function PassageEditor({ serviceId, inline, passage, liveText, dr
                     {reported.includes(language) && <span className="text-sm text-[var(--harmoni-gold-text)]"> · Reported</span>}
                 </span>
                 <span className="text-xs text-[var(--harmoni-secondary)]">{draftChanges?.[language] === undefined ? 'Unchanged' : 'Changed'}</span>
-                <textarea ref={language === initialLanguage ? firstField : undefined} className={field} rows={3} lang={language} disabled={Boolean(draft.pending) || busy}
+                <textarea ref={language === initialLanguage ? firstField : undefined} className={field} rows={3} lang={language} readOnly={!live} disabled={Boolean(draft.pending) || busy}
                     aria-label={`${languageLabels[language]} (${language.toUpperCase()})`} value={draft.edited[language]}
                     onChange={(event) => onUpdate({ ...draft, edited: { ...draft.edited, [language]: event.target.value } })} />
             </label>
@@ -315,12 +307,8 @@ export default function PassageEditor({ serviceId, inline, passage, liveText, dr
         <div className={`grid min-h-0 min-w-0 gap-3 p-3 ${inline && !draft ? '' : 'overflow-y-auto overscroll-contain'}`}>
             {fields}
             {!draft && <BilingualText text={passage} labelled />}
-            {liveText && (liveText.id !== passage.id || liveText.en !== passage.en) && <details className="grid gap-1 text-sm">
-                <summary className="min-h-11 cursor-pointer content-center font-semibold">Live wording before private review</summary>
-                <BilingualText text={liveText} labelled />
-            </details>}
             <ClipPlayer serviceId={serviceId} passage={passage} onEdit={canStartEdit ? () => revealEditor(onEdit) : undefined} onFlag={onFlag}
-                allowFlag={!draft && !report && canWrite && !busy && !editorial} />
+                allowFlag={!draft && !report && canWrite && !busy} />
             {report && <section className="grid gap-2 rounded-md border border-[var(--harmoni-divider)] p-3" aria-label="Private flag details">
                 <h3 className="font-semibold">{report.source === 'audience' ? 'Audience flag' : 'Verifier flag'}</h3>
                 <p className="text-sm">Reported revision {report.observed_revision} · Current revision {passage.revision}</p>
@@ -337,11 +325,11 @@ export default function PassageEditor({ serviceId, inline, passage, liveText, dr
                     <h4 className="text-sm font-semibold">Reported wording</h4>
                     <BilingualText text={report.reported} labelled />
                 </div>}
-                {report.state === 'open' && !draft?.pending && <details>
+                {live && report.state === 'open' && !draft?.pending && <details>
                     <summary className="min-h-11 cursor-pointer content-center text-sm font-semibold underline underline-offset-4">Other flag actions</summary>
                     <div className="flex flex-wrap gap-2">
-                        <button className={secondary} type="button" disabled={!canAdjudicate || busy} onClick={() => onDisposition('resolved')}>Resolve without editing</button>
-                        <button className={secondary} type="button" disabled={!canAdjudicate || busy} onClick={() => onDisposition('dismissed')}>Dismiss flag</button>
+                        <button className={secondary} type="button" disabled={!canWrite || busy} onClick={() => onDisposition('resolved')}>Resolve without editing</button>
+                        <button className={secondary} type="button" disabled={!canWrite || busy} onClick={() => onDisposition('dismissed')}>Dismiss flag</button>
                     </div>
                 </details>}
             </section>}
@@ -353,12 +341,12 @@ export default function PassageEditor({ serviceId, inline, passage, liveText, dr
                     <p className="text-xs font-semibold">Suggested {languageLabels[language]}</p>
                     <p lang={language} className="break-words">{suggestion.changes[language]}</p>
                 </div>)}
-                <div className="flex flex-wrap gap-2">
+                {canStartEdit && <div className="flex flex-wrap gap-2">
                     <button className={primary} type="button" disabled={!canWrite || busy || suggestion.base_revision !== passage.revision}
-                        onClick={() => onUseSuggestion(true)}>{editorial ? 'Accept into private draft' : 'Accept and publish'}</button>
-                    {canStartEdit && <button className={secondary} type="button" disabled={busy} onClick={() => revealEditor(() => onUseSuggestion(false))}>Edit first</button>}
-                    <button className={secondary} type="button" disabled={!canAdjudicate || busy} onClick={() => onDisposition('dismissed')}>Dismiss suggestion</button>
-                </div>
+                        onClick={() => onUseSuggestion(true)}>Accept and publish</button>
+                    <button className={secondary} type="button" disabled={busy} onClick={() => revealEditor(() => onUseSuggestion(false))}>Edit first</button>
+                    <button className={secondary} type="button" disabled={!canWrite || busy} onClick={() => onDisposition('dismissed')}>Dismiss suggestion</button>
+                </div>}
             </section>}
             {receipt && <div className="flex flex-wrap items-center gap-2" role="status">
                 <span>{receipt}</span>
@@ -367,18 +355,18 @@ export default function PassageEditor({ serviceId, inline, passage, liveText, dr
             {onNextReport && <button className={`${secondary} justify-self-start`} type="button" disabled={busy} onClick={onNextReport}>Next flag</button>}
             {notice && <p className="break-words text-sm" role="status">{notice}</p>}
             {draft && !ready && <p role="status" className="text-sm">Draft in this tab. Reconnect to check the current revision.</p>}
-            {draft && ready && !canWrite && <p role="status" className="text-sm">{livePaused
+            {draft && ready && !canWrite && <p role="status" className="text-sm">{live
                 ? 'Publishing is paused. Your draft stays in this tab until the booth is ready.'
                 : 'Live publishing is closed. Your unsent changes remain in this tab.'}</p>}
         </div>
         {draft && <div className="flex max-h-[45%] shrink-0 flex-wrap items-center gap-x-2 overflow-y-auto border-t border-[var(--harmoni-divider)] px-2 py-1 pb-[max(.25rem,env(safe-area-inset-bottom))]">
-            {report?.state === 'open' && !draft.pending && !changedReport && <label className="flex min-h-11 w-full cursor-pointer items-center gap-2 text-sm font-semibold">
+            {live && report?.state === 'open' && !draft.pending && !changedReport && <label className="flex min-h-11 w-full cursor-pointer items-center gap-2 text-sm font-semibold">
                 <input type="checkbox" className="size-5 shrink-0 accent-[var(--harmoni-primary)]" checked={Boolean(draft.caseTarget)}
                     disabled={busy} onChange={(event) => onReconcileReport(event.currentTarget.checked)} />
-                {editorial ? 'Resolve when saved' : 'Resolve when published'}
+                Resolve when published
             </label>}
-            <button className={primary} type="button" disabled={busy || !ready || (!draft.pending && (!canWrite || !dirty || changedSinceDraft || changedReport))}
-                onClick={onSave}>{busy ? 'Working…' : draft.pending ? 'Check publication' : saveLabel}</button>
+            {(live || draft.pending) && <button className={primary} type="button" disabled={busy || !ready || (!draft.pending && (!canWrite || !dirty || changedSinceDraft || changedReport))}
+                onClick={onSave}>{busy ? 'Working…' : draft.pending ? 'Check publication' : saveLabel}</button>}
             <button className={quiet} type="button" disabled={busy || Boolean(draft.pending)} onClick={() => {
                 if (!dirty || window.confirm('Discard your unsent changes to this passage?')) onDiscard();
             }}>Discard draft</button>

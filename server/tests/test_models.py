@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 import models
-from models import ActiveSession, ConnectionManager
+from models import ActiveSession
 
 
 class TestActiveSession:
@@ -38,82 +38,71 @@ class TestActiveSession:
 class TestConnectionManager:
     """Tests for ConnectionManager WebSocket pool management."""
 
-    @pytest.mark.asyncio
-    async def test_connect_client(self, manager, mock_websocket):
-        """Connecting a client should add it to active_connections."""
-        await manager.connect(mock_websocket, is_admin=False)
-        assert mock_websocket in manager.active_connections
+    def test_connect_client(self, manager, mock_websocket) -> None:
+        manager.connect_reader(mock_websocket, "first")
+        assert manager.listener_counts() == {"active_clients": 1, "waiting_clients": 0}
         assert mock_websocket not in manager.admin_connections
 
     @pytest.mark.asyncio
-    async def test_connect_admin(self, manager, mock_websocket):
-        """Connecting an admin should add it to admin_connections."""
-        await manager.connect(mock_websocket, is_admin=True)
+    async def test_connect_admin(self, manager, mock_websocket, session) -> None:
+        await manager.connect_admin_captions(mock_websocket, session)
         assert mock_websocket in manager.admin_connections
-        assert mock_websocket not in manager.active_connections
+        assert manager.listener_counts()["active_clients"] == 0
+
+    def test_disconnect_client(self, manager, mock_websocket) -> None:
+        manager.connect_reader(mock_websocket, "first")
+        manager.disconnect_reader(mock_websocket)
+        assert manager.listener_counts()["active_clients"] == 0
 
     @pytest.mark.asyncio
-    async def test_disconnect_client(self, manager, mock_websocket):
-        """Disconnecting a client should remove it from the pool."""
-        await manager.connect(mock_websocket, is_admin=False)
-        manager.disconnect(mock_websocket, is_admin=False)
-        assert mock_websocket not in manager.active_connections
-
-    @pytest.mark.asyncio
-    async def test_disconnect_admin(self, manager, mock_websocket):
-        """Disconnecting an admin should remove it from the pool."""
-        await manager.connect(mock_websocket, is_admin=True)
-        manager.disconnect(mock_websocket, is_admin=True)
+    async def test_disconnect_admin(self, manager, mock_websocket, session) -> None:
+        await manager.connect_admin_captions(mock_websocket, session)
+        await manager.disconnect_admin_captions(mock_websocket)
         assert mock_websocket not in manager.admin_connections
 
     @pytest.mark.asyncio
-    async def test_disconnect_nonexistent_is_safe(self, manager, mock_websocket):
-        """Disconnecting a websocket that was never connected should not raise."""
-        manager.disconnect(mock_websocket, is_admin=False)
-        manager.disconnect(mock_websocket, is_admin=True)
+    async def test_disconnect_nonexistent_is_safe(self, manager, mock_websocket) -> None:
+        manager.disconnect_reader(mock_websocket)
+        await manager.disconnect_admin_captions(mock_websocket)
 
     @pytest.mark.asyncio
-    async def test_broadcast_sends_to_all(self, manager):
-        """broadcast() should send the message to both clients and admins."""
-        client_ws = AsyncMock()
-        admin_ws = AsyncMock()
-        await manager.connect(client_ws, is_admin=False)
-        await manager.connect(admin_ws, is_admin=True)
+    async def test_raw_captions_reach_only_admins(self, manager, session) -> None:
+        reader = AsyncMock()
+        admin = AsyncMock()
+        manager.connect_reader(reader, "first")
+        await manager.connect_admin_captions(admin, session)
+        admin.send_json.reset_mock()
 
-        client_ws.send_json.reset_mock()
-        admin_ws.send_json.reset_mock()
-
-        message = {"type": "test", "data": "hello"}
+        message = {"tokens": [{"text": "Admin only", "is_final": True}]}
         await manager.broadcast(message)
 
-        client_ws.send_json.assert_called_once_with(message)
-        admin_ws.send_json.assert_called_once_with(message)
+        reader.send_json.assert_not_awaited()
+        admin.send_json.assert_awaited_once_with(message)
 
     @pytest.mark.asyncio
-    async def test_broadcast_cleans_dead_connections(self, manager):
-        """Dead connections (raised exceptions) should be removed after broadcast."""
+    async def test_broadcast_cleans_dead_connections(self, manager, session) -> None:
         alive_ws = AsyncMock()
         dead_ws = AsyncMock()
-        async def raise_conn_closed(*args, **kwargs):
-            raise Exception("Connection closed")
-        dead_ws.send_json.side_effect = raise_conn_closed
-
-        await manager.connect(alive_ws, is_admin=False)
-        await manager.connect(dead_ws, is_admin=False)
+        await manager.connect_admin_captions(alive_ws, session)
+        await manager.connect_admin_captions(dead_ws, session)
+        dead_ws.send_json.side_effect = ConnectionError("Connection closed")
 
         await manager.broadcast({"test": True})
 
-        assert alive_ws in manager.active_connections
-        assert dead_ws not in manager.active_connections
+        assert alive_ws in manager.admin_connections
+        assert dead_ws not in manager.admin_connections
 
     @pytest.mark.asyncio
-    async def test_slow_browser_receives_reconnect_without_blocking_healthy_delivery(self, manager, monkeypatch):
+    async def test_slow_browser_receives_reconnect_without_blocking_healthy_delivery(
+        self, manager, monkeypatch, session,
+    ) -> None:
         monkeypatch.setattr(models, "BROWSER_SEND_TIMEOUT_SECONDS", 0.05)
         healthy_delivered = asyncio.Event()
         healthy = AsyncMock()
         slow = AsyncMock()
-        await manager.connect(healthy)
-        await manager.connect(slow)
+        await manager.connect_admin_captions(healthy, session)
+        await manager.connect_admin_captions(slow, session)
+        healthy.send_json.reset_mock()
 
         async def slow_send(_message):
             await asyncio.Event().wait()
@@ -130,31 +119,23 @@ class TestConnectionManager:
         await asyncio.wait_for(delivery, 1)
         await manager.broadcast(second)
 
-        assert slow not in manager.active_connections
+        assert slow not in manager.admin_connections
         assert [call.args[0] for call in healthy.send_json.await_args_list] == [first, second]
         assert slow.close.await_args.kwargs["code"] == 1013
 
     @pytest.mark.asyncio
-    async def test_kick_unauthorized_closes_all_clients(self, manager):
-        """kick_unauthorized should close all client connections with code 1008."""
-        ws1 = AsyncMock()
-        ws2 = AsyncMock()
-        admin_ws = AsyncMock()
+    async def test_revoke_readers_clears_live_and_waiting_only(self, manager, session) -> None:
+        first, duplicate, admin = AsyncMock(), AsyncMock(), AsyncMock()
+        manager.connect_reader(first, "first")
+        manager.connect_reader(duplicate, "first")
+        manager.reader_resolved("second", "waiting")
+        await manager.connect_admin_captions(admin, session)
+        assert manager.listener_counts() == {"active_clients": 2, "waiting_clients": 1}
 
-        await manager.connect(ws1, is_admin=False)
-        await manager.connect(ws2, is_admin=False)
-        await manager.connect(admin_ws, is_admin=True)
-
-        await manager.kick_unauthorized()
-
-        # All clients removed
-        assert len(manager.active_connections) == 0
-        # Clients were closed with code 1008 (Policy Violation)
-        ws1.close.assert_called_once_with(code=1008, reason="Token revoked")
-        ws2.close.assert_called_once_with(code=1008, reason="Token revoked")
-        # Admins are immune — NOT closed
-        admin_ws.close.assert_not_called()
-        assert admin_ws in manager.admin_connections
+        assert set(manager.revoke_readers()) == {first, duplicate}
+        assert manager.listener_counts() == {"active_clients": 0, "waiting_clients": 0}
+        admin.close.assert_not_awaited()
+        assert admin in manager.admin_connections
 
     @pytest.mark.asyncio
     async def test_connect_viz(self, manager, mock_websocket):

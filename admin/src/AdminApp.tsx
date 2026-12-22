@@ -55,7 +55,6 @@ interface HostStatus {
         audio_backlog_seconds?: number | null;
         delayed?: boolean;
     } | null;
-    handoff?: { text: string; eligibility: string; audio: string };
     active_clients?: number;
     waiting_clients?: number;
     active_admins?: number;
@@ -93,10 +92,6 @@ const serviceWeekday = new Intl.DateTimeFormat('en-SG', { timeZone: SINGAPORE, w
 function initialDesk(): Desk {
     const desk = new URL(window.location.href).searchParams.get('desk');
     return desk === 'verifiers' || desk === 'rehearsal' ? desk : 'live';
-}
-
-function handoffLabel(value: string) {
-    return value.charAt(0).toUpperCase() + value.slice(1).replace(/_/g, ' ');
 }
 
 function CopyButton({ label, onClick, disabled }: { label: string; onClick: () => void; disabled?: boolean }) {
@@ -939,11 +934,6 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
                                     <dt className="break-words text-harmoni-muted">{recordingName(item)} audio</dt>
                                     <dd className={recordingTone(reachable ? item.state : undefined)}>{reachable ? recordingLabel(item.state, item.problem) : 'Unavailable'}</dd>
                                 </div>)}
-                                {status?.service?.state === 'ended' && status.handoff && <>
-                                    <dt className="text-harmoni-muted">Hosted transcript</dt><dd>{handoffLabel(status.handoff.text)}</dd>
-                                    <dt className="text-harmoni-muted">Hosted reader access</dt><dd>{handoffLabel(status.handoff.eligibility)}</dd>
-                                    <dt className="text-harmoni-muted">Hosted verifier clips</dt><dd>{handoffLabel(status.handoff.audio)}</dd>
-                                </>}
                                 <dt className="text-harmoni-muted">Connected admins</dt><dd>{reachable ? admins : 'Unavailable'}</dd>
                             </dl>
                         </section>

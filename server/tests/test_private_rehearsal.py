@@ -125,9 +125,11 @@ def test_rehearsal_runs_from_first_audio_frame_without_publishing_to_listeners(
     token = get_access_token(rehearsal_client)
     before = main.session_state.model_dump()
 
-    with rehearsal_client.websocket_connect("/ws/listen") as audience:
-        audience.send_json({"token": main.session_state.admin_token})
-        assert audience.receive_json()["caption_state"] == "standby"
+    with rehearsal_client.websocket_connect("/ws/admin/captions") as captions:
+        captions.send_json({"token": token})
+        assert captions.receive_json()["caption_state"] == "standby"
+        assert captions.receive_json()["tokens"] == []
+        assert captions.receive_json()["type"] == "health"
         for _ in range(2):
             with rehearsal_client.websocket_connect("/ws/admin/rehearsal") as socket:
                 socket.send_json({"token": token, "filename": "test sermon.wav"})
@@ -141,7 +143,7 @@ def test_rehearsal_runs_from_first_audio_frame_without_publishing_to_listeners(
 
         public_caption = {"tokens": [{"text": "Public caption", "is_final": True}]}
         rehearsal_client.portal.call(main.manager.broadcast, public_caption)
-        assert audience.receive_json() == public_caption
+        assert captions.receive_json() == public_caption
 
     assert main.session_state.model_dump() == before
     assert len(upstream_runs) == 2
@@ -253,9 +255,11 @@ def test_mixer_meter_reports_current_levels_without_starting_a_rehearsal(
         main.session_state.audio_input_levels = levels
         main.session_state.audio_last_received_ts = time.time()
 
-    with rehearsal_client.websocket_connect("/ws/listen") as audience:
-        audience.send_json({"token": main.session_state.admin_token})
-        assert audience.receive_json()["caption_state"] == "standby"
+    with rehearsal_client.websocket_connect("/ws/admin/captions") as captions:
+        captions.send_json({"token": token})
+        assert captions.receive_json()["caption_state"] == "standby"
+        assert captions.receive_json()["tokens"] == []
+        assert captions.receive_json()["type"] == "health"
         with rehearsal_client.websocket_connect("/ws/admin/rehearsal") as meter:
             meter.send_json({"access_token": token, "source": {"type": "mixer"}, "meter_only": True})
             assert meter.receive_json() == {"type": "meter", "signal": "waiting", "level": 0, "levels": []}
@@ -269,7 +273,7 @@ def test_mixer_meter_reports_current_levels_without_starting_a_rehearsal(
             assert disconnect.value.code == 1000
         public_caption = {"tokens": [{"text": "The public stream stayed open", "is_final": True}]}
         rehearsal_client.portal.call(main.manager.broadcast, public_caption)
-        assert audience.receive_json() == public_caption
+        assert captions.receive_json() == public_caption
 
     assert not main.session_state.soniox_activated
     assert main.session_state.rehearsal_queue is None

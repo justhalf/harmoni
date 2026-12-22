@@ -90,9 +90,7 @@ try {
     [void][IO.Directory]::CreateDirectory($server)
     Get-ChildItem -LiteralPath (Join-Path $repository 'server') -File -Filter '*.py' |
         Where-Object Name -NotLike 'test_*' | Copy-Item -Destination $server
-    foreach ($file in @('requirements.txt', 'hosted_requirements.txt')) {
-        Copy-Item -LiteralPath (Join-Path $repository "server/$file") -Destination $server
-    }
+    Copy-Item -LiteralPath (Join-Path $repository 'server/requirements.txt') -Destination $server
     Copy-Item -LiteralPath (Join-Path $repository 'deploy/windows/launcher/runtime.py') -Destination $server
     Copy-Item -LiteralPath (Join-Path $repository 'LICENSE') -Destination (Join-Path $licenses 'Harmoni-LICENSE.txt')
     Copy-Item -LiteralPath (Join-Path $repository 'deploy/windows/package/THIRD-PARTY.md') -Destination $licenses
@@ -157,7 +155,7 @@ try {
     $env:HARMONI_JWT_SECRET = 'windows-package-signing-secret-test-only'
     $env:HARMONI_DATA_DIR = Join-Path $staging 'test-runtime'
     try {
-        & (Join-Path $nativeRuntime 'python.exe') -B -c 'import main, pyaudio, numpy, soxr, soniox, qrcode, PIL, reportlab'
+        & (Join-Path $nativeRuntime 'python.exe') -B -c 'import main, pyaudio, numpy, soxr, soniox, qrcode, PIL'
         Check-Exit 'The private interpreter cannot import the installed runtime.'
     } finally {
         Remove-Item Env:\ADMIN_PASSWORD -ErrorAction SilentlyContinue

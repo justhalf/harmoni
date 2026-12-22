@@ -736,7 +736,7 @@ try {
             $height = if ($width -eq 1024) { 560 } else { 590 }
             $form.Size = [Drawing.Size]::Add([Drawing.Size]::new($width,$height), $frameSize)
             $form.PerformLayout()
-            $snapshot = @{ state = 'standby'; handoff = @{ text = 'unavailable' } }
+            $snapshot = @{ state = 'standby' }
             $ui.status = @{ phase = 'running'; fresh = $true; snapshot = $snapshot; routes = @{} }
             Show-Status
             if ($stageList[1].Text -cne 'Before KU1' -or $statusHeading.Text -cne 'Go to the Admin Dashboard' -or

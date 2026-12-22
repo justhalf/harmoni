@@ -7,12 +7,12 @@
 3. Rehearse cancellation before KU1, KU1-only, KU1/KU2, a custom service and a stale skip. Verify recordings and local Admin recovery. Open Viewer and Verifier on external phones. Have a second maintainer restore the stopped test booth without starting a second connector.
 4. Record the revision, Windows and browser versions, audio source and channels, Soniox region, nginx and tunnel profile, observed outcomes and outstanding defects in the private booth record.
 
-For this host update, [qualify with the archive off](booth-archive.md). Hosted Verifier access requires a separate, matched online rollout. Verify the access acknowledgement and check for duplicate names and the intended access scope in **Verifiers Dashboard**. Replace a pending invitation to give it a fresh 200-hour acceptance window. Check each device’s access and reapply any revocations after a restore.
+For this host update, [qualify with the archive off](booth-archive.md). Sign in with a test invitation. Check for duplicate names and the intended access scope in **Verifiers Dashboard**. Replace a pending invitation to give it a fresh 200-hour acceptance window. Check each device’s access and reapply any revocations after a restore.
 
 ## Repair and recovery
 
 - **Repair**. With Harmoni stopped, choose **Maintenance → Repair installation**. The cached package restores program files and shortcuts. If the cache is unavailable, run the same version’s verified installer with `-InstallAction Repair`. After either route, open the Control Panel and choose **Test locally** before hosting.
-- **Backup**. Before a host upgrade, stop hosting and keep the working installer, ProgramData site profile, protected operator preferences, recordings and manifests, transcript database, service-day transitions, transfer outbox, archive settings and sync receipts. Restrict access to maintainers.
+- **Backup**. Before a host upgrade, stop hosting and keep the working installer, ProgramData site profile, protected operator preferences, recordings and manifests, transcript database, service-day transitions, journal, archive settings and sync receipts. Restrict access to maintainers.
 - **Rollback**. Stop hosting and run the previous release’s verified installer. Restore its matching backup. On a different Windows profile, set up the protected credentials again. Check recordings, site routes and access revocations before reopening the booth.
 - **Removal**. Running the installer with `-InstallAction Uninstall` removes Harmoni and its dedicated services while retaining operational data.
 
@@ -49,7 +49,7 @@ The Control Panel has its own small ZIP. The panel view, settings and update dia
 
 The panel fingerprint is independent of the host fingerprint used for website compatibility. For a live panel restart, the updater verifies that only this component changed and the target websites match the active content, including any previous website update. The elevated installer checks the archive against the panel file list and the full set of release fingerprints before replacing files. A booth that skipped a host change still needs to shut down.
 
-To publish a qualified build, run **Windows qualification package** on the tested main commit with a new version such as `v1.2.3` and enable **Publish a stable Windows update from main to GitHub Releases**. The workflow publishes the full installer, website ZIP, release record, nine component ZIPs and their checksums. Publish the complete set so even a booth several versions behind can select only the downloads it needs. The website ZIP filename includes the aggregate host fingerprint. Each component ZIP filename identifies the contents of that component. Keep the version tag unique. Development commits, workflow artifacts, draft releases and prereleases are excluded from update checks. Deploy hosted archive changes separately.
+To publish a qualified build, run **Windows qualification package** on the tested main commit with a new version such as `v1.2.3` and enable **Publish a stable Windows update from main to GitHub Releases**. The workflow publishes the full installer, website ZIP, release record, nine component ZIPs and their checksums. Publish the complete set so even a booth several versions behind can select only the downloads it needs. The website ZIP filename includes the aggregate host fingerprint. Each component ZIP filename identifies the contents of that component. Keep the version tag unique. Development commits, workflow artifacts, draft releases and prereleases are excluded from update checks.
 
 ## Website rollback
 

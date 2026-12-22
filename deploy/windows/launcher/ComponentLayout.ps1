@@ -21,7 +21,7 @@ function Get-HarmoniFilePart([string]$Path) {
         '^(admin|client|verifier)/dist/.+$' { return 'web' }
         '^(server/[^/]+\.py|deploy/windows/launcher/(runtime|audio_setup)\.py)$' { return 'server' }
         '^((deploy/windows|help)/site-profile\.example\.json|deploy/windows/nginx/Render-Config\.ps1)$' { return 'config' }
-        '^(server/(hosted_)?requirements\.txt|deploy/windows/package/requirements-win-x64\.txt|wheel-manifest\.json)$' { return 'packages' }
+        '^(server/requirements\.txt|deploy/windows/package/requirements-win-x64\.txt|wheel-manifest\.json)$' { return 'packages' }
         '^runtime/site-packages/((bin|Scripts)/|(.*/)?__pycache__/|.*\.py[co]$)' { throw 'Unexpected Python build output.' }
         '^runtime/site-packages/.+$' { return 'packages' }
         '^runtime/.+$' { return 'python' }

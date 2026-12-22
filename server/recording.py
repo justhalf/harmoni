@@ -25,7 +25,7 @@ from clip_result import PassageClip
 logger = logging.getLogger("harmoni")
 RECORDING_FLUSH_INTERVAL = 2.0
 MAX_CLIP_SECONDS = 45
-# Keep the WAV payload inside the archive audio attachment limit.
+# Bound the size of each private WAV response, even for long stereo passages.
 MAX_CLIP_BYTES = 4 * 1024 * 1024
 MAX_CLIP_SAMPLE_RATE = 48000
 

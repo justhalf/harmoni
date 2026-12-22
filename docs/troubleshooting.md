@@ -18,7 +18,7 @@ Choose **Details** to expand the panel and see recent checks. Use **Previous** a
 | Both Admin routes fail during a live service | Keep running while rechecking the routes. If the live service must end, choose **Review emergency stop...** from the failure notice. Verify the service name before confirming. | The interrupted service, capture outcome and pending day closure stay separate. |
 | Recording is pending or cannot be verified | Keep the booth PC on. Check space, drive and permissions. Use **Retry recording export** if the controller offers it. | The matching recording is playable and the panel confirms local safety. |
 | A verifier clip is unavailable | Continue checking the passage in text. Flag uncertain wording for a later check. | The same private passage stays available for review. |
-| Hosted transcript is pending | Retain the service and transfer reference. Ask the maintainer to check the separate text and access receipts. | The usual Viewer address can resolve the same service on a separate phone after booth shutdown. |
+| Archive sync is pending after shutdown | Check the service name and date. When D1 is available, use [Sync archive](booth-archive.md) with the server off. | **Synced** confirms the private backup. Public access still requires hosting. |
 
 The live provider receives a keepalive when no audio frames arrive for five seconds. Silent PCM already keeps the stream active. Harmoni skips queued frames that exceed its live latency budget and marks the next affected passage. The recording is written before the provider buffer, so those frames remain available in a healthy local recording. [Soniox connection keepalive](https://docs.soniox.com/stt/rt/connection-keepalive)
 

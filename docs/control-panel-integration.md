@@ -15,7 +15,7 @@ The Windows service wrapper allows 20 seconds for its child to stop. The control
 | Contract | Scope and authority |
 | --- | --- |
 | `GET /health/probe` | Unauthenticated run identity and protocol probe. Fetch with an uncached query, then check the web build and versioned asset for the intended role. |
-| `GET /api/local/status` | Direct loopback with per-launch bearer token. Returns run ID, service day, named services, monotonic sequence, service, provider, recording and hosted statuses. |
+| `GET /api/local/status` | Direct loopback with per-launch bearer token. Returns run ID, service day, named services, monotonic sequence, service, provider and recording statuses. |
 | `POST /api/local/commands` | Same local authorization. Requests carry command ID, run ID, last seen transition sequence and service ID. The backend orders requests against Admin transitions. |
 | `GET /api/local/commands/{command_id}` | Inspect the outcome if acknowledgment was lost before retrying. |
 | Admin audio and rehearsal | Authenticated Admin WS sends audio levels and the initiating private rehearsal. File or live rehearsal is isolated and is released by production start. |
@@ -32,7 +32,7 @@ Use the confirmed service state to select the command behind **Shut down Harmoni
 | 4 · Before KU2 | `skip_ku2` | **Skip KU2 and finish** records the skip for this run, begins shutdown immediately and checks KU1’s recording. |
 | 6 · Finish after KU2 | `close_day` | Verify both recordings and shut down. Show **Safe to shut down the PC** only after local safety checks pass. |
 
-After KU1 the panel shows **Wait for KU2**. The automatic 22:00 Singapore time cutoff leaves that choice open until midnight while the same booth run continues. The cutoff still covers an earlier run after a restart, KU2 and custom services. The panel keeps the last confirmed state and blocks ordinary shutdown while status is stale. If both Admin routes are confirmed unavailable, a named emergency stop interrupts the current service without closing the service day. The panel reports local recording outcomes separately from hosted acknowledgement. The service-day authority and attendance are derived from accepted transitions and explicit joins.
+After KU1 the panel shows **Wait for KU2**. The automatic 22:00 Singapore time cutoff leaves that choice open until midnight while the same booth run continues. The cutoff still covers an earlier run after a restart, KU2 and custom services. The panel keeps the last confirmed state and blocks ordinary shutdown while status is stale. If both Admin routes are confirmed unavailable, a named emergency stop interrupts the current service without closing the service day. The panel reports local recording outcomes independently of [optional D1 sync](booth-archive.md). The service-day authority and attendance are derived from accepted transitions and explicit joins.
 
 If the public connector fails while local Admin is healthy, open local Admin to continue operating the service. **Retry public connector** restarts only the dedicated connector and checks the public routes again.
 

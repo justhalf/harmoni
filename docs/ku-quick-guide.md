@@ -33,7 +33,7 @@ Select **KU2** in Admin and choose **Start session** when ready. Check the live 
 
 After KU2, choose **Shut down Harmoni... → Shut down Harmoni** in the panel. A KU1-only finish already started shutdown.
 
-Keep the PC on while Harmoni checks the recordings. Wait for **Safe to shut down the PC** for this run. Hosted receipts appear separately. Select **Open Recordings folder** to check the files, then **Close Harmoni Control Panel**. Use **Start server for a new run** only if you intend to host again.
+Keep the PC on while Harmoni checks the recordings. Wait for **Safe to shut down the PC** for this run. Select **Open Recordings folder** to check the files, then **Close Harmoni Control Panel**. Use **Start server for a new run** only if you intend to host again.
 
 ## If Admin is already open
 

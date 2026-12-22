@@ -601,8 +601,6 @@ try {
                 $probePath = Join-Path $probeRoot ("local-probe-" + $runId)
                 $values.HARMONI_DATA_DIR = Join-Path $probePath 'data'
                 $values.HARMONI_RECORDINGS_DIR = Join-Path $probePath 'recordings'
-                $values.HARMONI_ARCHIVE_URL = ''
-                $values.HARMONI_ARCHIVE_MAINTENANCE_URL = ''
                 $values.HARMONI_LOCAL_PROBE = '1'
             }
             Write-ControllerStep 'Starting the audio server...'

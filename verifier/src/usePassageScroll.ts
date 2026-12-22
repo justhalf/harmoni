@@ -19,7 +19,7 @@ function bottom(pane: HTMLElement) {
     return Math.max(0, pane.scrollHeight - pane.clientHeight);
 }
 
-export function usePassageScroll(latestOrder: number, editorial: boolean, inQueue: boolean) {
+export function usePassageScroll(latestOrder: number, hasEnded: boolean, inQueue: boolean) {
     const list = useRef<HTMLDivElement>(null);
     const anchor = useRef<Anchor | undefined>(undefined);
     const position = useRef(0);
@@ -52,7 +52,7 @@ export function usePassageScroll(latestOrder: number, editorial: boolean, inQueu
         const node = event.currentTarget;
         // Keep the last auto-follow position across tiny events. A programmatic
         // scroll or a clamp after resizing should never count as manual motion.
-        if (editorial || pausedAt !== undefined) {
+        if (hasEnded || pausedAt !== undefined) {
             if (node.scrollTop !== position.current) {
                 position.current = node.scrollTop;
                 anchor.current = firstVisible(node);
@@ -72,7 +72,7 @@ export function usePassageScroll(latestOrder: number, editorial: boolean, inQueu
             pause();
             return;
         }
-        if (!editorial && pausedAt === undefined) {
+        if (!hasEnded && pausedAt === undefined) {
             node.scrollTop = edge;
             anchor.current = undefined;
         } else if (target) {

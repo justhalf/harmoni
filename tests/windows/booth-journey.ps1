@@ -197,7 +197,6 @@ try {
     $frameSize = [Drawing.Size]::Subtract($form.Size, $form.ClientSize)
     $snapshot = @{
         run_id = 'fixture'; sequence = 1; state = 'standby'
-        handoff = @{ text = 'unavailable'; eligibility = 'unavailable'; audio = 'unavailable' }
         input = @{ signal = 'moving' }; captions = @{ caption_state = 'live' }
     }
     $status = @{ phase = 'running'; fresh = $true; snapshot = $snapshot; routes = @{} }

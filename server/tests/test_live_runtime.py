@@ -110,20 +110,8 @@ def test_live_correction_replays_to_same_service_and_local_controls_keep_scope(m
         assert admin.post("/api/admin/session/toggle", headers=credentials, json=changed).status_code == 409
         assert not session.soniox_activated
         assert admin.post("/api/admin/session/toggle", headers=credentials, json=start).status_code == 200
-        monkeypatch.setenv("HARMONI_EMAIL_SERVICES", "")
         selected = spare.post("/api/viewer/resolve", json={"passphrase": session.admin_token}).json()["service"]
-        assert selected["service_id"] == sid and selected["email_delivery"] == "disabled"
-        subscriptions = f"/api/viewer/services/{sid}/subscriptions"
-        opt_in = {"action_id": "mail-test", "email": "test@example.org", "consent": True}
-        assert spare.post(subscriptions, json=opt_in).status_code == 409
-        with main.store.connection() as db:
-            assert not db.execute("SELECT 1 FROM hosted_subscriptions WHERE service_id=?", (sid,)).fetchone()
-        monkeypatch.setenv("HARMONI_EMAIL_SERVICES", sid)
-        monkeypatch.setenv("HARMONI_ARCHIVE_URL", "https://archive.example.org")
-        monkeypatch.setenv("HARMONI_ARCHIVE_KEY", "k" * 32)
-        # Legacy mail credentials must not opt a booth into collecting addresses.
-        assert spare.post(subscriptions, json=opt_in).status_code == 409
-        monkeypatch.setenv("HARMONI_ARCHIVE_URL", "")
+        assert selected["service_id"] == sid and "email_delivery" not in selected
 
         async def publish_sample():
             captured = session.record_audio(b"\x01\x00" * 1600, session.session_start_ts + 0.1)
@@ -174,22 +162,9 @@ def test_live_correction_replays_to_same_service_and_local_controls_keep_scope(m
             subtitle = admin.get(subtitle_path, headers=credentials)
             assert subtitle.status_code == 200 and "00:00:00,100" in subtitle.text and wording in subtitle.text
         snapshot = admin.get("/api/local/status", headers=local).json()
-        # No enrolled archive means no transfer work, even after a credential change.
-        # The operator and verifier should see the same availability.
-        editorial = f"/api/verifier/services/{sid}/editorial"
-        assert main.archive_transfer.status(sid)["transcript"]["state"] == "not_queued"
-        with main.store.connection() as db:
-            assert not db.execute("SELECT 1 FROM transfer_outbox WHERE service_id=?", (sid,)).fetchone()
-        assert set(snapshot["handoff"].values()) == {"unavailable"}
-        assert verifier.get(editorial).json()["handoff"] == "unavailable"
-        with monkeypatch.context() as configured:
-            configured.setenv("HARMONI_ARCHIVE_URL", "https://archive.example.org")
-            configured.setenv("HARMONI_ARCHIVE_KEY", "incomplete")
-            assert verifier.get(editorial).json()["handoff"] == "unavailable"
-            configured.setenv("HARMONI_ARCHIVE_KEY", "k" * 32)
-            assert admin.get("/api/local/status", headers=local).json()["handoff"]["text"] == "unavailable"
-            review = verifier.get(editorial).json()
-            assert review["handoff"] == "unavailable" and not review["ready"]
+        assert "handoff" not in snapshot
+        assert verifier.get(f"/api/verifier/services/{sid}/editorial").status_code == 404
+        assert main.app.state.archive is None and main.store.journal is None
         first_export, = tmp_path.rglob("*.wav")
         expected_audio = first_export.read_bytes()
         second = admin.post("/api/admin/services", json={"name": "KU2"}, headers=credentials).json()["service_id"]
@@ -224,3 +199,19 @@ def test_live_correction_replays_to_same_service_and_local_controls_keep_scope(m
         assert first_export.read_bytes() == expected_audio
         assert {row["service_name"] for row in recovered.json()["recordings"]} == {"KU1", "KU2"}
         assert admin.get(f"/api/local/commands/{command['command_id']}", headers=local).json()["local_safe"]
+
+
+def test_retired_archive_and_delivery_endpoints_are_absent(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HARMONI_ARCHIVE_URL", "https://unused.invalid")
+    monkeypatch.setenv("HARMONI_ARCHIVE_KEY", "k" * 32)
+    monkeypatch.setenv("HARMONI_EMAIL_SERVICES", "KU1")
+    client = TestClient(main.app)
+    for method, path in [
+        ("POST", "/api/archive/v1/transfer"),
+        ("POST", "/api/viewer/services/KU1/subscriptions"),
+        ("GET", "/api/viewer/services/KU1/editions/current"),
+        ("GET", "/api/verifier/services/KU1/editorial"),
+        ("POST", "/api/verifier/services/KU1/editorial/drafts"),
+        ("POST", "/api/producer/services/KU1/suggestions"),
+    ]:
+        assert client.request(method, path).status_code == 404, path

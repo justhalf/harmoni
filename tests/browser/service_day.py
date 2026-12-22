@@ -278,7 +278,7 @@ def exercise(browser: Browser, scenario: str, port: int, code: str, local: httpx
         expect(button(reader, "Bilingual PDF and email delivery")).to_have_count(0)
         capture(reader, "history-viewer-phone")
         reviewer.reload()
-        expect(reviewer.get_by_role("heading", name="Post-service errata · KU2")).to_be_visible()
+        expect(reviewer.get_by_text("Live editing has ended. This transcript is read-only.", exact=True)).to_be_visible()
         expect(button(reviewer, "Open private draft")).to_have_count(0)
         capture(reviewer, "after-verifier-phone")
         print("H01 H02 H03 | Final captions, separate histories and ended Verifier controls", flush=True)
@@ -306,7 +306,6 @@ def exercise(browser: Browser, scenario: str, port: int, code: str, local: httpx
 
 
 def run(scenario: str) -> None:
-    os.environ["HARMONI_EMAIL_SERVICES"] = ""
     expect.set_options(timeout=12_000)
     with booth(prepare=prepare) as (port, code), sync_playwright() as playwright, httpx.Client(
         base_url=f"http://127.0.0.1:{port}", headers={"Authorization": f"Bearer {LOCAL_SECRET}"},

@@ -6,11 +6,13 @@ The booth serves live captions, verification and recordings through the existing
 
 1. Record the installed versions in **Help → About Harmoni**. Use a [qualified host release](releases-and-migration.md) that supports your installed version. A pull request package is for testing only.
 2. Finish the service, check the local recordings and shut down Harmoni. Keep the previous installer and a protected backup of the site profile, operator settings, service database, pending work, receipts and recordings.
-3. Use **Updates → Check now**. When the host download is ready, choose **Close panel and install**. Use the same AV Windows account. Website or panel updates alone cannot add this support.
+3. For a supported release, use **Updates → Check now**. When the host download is ready, choose **Close panel and install**. Use the same AV Windows account. Website or panel updates alone cannot add this support.
 4. Reopen the Control Panel. Check the versions, recording folder, audio input and tunnel destinations. Choose **Maintenance → Test locally** and verify all three sites.
 5. Choose **Start server** and check **See public links → Test public links**. On cellular data check the existing Viewer and Verifier links. Test the mixer in private rehearsal. Verify shutdown and a second start outside service time.
 
-Stop here. With the archive off, no archive prompts or sync controls appear. Earlier services stay local. Starting, ending and reconnecting to KU2 use the booth directly. If the booth and Worker are both offline, a new Viewer cannot connect. There is no separate static rerouter.
+**Upgrading a test installation.** Earlier test builds that require ReportLab during their update check need the full verified setup EXE once in step 3. Run it over the existing installation while stopped. It removes unmodified obsolete program files when it can verify them against the previous repair package. Keep the original database intact. Old queued transfers stay local and are never imported into D1. Reopen existing browser tabs to load the matching sites.
+
+Stop here. With the archive off, no archive prompts or sync controls appear. Earlier services stay local. Starting, ending and reconnecting to KU2 use the booth directly. New visits need the booth online.
 
 ## After a later archive rollout
 

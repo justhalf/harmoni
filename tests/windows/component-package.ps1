@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $layout = [ordered]@{
     server = 'server/main.py','server/runtime.py','deploy/windows/launcher/runtime.py','deploy/windows/launcher/audio_setup.py'
     config = 'deploy/windows/site-profile.example.json','help/site-profile.example.json','deploy/windows/nginx/Render-Config.ps1'
-    packages = 'server/requirements.txt','server/hosted_requirements.txt','deploy/windows/package/requirements-win-x64.txt',
+    packages = 'server/requirements.txt','deploy/windows/package/requirements-win-x64.txt',
         'wheel-manifest.json','runtime/site-packages/sample/__init__.py','runtime/site-packages/sample.dist-info/RECORD'
     python = 'runtime/python.exe','runtime/python313.zip','runtime/subfolder/library.dll'
     nginx = 'nginx/nginx.exe','nginx/mime.types','licenses/nginx/LICENSE'

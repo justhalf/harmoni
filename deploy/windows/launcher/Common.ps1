@@ -68,7 +68,7 @@ function New-PrivateInvitationKey {
     }
 }
 
-# A desktop environment cannot opt this booth into either archive system.
+# Discard inherited cloud settings, including credentials from old installations.
 # Only a verified DPAPI profile can be injected into the production runtime.
 function Clear-BoothArchiveEnvironment($Start) {
     foreach ($key in @($Start.EnvironmentVariables.Keys)) {

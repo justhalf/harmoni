@@ -7,9 +7,6 @@ export interface Service {
     name: string;
     day: string;
     state: 'prepared' | 'live' | 'ending' | 'ended' | 'interrupted';
-    edition_id: string | null;
-    email_delivery?: 'disabled' | 'pending' | 'ready';
-    archive_editions?: boolean;
 }
 
 export interface Resolution {
@@ -42,13 +39,6 @@ export interface Snapshot {
     service: Service;
     passages: Passage[];
     cursor: number;
-}
-
-export interface Edition {
-    edition_id: string;
-    service_id: string;
-    passages: Passage[];
-    published_at: string;
 }
 
 export type CaptionState = 'starting' | 'live' | 'reconnecting' | 'standby' | 'ended';

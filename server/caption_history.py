@@ -1,4 +1,4 @@
-"""In-memory replay of finalized captions for the current service."""
+"""Admin replay of finalized captions for the current service."""
 
 BOUNDARIES = {"<end>", "<fin>"}
 
@@ -10,7 +10,7 @@ class CaptionHistory:
         self._batches: list[list[dict]] = []
 
     def observe(self, message: dict) -> dict:
-        """Store final tokens and identify their live packet for exact resume."""
+        """Store final tokens and number each batch in the current service."""
         if message.get("type") == "status":
             started_at = message.get("session_started_at")
             if started_at != self._session_started_at:
@@ -34,23 +34,13 @@ class CaptionHistory:
         self._batches.append(tokens)
         return {**message, "caption_sequence": len(self._batches)}
 
-    def snapshot(
-        self,
-        session_started_at: float | None,
-        resume_session: float | None,
-        resume_after: int | None,
-    ) -> dict:
+    def snapshot(self, session_started_at: float | None) -> dict:
         same_service = session_started_at is not None and session_started_at == self._session_started_at
-        sequence = len(self._batches) if same_service else 0
-        # Sequence numbers count completed batches, so the cursor is also the
-        # start index of the first batch the listener has not received.
-        start = 0
-        if resume_session == session_started_at and resume_after is not None and 0 <= resume_after <= sequence:
-            start = resume_after
+        batches = self._batches if same_service else []
         return {
             "type": "caption_history",
             "session_started_at": session_started_at,
-            "caption_sequence": sequence,
+            "caption_sequence": len(batches),
             "discontinuity": False,
-            "tokens": [token for batch in self._batches[start:sequence] for token in batch],
+            "tokens": [token for batch in batches for token in batch],
         }

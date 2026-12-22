@@ -189,44 +189,31 @@ class ArchiveJournal:
         if not previous or previous["body"] != _json(assignments):
             self._record(db, day, sid, "assignments", assignments)
 
-    def verifier_changed(self, db: sqlite3.Connection, sid: str | None, kind: str, version: int) -> None:
-        if kind == "verifier_session" and version == 1:
-            return  # Login credentials stay local. Only device revocations are exported.
+    def verifier_changed(self, db: sqlite3.Connection, sid: str | None, *, revoked: bool) -> None:
         if sid is not None:
             day = self._day(db, sid)
             if day:
                 self._assignments(db, day, sid)
             return
         # A general roster grant cannot enrol someone retroactively after End.
-        revocation = "revok" in kind or "revocation" in kind or "session" in kind
         for head in db.execute(
             """SELECT h.day,h.sid FROM d1_heads h JOIN services s ON s.service_id=h.sid
-               WHERE h.site=? AND (? OR s.state IN ('live','ending'))""", (self.site, revocation),
+               WHERE h.site=? AND (? OR s.state IN ('live','ending'))""", (self.site, revoked),
         ):
             self._assignments(db, head["day"], head["sid"])
 
-    def review_changed(self, db: sqlite3.Connection, sid: str, kind: str, entity: str) -> None:
+    def flag_changed(self, db: sqlite3.Connection, sid: str, case_id: str) -> None:
         day = self._day(db, sid)
         if day is None:
             return
-        if kind in {"flag_report", "flag_disposition"}:
-            case_id = entity
-            if kind == "flag_report":
-                case_id = db.execute("SELECT case_id FROM flag_reports WHERE receipt_id=?", (entity,)).fetchone()[0]
-            case = dict(db.execute(
-                """SELECT case_id,passage_id,observed_revision,source,state,version,resulting_revision
-                   FROM flag_cases WHERE service_id=? AND case_id=?""", (sid, case_id),
-            ).fetchone())
-            case["reports"] = [dict(r) for r in db.execute(
-                "SELECT receipt_id,language FROM flag_reports WHERE case_id=? ORDER BY receipt_id", (case_id,),
-            )]
-            self._record(db, day, sid, "flags", case, item=case_id)
-        elif kind in {"subscription", "subscription_canceled"}:
-            rows = db.execute(
-                """SELECT subscription_id,consent_version,created_at,canceled_at,version
-                   FROM hosted_subscriptions WHERE service_id=? ORDER BY subscription_id""", (sid,),
-            )
-            self._record(db, day, sid, "consents", [dict(r) for r in rows])
+        case = dict(db.execute(
+            """SELECT case_id,passage_id,observed_revision,source,state,version,resulting_revision
+               FROM flag_cases WHERE service_id=? AND case_id=?""", (sid, case_id),
+        ).fetchone())
+        case["reports"] = [dict(r) for r in db.execute(
+            "SELECT receipt_id,language FROM flag_reports WHERE case_id=? ORDER BY receipt_id", (case_id,),
+        )]
+        self._record(db, day, sid, "flags", case, item=case_id)
 
     def change_hint(self) -> str:
         with self._db() as db:
@@ -238,6 +225,7 @@ class ArchiveJournal:
         return "" if row[0] is None else "urgent" if row[0] else "normal"
 
     def _snapshot(self, db: sqlite3.Connection, row: sqlite3.Row) -> str:
+        # Keep the D1 snapshot format stable. The booth collects no subscriptions.
         values: Record = {"flags": [], "passages": [], "consents": []}
         changes = db.execute(
             """SELECT kind,body,digest FROM d1_changes WHERE seq IN (

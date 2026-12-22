@@ -11,7 +11,9 @@ os.environ["ADMIN_PASSWORD"] = "test-admin-password"
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
+from fastapi.testclient import TestClient
 from httpx import AsyncClient, ASGITransport
+from starlette.websockets import WebSocketDisconnect
 from main import app, session_state, manager
 
 
@@ -117,26 +119,25 @@ class TestHealth:
         assert data["caption_state"] == "live"
 
 
-# ============================================================
-# POST /api/verify-token
-# ============================================================
-
-class TestVerifyToken:
-    """Tests for the public token verification endpoint."""
-
+class TestViewerTransport:
     @pytest.mark.asyncio
-    async def test_valid_token(self, client):
-        """Correct passphrase should return valid=true."""
-        res = await client.post("/api/verify-token", json={"token": "blue-ocean-42"})
-        assert res.status_code == 200
-        assert res.json()["valid"] is True
+    async def test_direct_token_check_is_unavailable(self, client) -> None:
+        response = await client.post("/api/verify-token", json={"token": session_state.admin_token})
+        assert response.status_code == 404
 
-    @pytest.mark.asyncio
-    async def test_invalid_token(self, client):
-        """Incorrect passphrase should return valid=false."""
-        res = await client.post("/api/verify-token", json={"token": "wrong-token"})
-        assert res.status_code == 200
-        assert res.json()["valid"] is False
+    def test_passphrase_cannot_open_caption_history(self, monkeypatch, manager) -> None:
+        """An idle or interrupted booth must never replay raw captions to a Viewer."""
+        monkeypatch.setattr("main.manager", manager)
+        assert session_state.current_service_id is None
+        booth = TestClient(app)
+        for path in ("/ws/listen", "/ws/admin/captions"):
+            with booth.websocket_connect(path) as socket:
+                socket.send_json({"token": session_state.admin_token, "caption_history": True})
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    socket.receive_json()
+                assert closed.value.code == 1008
+        assert manager.listener_counts()["active_clients"] == 0
+        assert not manager.admin_connections
 
 
 # ============================================================
@@ -193,20 +194,17 @@ class TestUpdateToken:
 
     @pytest.mark.asyncio
     async def test_update_token_kicks_clients(self, client, admin_token):
-        """Updating the passphrase should kick all connected clients (Lesson #8).
-
-        When the admin changes the session token, kick_unauthorized() must be called
-        to close all existing client WebSocket connections with code 1008. This prevents
-        an infinite reconnect loop with now-invalid tokens.
-        """
-        with patch.object(manager, "kick_unauthorized", new_callable=AsyncMock) as mock_kick:
-            res = await client.post(
-                "/api/admin/token",
-                headers={"Authorization": f"Bearer {admin_token}"},
-                json={"new_token": "rotated-token-77"}
-            )
+        """A revoked reader must stop reconnecting and return to the passphrase prompt."""
+        reader = AsyncMock()
+        manager.connect_reader(reader, "old-access")
+        res = await client.post(
+            "/api/admin/token",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"new_token": "rotated-token-77"}
+        )
         assert res.status_code == 200
-        mock_kick.assert_called_once()
+        reader.close.assert_awaited_once_with(code=1008, reason="Audience passphrase changed.")
+        assert manager.listener_counts()["active_clients"] == 0
 
     @pytest.mark.asyncio
     async def test_update_token_requires_auth(self, client):

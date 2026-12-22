@@ -1,6 +1,6 @@
 # Live service protocol v2
 
-The booth owns live service transitions and settled passage revisions. Send browser requests to the origin that served the app. Use the Viewer and Verifier's own host-scoped cookies. Admin sends its authenticated bearer token. The booth reads and writes the durable SQLite database locally. [Control Panel integration](control-panel-integration.md) · [Hosted review and delivery](hosted-review-and-delivery.md)
+The booth owns live service transitions and settled passage revisions. Send browser requests to the origin that served the app. Use the Viewer and Verifier's own host-scoped cookies. Admin sends its authenticated bearer token. The booth reads and writes the durable SQLite database locally. [Control Panel integration](control-panel-integration.md) · [Booth backup and sync](booth-archive.md)
 
 ## Service and access
 
@@ -18,7 +18,7 @@ The booth owns live service transitions and settled passage revisions. Send brow
 | Verifier | `POST /api/verifier/invitations/preview` with `{"code":"example only"}` | Returns the name, stable verifier ID, scope, accept-by time and server time. A roster invitation returns `all_services: true` and `service: null`. Preview leaves the invitation available for confirmation. |
 | Verifier | `POST /api/verifier/invitations/accept` with the same body | Consumes the invitation, records assignment and issues the verifier cookie. `GET /api/verifier/session` returns the currently effective assignment while its sign-in remains valid. |
 
-Viewer resolution returns `phase`, `service`, `services` and `current_service`. The phases are `auth`, `waiting`, `live`, `ended` and `pending`. For an authorized service, its separate state is `prepared`, `live`, `ending`, `ended` or `interrupted`. A KU1 attendee can keep reading KU1 during the gap and during KU2. A newcomer in the gap waits. A newcomer after confirmed day closure can open the final ended service. Only current live joins establish attendance. The Admin listener total (`active_clients`) includes authenticated waiting browsers (`waiting_clients`). Viewer polls every five seconds while waiting. An inactive waiting browser drops from the count after 15 seconds. Tabs with the same reader credential count once across the switch to live captions. Reader credential validity defaults to 90 days and can be set through `HARMONI_READER_RETENTION_DAYS`. Set the full production data retention policy with GPBB before hosted deployment.
+Viewer resolution returns `phase`, `service`, `services` and `current_service`. The phases are `auth`, `waiting`, `live`, `ended` and `pending`. For an authorized service, its separate state is `prepared`, `live`, `ending`, `ended` or `interrupted`. A KU1 attendee can keep reading KU1 during the gap and during KU2. A newcomer in the gap waits. A newcomer after confirmed day closure can open the final ended service. Only current live joins establish attendance. The Admin listener total (`active_clients`) includes authenticated waiting browsers (`waiting_clients`). Viewer polls every five seconds while waiting. An inactive waiting browser drops from the count after 15 seconds. Tabs with the same reader credential count once across the switch to live captions. Reader credential validity defaults to 90 days and can be set through `HARMONI_READER_RETENTION_DAYS`. An interruption leaves the service pending. Viewer snapshots, events, flags and streaming access close for that service, including for attendees. The booth retains the local record for reconciliation.
 
 New invitations for first access and additional devices are single use and expire 200 hours after issue. Reopening or copying a link preserves its deadline. Under `/api/admin/verifier-access`, replace or withdraw a pending invitation, revoke one device or revoke the entire assignment.
 
@@ -51,7 +51,7 @@ A snapshot carries the service, the ordered settled passages and the cursor. Eac
 }
 ```
 
-Apply each event to its matching service in cursor order. Ignore a repeated event or an older passage revision. On a gap, fetch a fresh authorized snapshot before resuming. `GET /api/viewer/services/{service_id}/snapshot` and `GET /api/viewer/services/{service_id}/events?after=7` support the same boundary. `replay` on a socket event marks catch-up. `ready` identifies the end of catch-up, and `interim` carries separate live machine text and upstream status. A connection closed with code 1008 must return to authorization or refresh. Temporary transport or storage errors can retry against the selected service. Keep older Viewer bundles on the compatible token stream before the switch. Publish the v2 bundle before starting a correction-enabled service.
+Apply each event to its matching service in cursor order. Ignore a repeated event or an older passage revision. On a gap, fetch a fresh authorized snapshot before resuming. `GET /api/viewer/services/{service_id}/snapshot` and `GET /api/viewer/services/{service_id}/events?after=7` support the same boundary. `replay` on a socket event marks catch-up. `ready` identifies the end of catch-up, and `interim` carries separate live machine text and upstream status. A connection closed with code 1008 must return to authorization or refresh. Temporary transport or storage errors can retry against the selected service. Load the matching Viewer build after updating the host. A passphrase alone cannot subscribe to the socket.
 
 A named verifier uses the parallel `/api/verifier/services/{service_id}/snapshot` and `/events?after=7` routes. `/live-status` supplies transient Indonesian and English updates with the provider state. `/passages/{passage_id}/clip?context=1` is an authorized WAV request. `X-Clip-State` distinguishes `ready`, `partial`, `pending` (409) and `unavailable` (404). Perform text review independently of clip availability.
 
@@ -70,6 +70,16 @@ A live correction is `POST /api/verifier/services/{service_id}/passages/{passage
 The committed receipt contains `action_id`, `passage`, `changed` and `cursor`. Retry an identical action with its original ID, or fetch `GET /api/verifier/services/{service_id}/actions/{action_id}` after a lost response. For 409 with `detail.current`, preserve the draft and compare against the current wording. Undo creates a new attributed revision. A publish can resolve a private flag by sending its `case_id` and `case_version` together. Edits to a private automated suggestion can send `suggestion_id` to record the disposition with the publication.
 
 Audience reports use `POST /api/viewer/services/{service_id}/passages/{passage_id}/flags` with `observed_revision`, optional `edition_id`, `action_id` and nullable `language`. The four choices encode as `null`, `"id"`, `"en"` and `"both"`. The private receipt contains only the accepted `receipt_id` and `language`. The first accepted contribution from a browser holds for a service, edition, passage and revision. The assigned verifier can inspect grouped counts and wording via `GET /api/verifier/services/{service_id}/flags`. Private disposition accepts `state`, `version` and `action_id` at `POST /api/verifier/services/{service_id}/flags/{case_id}/disposition`.
+
+Once live review ends, verifiers can read the record and retrieve earlier receipts. New corrections, verifier flags and decisions are closed. An eligible reader can still flag a passage in a normally ended service while the booth is available.
+
+## Optional live suggestions
+
+The booth accepts suggestions only from explicitly configured producers. Set `HARMONI_PRODUCER_GRANTS` to a JSON map from a bearer token’s SHA-256 digest to a grant such as `{"producer_id":"example","services":["service-id"]}`. Keep tokens private. With the setting absent, no producer has access.
+
+A producer can fetch assigned live text and adjacent context with `GET /api/producer/services/{service_id}/passages?after=0` and submit a proposed change with `POST /api/producer/services/{service_id}/suggestions`. Reuse the external ID when retrying the same suggestion. The assigned verifier can read `GET /api/verifier/services/{service_id}/suggestions` and post an action ID to `/suggestions/{suggestion_id}/accept` or `/suggestions/{suggestion_id}/dismiss` under that service. Only an explicit verifier publication can change the public text.
+
+## Request outcomes
 
 | Result | Client response |
 | --- | --- |

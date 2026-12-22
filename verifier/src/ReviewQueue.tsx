@@ -19,7 +19,6 @@ export default function ReviewQueue({ reports, suggestions, passages, message, c
     onSuggestion: (suggestion: Suggestion, trigger: HTMLButtonElement) => void;
 }) {
     const cases = reports.filter((report) => report.state === 'open' || report.case_id === reportId);
-    const pending = suggestions.filter((suggestion) => suggestion.state === 'open' || suggestion.state === 'pending');
 
     return <section aria-label="Private review queue" className="grid gap-2">
         {(message || suggestionError) && <div className="flex flex-wrap items-center gap-2 px-3">
@@ -31,8 +30,8 @@ export default function ReviewQueue({ reports, suggestions, passages, message, c
         </div>}
         {!message && openFlagCount === undefined && <p className="px-3" role="status">Checking flags…</p>}
         {!message && !suggestionError && openFlagCount !== undefined && <p role="status" className="px-3 text-sm">
-            {checkingSuggestions ? 'Checking suggestions…' : pending.length === 0 && cases.length === 0 ? 'No open review items.'
-                : `${openFlagCount} open flag${openFlagCount === 1 ? '' : 's'} · ${pending.length} suggestion${pending.length === 1 ? '' : 's'}`}
+            {checkingSuggestions ? 'Checking suggestions…' : suggestions.length === 0 && cases.length === 0 ? 'No open review items.'
+                : `${openFlagCount} open flag${openFlagCount === 1 ? '' : 's'} · ${suggestions.length} suggestion${suggestions.length === 1 ? '' : 's'}`}
         </p>}
         {cases.map((report) => {
             const passage = passages.find((item) => item.passage_id === report.passage_id) ?? report.current;
@@ -57,7 +56,7 @@ export default function ReviewQueue({ reports, suggestions, passages, message, c
                 {isOpen && editor}
             </article>;
         })}
-        {pending.map((suggestion) => {
+        {suggestions.map((suggestion) => {
             const passage = passages.find((item) => item.passage_id === suggestion.passage_id);
             const isOpen = suggestion.suggestion_id === suggestionId;
             return <article key={suggestion.suggestion_id} className={`${card} grid gap-2 p-3`}>

@@ -49,34 +49,34 @@ admin	src/__tests__/VerifierAccess.test.tsx / Verifier access > reopens the same
 admin	src/__tests__/VerifierAccess.test.tsx / Verifier access > clears the private handoff when metadata shows another device accepted the invite	C12
 admin	src/__tests__/VerifierAccess.test.tsx / Verifier access > finds existing names on the roster and filters people without selecting a service	C12
 admin	src/__tests__/VerifierAccess.test.tsx / Verifier access > adds the first person and issues one invitation without preparing a service	C09
-admin	src/__tests__/VerifierAccess.test.tsx / Verifier access > withdraws pending invitations and surfaces earlier scoped access under the same person	C11
+admin	src/__tests__/VerifierAccess.test.tsx / Verifier access > withdraws pending invitations and revokes earlier service access through the booth	C11 C12
 admin	src/__tests__/VerifierAccess.test.tsx / Verifier access > deletes a never-used withdrawn verifier and removes their row after reload	C12
 admin	src/__tests__/WebUpdate.test.tsx / Live web releases > keeps draft text and focus, and remembers dismissal for the same asset	F12
 admin	src/__tests__/WebUpdate.test.tsx / Live web releases > tracks CSS-only updates and dismissal per page even when the script URL stays the same	F12
 admin	src/__tests__/WebUpdate.test.tsx / Live web releases > ignores access challenges, transient errors and incorrect roles, then reflects an update and rollback	F12
 admin	src/__tests__/WebUpdate.test.tsx / Live web releases > checks on return to a hidden tab and cancels pending work when unmounted	F12
 admin	src/__tests__/WebUpdate.test.tsx / Live web releases > skips development modules and stops polling when no metadata is available	F12
-client	src/__tests__/App.test.tsx / generateId fallback > generates a string ID when crypto.randomUUID is available	C03
-client	src/__tests__/App.test.tsx / generateId fallback > falls back to Math.random when crypto.randomUUID is unavailable	C03
-client	src/__tests__/App.test.tsx / Token Prompt > shows passphrase input on load	C03
-client	src/__tests__/App.test.tsx / Token Prompt > shows session title text	D01
-client	src/__tests__/App.test.tsx / Token Prompt > validates correct token and transitions to connected state	C03
-client	src/__tests__/App.test.tsx / Token Prompt > shows error on invalid token	C03
-client	src/__tests__/App.test.tsx / Token Prompt > disables input when server is offline	F01
-client	src/__tests__/App.test.tsx / live caption viewer > opens a late join at the live edge and lets the reader scroll back to the first sermon line	D05
-client	src/__tests__/App.test.tsx / live caption viewer > continues an open line after resuming from the saved cursor	F01
-client	src/__tests__/App.test.tsx / live caption viewer > keeps older timed captions when the browser cache predates replay cursors	F01
-client	src/__tests__/App.test.tsx / live caption viewer > keeps the reconnect gap separate from an earlier open line	F01
-client	src/__tests__/App.test.tsx / live caption viewer > skips older waiting speech and does not speak replay or cancelled lines	D06
-client	src/__tests__/App.test.tsx / live caption viewer > keeps captions during recovery and clears them for a new service	F01
-client	src/__tests__/App.test.tsx / live caption viewer > shows a single live excerpt when original and English tokens arrive across multiple frames	D04
-client	src/__tests__/App.test.tsx / live caption viewer > only restores cached captions after confirming 'the same' ended service	H12
-client	src/__tests__/App.test.tsx / live caption viewer > only restores cached captions after confirming 'a different' ended service	H12
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > does not fall back to an unscoped feed when resolution returns 404	C03 E14
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > does not fall back to an unscoped feed when resolution returns 405	C03 E14
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > loads the closed booth snapshot once even with old delivery settings and a saved subscription	H02 H04
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > keeps flags on an ended booth snapshot scoped to its original passage revision	E09 H02
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > retries a failed final snapshot through the booth and stops once received	F01 H02
 client	src/__tests__/Viewer.test.tsx / service-aware Viewer > gives English the primary reading pane when the original is visible	D04
 client	src/__tests__/Viewer.test.tsx / service-aware Viewer > resolves the passphrase before requesting a scoped snapshot and socket	C03
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > checks for the next KU when a waiting tab returns to the foreground	G05 G06
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > reconnects live KU2 through the booth without fetching an archive or KU1	F01 G06
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > keeps the login form open after a rejected passphrase and never opens a socket	C03
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > disables the prompt while its booth health check fails	F01
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > uses an action ID even when randomUUID is unavailable	E09
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > keeps only a matching, unexpired tab snapshot during a booth outage	H12
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > clears a private interrupted transcript before any offline reload	E14 H12
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > stops reconnecting and clears cached captions when a live session is revoked	C06 F08
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > resumes a live tab from its own cursor and keeps interim captions separate from confirmed text	F01
 client	src/__tests__/Viewer.test.tsx / service-aware Viewer > exposes a selected reading size without a checkmark	D06
 client	src/__tests__/Viewer.test.tsx / service-aware Viewer > retains a KU1 tab while KU2 is available and joins KU2 only on explicit request	G07
 client	src/__tests__/Viewer.test.tsx / service-aware Viewer > opens a previously joined current service without sending a second join	G07
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > keeps both panes live when reflow emits scroll before the resize observer	D07
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > keeps a deliberately selected reading position when resizing rewraps earlier lines	D07
 client	src/__tests__/Viewer.test.tsx / service-aware Viewer > holds a 60 px upward scroll in 1 steps while a new caption arrives	D07
 client	src/__tests__/Viewer.test.tsx / service-aware Viewer > holds a 60 px upward scroll in 30 steps while a new caption arrives	D07
 client	src/__tests__/Viewer.test.tsx / service-aware Viewer > opens the original for the newest English line above the persistent dock	D08
@@ -86,8 +86,6 @@ client	src/__tests__/Viewer.test.tsx / service-aware Viewer > sends one durable 
 client	src/__tests__/Viewer.test.tsx / service-aware Viewer > sends one durable report when the language is 'en'	E09
 client	src/__tests__/Viewer.test.tsx / service-aware Viewer > sends one durable report when the language is 'both'	E09
 client	src/__tests__/Viewer.test.tsx / service-aware Viewer > keeps the receipt on its passage when the composer closes before the response	E02
-client	src/__tests__/Viewer.test.tsx / service-aware Viewer > hides the email field until provisioned and follows delayed delivery through synchronization	H04
-client	src/__tests__/Viewer.test.tsx / service-aware Viewer > keeps a released PDF downloadable and confirms canceling an existing subscription	H04
 client	src/__tests__/Viewer.test.tsx / service-aware Viewer > revalidates the service and retries the same action after a lost report reply	E09
 client	src/__tests__/Viewer.test.tsx / service-aware Viewer > reads only new live machine translations and keeps just the latest waiting sentence	D06
 client	src/__tests__/Viewer.test.tsx / service-aware Viewer > applies an atomic bilingual revision to the selected passage and ignores duplicate events	E08
@@ -104,12 +102,19 @@ verifier	src/__tests__/App.test.tsx / Verifier assignment > removes previous ser
 verifier	src/__tests__/App.test.tsx / Following a live service > keeps the visible passage through 60 px scroll steps and rows growing above it	E01
 verifier	src/__tests__/App.test.tsx / Following a live service > keeps the visible passage through 2 px scroll steps and rows growing above it	E01
 verifier	src/__tests__/App.test.tsx / Following a live service > keeps the visible passage through 1 px scroll steps and rows growing above it	E01
+verifier	src/__tests__/App.test.tsx / Closed services > shows a read-only ended transcript without contacting an archive	H03 H04
+verifier	src/__tests__/App.test.tsx / Closed services > shows a read-only interrupted transcript without contacting an archive	H03 H04
+verifier	src/__tests__/App.test.tsx / Closed services > checks an unconfirmed live correction after End without ever resubmitting it	F09 H03
+verifier	src/__tests__/App.test.tsx / Closed services > retains unsent wording without offering publication when an open tab receives a closed service	F09 H03
 verifier	src/__tests__/App.test.tsx / Live corrections > keeps a local draft and pauses publication while the booth saves captions	F09
 verifier	src/__tests__/App.test.tsx / Live corrections > commits the Indonesian-only changed fields in one attributed revision	E05
 verifier	src/__tests__/App.test.tsx / Live corrections > commits the English-only changed fields in one attributed revision	E05
 verifier	src/__tests__/App.test.tsx / Live corrections > commits the bilingual changed fields in one attributed revision	E05
 verifier	src/__tests__/App.test.tsx / Live corrections > keeps an edit on conflict and preserves the other verifier’s field when reapplied	E11
 verifier	src/__tests__/App.test.tsx / Live corrections > checks an unconfirmed request by its existing action ID before resubmitting	F09
+verifier	src/__tests__/App.test.tsx / Private review > uses only the live suggestion API to accept a proposal	E16
+verifier	src/__tests__/App.test.tsx / Private review > uses only the live suggestion API to dismiss a proposal	E16
+verifier	src/__tests__/App.test.tsx / Private review > links an edited live suggestion to its correction	E06 E16
 verifier	src/__tests__/App.test.tsx / Private review > keeps an unknown or stale count distinct from a verified empty queue	E10
 verifier	src/__tests__/App.test.tsx / Private review > shows 'English' before expanding the flag and focuses 'English (EN)'	E04
 verifier	src/__tests__/App.test.tsx / Private review > shows 'Indonesian' before expanding the flag and focuses 'Indonesian (ID)'	E04
@@ -121,6 +126,44 @@ verifier	src/__tests__/App.test.tsx / Private review > shows exclusive reporting
 verifier	src/__tests__/App.test.tsx / Private review > counts open flag cases and focuses the editor inside the flag chosen	E03
 verifier	src/__tests__/App.test.tsx / Private review > clears a dismissal when changing views before the response	E10
 verifier	src/__tests__/App.test.tsx / Private review > clears a dismissal when changing views after the response	E10
+server	tests.test_archive_d1 / test_checks_cannot_claim_or_accept_wrong_identity	A04 H04
+server	tests.test_archive_d1 / test_live_deltas_and_day_proof	H04 H08
+server	tests.test_archive_d1 / test_day_after_lost_response_is_not_replayed	H04
+server	tests.test_archive_d1 / test_stopped_sync_finishes_only_missing_day_after_expiry	H04 H08
+server	tests.test_archive_d1 / test_changed_authority_or_review_blocks_staged_data	H03 H04
+server	tests.test_archive_d1 / test_no_receipt_for_wrong_parent_or_changed_bytes	H04
+server	tests.test_archive_d1 / test_untrusted_http_failure[429-body0-pending]	H04
+server	tests.test_archive_d1 / test_untrusted_http_failure[403-body1-attention]	H04
+server	tests.test_archive_d1 / test_untrusted_http_failure[503-body2-pending]	H04
+server	tests.test_archive_d1 / test_untrusted_http_failure[302-body3-pending]	H04
+server	tests.test_archive_d1 / test_untrusted_http_failure[200-body4-pending]	H04
+server	tests.test_archive_d1 / test_untrusted_http_failure[200-body5-pending]	H04
+server	tests.test_archive_d1 / test_rotation_invalidates_stale_session_and_proof	H04
+server	tests.test_archive_d1 / test_live_owner_exclusion_and_single_release_for_two_days	H08
+server	tests.test_archive_d1 / test_oversized_projection_and_cancel_during_upload	H04 H08
+server	tests.test_archive_d1 / test_offline_provisioning_emits_bound_verifier_once	A02
+server	tests.test_archive_journal / test_off_prepared_no_backfill_or_retarget	H04
+server	tests.test_archive_journal / test_pending_bytes_replay_then_followup_and_no_secrets	H04
+server	tests.test_archive_journal / test_partial_day_receipt_and_offline_reopen	H04
+server	tests.test_archive_journal / test_later_day_cannot_hide_old_gap_or_error	H04
+server	tests.test_archive_journal / test_mutation_and_journal_rollback_together	H04
+server	tests.test_archive_journal / test_flags_verifier_revocation_and_interruption	C12 E09 H04
+server	tests.test_archive_journal / test_digest_tampering_rejected	H04
+server	tests.test_archive_journal / test_late_revocation_invalidates_handoff[False]	C12 H04
+server	tests.test_archive_journal / test_late_revocation_invalidates_handoff[True]	C12 H04
+server	tests.test_archive_journal / test_older_short_phrase_is_held_without_blocking_later_service	C06 H04
+server	tests.test_archive_journal / test_settings_recheck_and_retry_after_survive_restart	A04 H04
+server	tests.test_archive_journal / test_damaged_confirmation_cannot_show_success_or_supply_a_parent	H04
+server	tests.test_archive_journal / test_upgrade_preserves_old_data_without_replaying_it	A06 H04
+server	tests.test_archive_sync / test_stopped_partial_and_persistent_confirmation	H04
+server	tests.test_archive_sync / test_lost_day_reply_reconciles_without_writes	H04
+server	tests.test_archive_sync / test_stale_target_yield_and_single_writer	H08
+server	tests.test_archive_sync / test_retry_delay_and_credential_recheck	A04 H04
+server	tests.test_archive_sync / test_public_probe_is_run_specific	H04
+server	tests.test_archive_sync / test_live_handoff	H04 H08
+server	tests.test_archive_sync / test_only_anonymous_viewer_can_check_readiness	E14 H04
+server	tests.test_archive_sync / test_d1_down_during_shutdown_recovers_without_worker	H04 H08
+server	tests.test_archive_sync / test_recover_interruption_after_a_confirmed_day	H04 H08
 server	tests.test_audience_passphrase / test_new_booth_uses_one_private_default_across_concurrent_starts	C06
 server	tests.test_audience_passphrase / test_rotation_and_revocation_are_atomic_across_booth_restarts	C06
 server	tests.test_audience_passphrase / test_windows_settings_helper_and_dashboard_share_a_single_value	C06
@@ -131,34 +174,30 @@ server	tests.test_audio_rehearsal / test_wav_samples_are_sent_as_signed_16_bit_p
 server	tests.test_audio_rehearsal / test_meter_resampling_keeps_one_clock_across_stereo_packets	C07
 server	tests.test_audio_rehearsal / test_mp3_sample_opens_and_rewinds	C08
 server	tests.test_audio_rehearsal / test_exports_keep_same_named_recordings_and_pcm_formats_separate	H10
-server	tests.test_caption_history / test_replay_includes_service_opening_excludes_drafts_and_resumes_by_cursor	F01
-server	tests.test_caption_history / test_replay_requires_passphrase_and_resets_for_the_next_service	F01
+server	tests.test_caption_history / test_admin_replay_includes_service_opening_and_excludes_drafts	F01
+server	tests.test_caption_history / test_admin_replay_resets_for_the_next_service	F01 G06
 server	tests.test_caption_history / test_new_live_packet_waits_until_snapshot_is_sent	F01
-server	tests.test_hosted_archive / test_archived_verifier_sign_in_has_one_authority_and_survives_reveal	H04
-server	tests.test_hosted_archive / test_ku1_and_ku2_eligibility_and_private_audio	H04
-server	tests.test_hosted_archive / test_concurrent_publish_and_mail_reconciliation	H04
-server	tests.test_hosted_archive / test_suggestion_requires_named_human_and_stays_private	E16
-server	tests.test_hosted_archive / test_hosted_edit_resolves_only_the_passage_that_changed	H04
-server	tests.test_hosted_archive / test_checkpoint_prevents_new_readers_from_falling_back_during_unconfirmed_live_day	H04
-server	tests.test_hosted_archive / test_day_closure_requires_a_new_eligibility_receipt	H04
-server	tests.test_hosted_archive / test_roster_grant_and_revocation_sync_across_archived_services	H04
 server	tests.test_listener_presence / test_waiting_requires_access_and_expires_without_affecting_attendance	C05
 server	tests.test_listener_presence / test_waiting_to_live_counts_each_reader_once_across_tabs	C05
 server	tests.test_live_runtime / test_timeline_excludes_audio_that_never_reached_provider	F04
 server	tests.test_live_runtime / test_delayed_translation_uses_its_original_passage_id	G02
 server	tests.test_live_runtime / test_translations_with_early_endpoints_stay_paired_through_final_flush	G02
-server	tests.test_live_runtime / test_final_archive_attempt_is_bounded_and_outages_leave_closure_available[None]	H04
-server	tests.test_live_runtime / test_final_archive_attempt_is_bounded_and_outages_leave_closure_available[failure1]	H04
-server	tests.test_live_runtime / test_final_archive_attempt_is_bounded_and_outages_leave_closure_available[failure2]	H04
+server	tests.test_live_runtime / test_final_archive_failure_does_not_block_local_stop[None]	H08
+server	tests.test_live_runtime / test_final_archive_failure_does_not_block_local_stop[failure1]	H08
+server	tests.test_live_runtime / test_final_archive_failure_does_not_block_local_stop[failure2]	H08
 server	tests.test_live_runtime / test_live_correction_replays_to_same_service_and_local_controls_keep_scope	E06
+server	tests.test_live_runtime / test_retired_archive_and_delivery_endpoints_are_absent	H04
+server	tests.test_live_suggestions / test_suggestion_requires_named_human_and_stays_private	E16
+server	tests.test_live_suggestions / test_edited_suggestion_and_correction_commit_together	E06 E16
+server	tests.test_live_suggestions / test_dismissal_and_end_cannot_publish	E16 H03
 server	tests.test_main.TestAdminLogin / test_valid_password_returns_session_tokens	C01
 server	tests.test_main.TestAdminLogin / test_invalid_password_returns_401	C01
 server	tests.test_main.TestAdminLogin / test_empty_password_returns_401	C01
 server	tests.test_main.TestAdminLogin / test_multiple_logins_create_separate_tokens	C01
 server	tests.test_main.TestHealth / test_health_returns_status	D09
 server	tests.test_main.TestHealth / test_health_reflects_soniox_state	D09
-server	tests.test_main.TestVerifyToken / test_valid_token	C03
-server	tests.test_main.TestVerifyToken / test_invalid_token	C03
+server	tests.test_main.TestViewerTransport / test_direct_token_check_is_unavailable	C03 E14
+server	tests.test_main.TestViewerTransport / test_passphrase_cannot_open_caption_history	E14
 server	tests.test_main.TestGetToken / test_get_token_authenticated	C01
 server	tests.test_main.TestGetToken / test_get_token_unauthenticated	C01
 server	tests.test_main.TestGetToken / test_get_token_invalid_session	C01
@@ -181,10 +220,10 @@ server	tests.test_models.TestConnectionManager / test_connect_admin	F01
 server	tests.test_models.TestConnectionManager / test_disconnect_client	F01
 server	tests.test_models.TestConnectionManager / test_disconnect_admin	F01
 server	tests.test_models.TestConnectionManager / test_disconnect_nonexistent_is_safe	F01
-server	tests.test_models.TestConnectionManager / test_broadcast_sends_to_all	F01
+server	tests.test_models.TestConnectionManager / test_raw_captions_reach_only_admins	E14
 server	tests.test_models.TestConnectionManager / test_broadcast_cleans_dead_connections	F01
 server	tests.test_models.TestConnectionManager / test_slow_browser_receives_reconnect_without_blocking_healthy_delivery	D13
-server	tests.test_models.TestConnectionManager / test_kick_unauthorized_closes_all_clients	C06
+server	tests.test_models.TestConnectionManager / test_revoke_readers_clears_live_and_waiting_only	C06
 server	tests.test_models.TestConnectionManager / test_connect_viz	C07
 server	tests.test_models.TestConnectionManager / test_disconnect_viz	C07
 server	tests.test_models.TestConnectionManager / test_broadcast_audio_sends_bytes	C07
@@ -196,7 +235,7 @@ server	tests.test_passage_clips / test_mixed_format_clip_preserves_pitch_duratio
 server	tests.test_passage_clips / test_clip_reports_loss_and_respects_recorded_frames_and_context	E13
 server	tests.test_passage_clips / test_playable_sections_remain_available_when_a_segment_is_missing	E13
 server	tests.test_passage_clips / test_private_rehearsal_mp3_decoding_and_lossless_clip_share_native_timing	E04
-server	tests.test_passage_clips / test_long_stereo_clip_is_bounded_for_private_archive_transfer	E04
+server	tests.test_passage_clips / test_long_stereo_clip_has_bounded_response_size	E04
 server	tests.test_private_rehearsal / test_public_passphrase_cannot_open_rehearsal	C08
 server	tests.test_private_rehearsal / test_rehearsal_runs_from_first_audio_frame_without_publishing_to_listeners	C08
 server	tests.test_private_rehearsal / test_an_active_rehearsal_yields_when_a_live_service_starts	C08
@@ -215,6 +254,8 @@ server	tests.test_recording_outcomes.RecordingOutcomes / test_no_file_and_write_
 server	tests.test_recording_outcomes.RecordingOutcomes / test_online_retry_is_scoped_idempotent_and_does_not_block_ku2	G10
 server	tests.test_recording_outcomes.RecordingOutcomes / test_stale_finish_does_not_close_ku2	G12
 server	tests.test_service_store_api / test_audience_resolution_tracks_live_joins_and_final_service	G05 H02
+server	tests.test_service_store_api / test_interrupted_service_keeps_private_review_but_closes_reader_access	E14 H03
+server	tests.test_service_store_api / test_live_review_freezes_at_end_and_keeps_receipts	E09 F09 H03
 server	tests.test_service_store_api / test_late_ku1_keeps_the_current_booth_waiting_for_ku2[KU2]	G13
 server	tests.test_service_store_api / test_late_ku1_keeps_the_current_booth_waiting_for_ku2[skip]	G13
 server	tests.test_service_store_api / test_late_ku1_keeps_the_current_booth_waiting_for_ku2[overnight]	G13
@@ -255,12 +296,3 @@ server	tests.test_verifier_roster / test_invite_once_before_first_service_and_ma
 server	tests.test_verifier_roster / test_device_sign_ins_persist_until_logout_or_revocation	C12
 server	tests.test_verifier_roster / test_legacy_invites_cannot_cross_scope_and_new_grants_cover_existing_services	G09
 server	tests.test_verifier_roster / test_scope_upgrade_preserves_earlier_assignment_and_its_device	G09
-client	src/__tests__/Viewer.test.tsx / service-aware Viewer > keeps both panes live when reflow emits scroll before the resize observer	D07
-client	src/__tests__/Viewer.test.tsx / service-aware Viewer > keeps a deliberately selected reading position when resizing rewraps earlier lines	D07
-verifier	src/__tests__/App.test.tsx / Post-service editing > keeps an ended booth read-only with handoff unavailable	H03 H04
-verifier	src/__tests__/App.test.tsx / Post-service editing > keeps an ended booth read-only with handoff undefined	H03 H04
-verifier	src/__tests__/App.test.tsx / Post-service editing > explains the closure when an open live tab receives the ended snapshot	H03 H04
-verifier	src/__tests__/App.test.tsx / Post-service editing > distinguishes a pending transfer from a ready archive	H03 H04
-verifier	src/__tests__/App.test.tsx / Post-service editing > does not authorize a draft on an acknowledged booth	H03 H04
-verifier	src/__tests__/App.test.tsx / Post-service editing > offers drafts when this archive confirms review is ready	H03 H04
-verifier	src/__tests__/App.test.tsx / Post-service editing > distinguishes a failed review check from a pending transfer	H03 H04

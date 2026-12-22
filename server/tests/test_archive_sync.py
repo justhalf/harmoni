@@ -28,7 +28,6 @@ def booth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ServiceStore:
     monkeypatch.setattr(httpx, "get", offline)
     monkeypatch.setattr(httpx, "post", offline)
     store = ServiceStore(tmp_path / "harmoni.sqlite3", invitation_keys={"x": b"x" * 32}, invitation_key_id="x")
-    store.legacy_outbox = False
     store.booth_passphrase("Sample phrase")
     store.journal = ArchiveSync(tmp_path, PROFILE).journal
     return store

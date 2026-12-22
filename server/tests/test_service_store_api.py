@@ -67,6 +67,42 @@ def test_audience_resolution_tracks_live_joins_and_final_service(store):
         store.authorize_reader(first_only, second_id)
 
 
+def test_interrupted_service_keeps_private_review_but_closes_reader_access(store: ServiceStore) -> None:
+    first = start(store)
+    sid = first["service_id"]
+    reader = store.issue_reader()
+    store.resolve_reader(reader)
+    token, _ = store.accept_invitation(invite(store, sid)["verification_code"])
+    passage = store.append_passage(sid, "Damai", "Peace")
+    store.authorize_reader(reader, sid)
+    store.reconcile_interrupted("restarted")
+    assert store.resolve_reader(reader)["phase"] == "pending"
+    with pytest.raises(DomainError, match="Service access unavailable"):
+        store.authorize_reader(reader, sid)
+    with pytest.raises(DomainError, match="Service access unavailable"):
+        store.report_flag(reader, sid, passage["passage_id"], 1, "flag", "en")
+    assert store.verifier_assignment(token, sid)
+    assert store.snapshot(sid)["passages"][0]["en"] == "Peace"
+
+
+def test_live_review_freezes_at_end_and_keeps_receipts(store: ServiceStore) -> None:
+    first = start(store)
+    sid = first["service_id"]
+    token, _ = store.accept_invitation(invite(store, sid)["verification_code"])
+    pid = store.append_passage(sid, "Damai", "Peace")["passage_id"]
+    report = store.report_flag(token, sid, pid, 1, "report", "en", source="verifier")
+    case, = store.flag_cases(token, sid)
+    decision = (token, sid, case["case_id"], case["version"], "resolved")
+    receipt = store.dispose_flag(*decision, "resolve")
+    end(store, first)
+    assert store.report_flag(token, sid, pid, 1, "report", "en", source="verifier") == report
+    assert store.dispose_flag(*decision, "resolve") == receipt
+    with pytest.raises(DomainError, match="Live review has ended"):
+        store.report_flag(token, sid, pid, 1, "new-report", "en", source="verifier")
+    with pytest.raises(DomainError, match="Live review has ended"):
+        store.dispose_flag(*decision, "new-decision")
+
+
 @pytest.mark.parametrize("finish", ["KU2", "skip", "overnight"])
 def test_late_ku1_keeps_the_current_booth_waiting_for_ku2(store, monkeypatch, finish):
     monkeypatch.setattr(store, "today", lambda: "2026-12-13")

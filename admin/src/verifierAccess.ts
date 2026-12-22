@@ -45,10 +45,6 @@ export interface AccessRecords {
     can_invite: boolean;
     verifier_base_url?: string;
     issuing_available?: boolean;
-    archive_sync_pending?: boolean;
-    authority_pending?: boolean;
-    authority_unavailable?: boolean;
-    authority?: 'transfer_pending' | 'archive_unavailable' | 'archive';
 }
 export interface VerifierUsage extends Verifier {
     can_delete: boolean;

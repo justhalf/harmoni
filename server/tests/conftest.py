@@ -24,7 +24,8 @@ def pytest_configure(config: pytest.Config) -> None:
     environment = pytest.MonkeyPatch()
     environment.setenv("HARMONI_DATA_DIR", str(Path(directory.name) / "data"))
     environment.setenv("HARMONI_RECORDINGS_DIR", str(Path(directory.name) / "recordings"))
-    environment.setenv("HARMONI_ARCHIVE_URL", "")
+    environment.delenv("HARMONI_D1_PROFILE", raising=False)
+    environment.delenv("HARMONI_PRODUCER_GRANTS", raising=False)
     environment.setenv("HARMONI_INVITATION_KEY", base64.b64encode(b"i" * 32).decode("ascii"))
     environment.delenv("HARMONI_INVITATION_KEYS", raising=False)
     environment.delenv("HARMONI_INVITATION_KEY_ID", raising=False)
@@ -36,12 +37,9 @@ def pytest_configure(config: pytest.Config) -> None:
 def isolated_booth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep registered routes on the same store but isolate each booth's service day."""
     import main
-    from hosted_archive import ArchiveTransfer
-    from hosted_editorial import HostedStore
     from service_store import ServiceStore
 
     fresh = ServiceStore(tmp_path / "booth.sqlite3")
-    ArchiveTransfer(HostedStore(fresh))
     monkeypatch.setattr(main.store, "path", fresh.path)
     monkeypatch.setattr(main, "admin_sessions", {})
     # Each TestClient lifespan has its own event loop.
