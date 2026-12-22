@@ -243,11 +243,10 @@ function Invoke-HarmoniComponentUpgrade([string]$ProgramPath, [string]$DataPath,
     if (-not $root) { throw 'Repair the installation to restore its website folder.' }
     Set-SetupStep 'Verifying the selected release with GitHub...'
     $active = Get-ActiveWebRelease $base $root
-    $plan = Request-HarmoniUpdate $active.version $base.host_hash $base
+    $plan = Request-HarmoniUpdate $active $base
     if ($plan.kind -ne 'parts' -or $plan.hash -cne $ExpectedHash) {
         throw 'The release or installation changed. Open Updates and check again.'
     }
-    $plan.active_web_hash = $active.web_hash
     if ($PanelOnly -and ($plan.changed.Count -ne 1 -or $plan.changed[0] -cne 'panel')) {
         throw 'This release also changes the host. Stop Harmoni before installing.'
     }

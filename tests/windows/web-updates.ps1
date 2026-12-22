@@ -47,14 +47,14 @@ function New-TestWebRelease([string]$Tag, [int]$Number, [string]$Failure='') {
     $setup.name=$installer
     $setup.browser_download_url="$url/$installer"
     $meta = @{tag_name=$Tag;assets=@($setup,$asset)}
-    $update = Get-HarmoniUpdate $release.version $meta $hostHash
+    $update = Get-HarmoniUpdate $release $meta $release
     if ($update.kind -ne 'web' -or $update.filename -cne $name) { throw 'Live web package not recognized.' }
     foreach ($different in '', ('a' * 64)) {
-        if ((Get-HarmoniUpdate $release.version $meta $different).kind -ne 'host') { throw 'Changed host incorrectly marked live.' }
+        if ((Get-HarmoniUpdate $release $meta @{host_hash=$different}).kind -ne 'host') { throw 'Changed host incorrectly marked live.' }
     }
     if ($Failure -eq 'digest') { $update.hash = 'e' * 64 }
     if ($Failure -eq 'incompatible') { $update.host_hash = 'f' * 64 }
-    return @{update=$update;file=$file}
+    return @{update=$update;file=$file;feed=$meta}
 }
 function Apply-TestWebRelease($Fixture, [switch]$Cancel) {
     Install-WebUpdate $Fixture.update $Fixture.file $release $web $program @{cancelled=$Cancel.IsPresent}
@@ -78,6 +78,27 @@ try {
         }
     }
     if (-not [IO.File]::Exists("$web/files/viewer/assets/index-abcdefg2.js")) { throw 'An open tab lost its old assets.' }
+    # A surviving marker must not hide a missing page, worker or shared asset.
+    foreach ($item in 'admin/index.html','verifier/harmoni-build.json','viewer/viewer-worker.js','files/admin/assets/index-abcdefg4.js') {
+        $slot = if ([IO.File]::Exists("$web/b.json")) { 'b' } else { 'a' }
+        $missing = if ($item.StartsWith('files/')) { "$web/$item" } else { "$web/$slot/$item" }
+        [IO.File]::Delete($missing)
+        $broken = Get-ActiveWebRelease $release $web
+        $rejected = $false
+        try { [void](Get-HarmoniUpdate $broken $second.feed $release) }
+        catch { $rejected = $_.Exception.Message -like '*matching or newer*' }
+        if (-not $broken.incomplete -or -not $rejected) { throw 'Incomplete websites allowed a downgrade or falsely reported success.' }
+        $restore = Get-HarmoniUpdate $broken $third.feed $release
+        if ($restore.kind -ne 'web') { throw "Missing $item was ignored." }
+        [void](Install-WebUpdate $restore $third.file $release $web $program @{})
+        $active = Get-ActiveWebRelease $release $web
+        if ($active.incomplete -or (Get-HarmoniUpdate $active $third.feed $release).state -ne 'current') {
+            throw "Recovery of $item did not converge."
+        }
+        $rejected = $false
+        try { [void](Install-WebUpdate $restore $third.file $release $web $program @{}) } catch { $rejected = $true }
+        if (-not $rejected) { throw 'A stale recovery request replaced healthy sites.' }
+    }
     $index = 0
     foreach ($failure in 'digest','collision','path','missing','incompatible','cancel','rollback') {
         $fixture = if ($failure -eq 'rollback') { $first } else { New-TestWebRelease "v1.1.$index" 5 $failure }
@@ -99,8 +120,8 @@ try {
     $fakeFeed = Join-Path $root 'feed.json'
     Write-TestSite $fakeFeed ($nextRelease.update | ConvertTo-Json)
     $network = @'
-function Request-HarmoniUpdate($Current,$HostHash) {
-    if ($HostHash -ne ('0' * 64)) { throw 'No installed host identity.' }
+function Request-HarmoniUpdate($Active,$Base) {
+    if ($Base.host_hash -ne ('0' * 64)) { throw 'No installed host identity.' }
     [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'feed.json')) | ConvertFrom-Json
 }
 function Save-HarmoniUpdate($Update,$Progress) {

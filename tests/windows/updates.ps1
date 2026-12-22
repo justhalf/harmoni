@@ -11,19 +11,19 @@ $asset = @{name = $filename; size = 3; state = 'uploaded'
     browser_download_url = "https://github.com/justhalf/harmoni/releases/download/v1.10.0/$filename"}
 $metadata = @{tag_name = 'v1.10.0'; assets = @($asset)}
 foreach ($installed in 'v1.9.1','0.1.0-rc.6','1.10.0-rc.2','pr-candidate-booth-5') {
-    $found = Get-HarmoniUpdate $installed $metadata
+    $found = Get-HarmoniUpdate @{version=$installed} $metadata
     if ($found.state -ne 'available' -or $found.hash.Length -ne 64) { throw "Did not recognize update from $installed." }
 }
 foreach ($installed in 'v1.10.0','v1.11.0','v2.0.0') {
-    if ((Get-HarmoniUpdate $installed $metadata).state -ne 'current') { throw 'An older or equal release was offered.' }
-    if ((Get-HarmoniUpdate 'v1.0.0' $metadata '' @{panel_version=$installed}).state -ne 'current') {
+    if ((Get-HarmoniUpdate @{version=$installed} $metadata).state -ne 'current') { throw 'An older or equal release was offered.' }
+    if ((Get-HarmoniUpdate @{version='v1.0.0'} $metadata @{panel_version=$installed}).state -ne 'current') {
         throw 'An older host version caused an installed panel release to be offered again.'
     }
 }
-if ((Get-HarmoniUpdate 'v1.0.0' $null).state -ne 'empty') { throw 'Empty feed must not claim an update.' }
+if ((Get-HarmoniUpdate @{version='v1.0.0'} $null).state -ne 'empty') { throw 'Empty feed must not claim an update.' }
 foreach ($key in 'draft','prerelease') {
     $bad = $metadata.Clone(); $bad[$key] = $true
-    if ((Get-HarmoniUpdate 'v1.0.0' $bad).state -eq 'available') { throw "Accepted $key." }
+    if ((Get-HarmoniUpdate @{version='v1.0.0'} $bad).state -eq 'available') { throw "Accepted $key." }
 }
 foreach ($key in 'digest','size','browser_download_url','state','name','tag_name','duplicate') {
     $bad = $metadata.Clone(); $modified = $asset.Clone()
@@ -33,7 +33,7 @@ foreach ($key in 'digest','size','browser_download_url','state','name','tag_name
     elseif ($key -eq 'size') { $modified.size = 0 }
     else { $modified[$key] = 'other' }
     $accepted = $false
-    try { [void](Get-HarmoniUpdate 'v1.0.0' $bad); $accepted = $true } catch {}
+    try { [void](Get-HarmoniUpdate @{version='v1.0.0'} $bad); $accepted = $true } catch {}
     if ($accepted) { throw "Allowed invalid release field $key" }
 }
 foreach ($payload in 'abc','ab','bad') {
@@ -54,7 +54,7 @@ $updateMenu = @{ Image = $null }
 $updates = @{ info = $found; badge = 'indicator' }
 Update-ReleaseBadge
 if (-not $updateMenu.Image -or $updateMenu.AccessibleName -notlike '*1.10.0*') { throw 'Missing available update marker.' }
-$updates.info = Get-HarmoniUpdate 'v1.10.0' $metadata
+$updates.info = Get-HarmoniUpdate @{version='v1.10.0'} $metadata
 Update-ReleaseBadge
 if ($updateMenu.Image) { throw 'Stale update marker.' }
 

@@ -16,28 +16,41 @@ function Test-NewerRelease([string]$Current, [string]$Tag) {
     return $true
 }
 
-function Get-HarmoniUpdate($Current, $Release, [string]$HostHash = '', $Base = $null) {
+function Get-HarmoniUpdate($Active, $Release, $Base = $null) {
     if (-not $Release -or $Release.draft -or $Release.prerelease) {
         return @{ state = 'empty'; message = 'No stable Windows release has been published yet.' }
     }
     $tag = [string]$Release.tag_name
-    $newer = Test-NewerRelease $Current $tag
+    $HostHash = $Base.host_hash
+    $current = $Active.version
+    $newer = Test-NewerRelease $current $tag
     $currentResult = @{ state = 'current'; version = $tag; message = 'You are up to date.' }
-    if ($Base.panel_version -and -not (Test-NewerRelease $Base.panel_version $tag)) { return $currentResult }
+    $recover = Test-WebRecovery $Base $Active $tag
+    $panelCurrent = $Base.panel_version -and -not (Test-NewerRelease $Base.panel_version $tag)
+    if ($Active.incomplete -and -not $recover -and (-not $newer -or $panelCurrent)) {
+        throw 'Website files are missing. A matching or newer release is required.'
+    }
+    if ($panelCurrent -and -not $recover) { return $currentResult }
     # If websites switched first, a restart or declined Windows prompt
     # must not hide a pending panel update from the same release.
-    if (-not $newer -and ($tag -cne $Current -or -not $Base.parts -or
+    if (-not $newer -and -not $recover -and ($tag -cne $current -or -not $Base.parts -or
         -not (Test-NewerRelease $Base.version $tag))) { return $currentResult }
     # Compare this PC with the target release, including any skipped versions.
     # A compatible website bundle can switch live. Other updates must use
     # one consistent target release, even when the booth skipped a version.
     $webName = "GPBB-Harmoni-Web-$tag-$HostHash.zip"
     $web = $HostHash -cmatch '\A[a-f0-9]{64}\z' -and $Release.assets.name -ccontains $webName
-    if ($Base -and $Base.host_hash -ceq $HostHash) {
-        $plan = Get-HarmoniPartPlan $Base $Release
-        if ($plan -and ($newer -or ($plan.changed.Count -eq 1 -and $plan.changed[0] -ceq 'panel'))) { return $plan }
+    if ($recover -and -not $web) {
+        throw 'The matching website package is unavailable. Check again later.'
     }
-    if (-not $newer) { return $currentResult }
+    if (-not $panelCurrent -and $Base) {
+        $plan = Get-HarmoniPartPlan $Base $Release
+        if ($plan -and ($newer -or ($plan.changed.Count -eq 1 -and $plan.changed[0] -ceq 'panel'))) {
+            $plan.active_web_hash = if (-not $Active.incomplete) { $Active.web_hash }
+            return $plan
+        }
+    }
+    if (-not $newer -and -not $recover) { return $currentResult }
     $expected = if ($web) { $webName } else { "GPBB-Harmoni-Setup-$tag-win-x64.exe" }
     $kind = if ($web) { 'web' } else { 'host' }
     $limit = if ($web) { 64MB } else { 1GB }
@@ -66,8 +79,8 @@ function Get-HarmoniLatestRelease {
     return $releaseData
 }
 
-function Request-HarmoniUpdate([string]$Current, [string]$HostHash = '', $Base = $null) {
-    Get-HarmoniUpdate $Current (Get-HarmoniLatestRelease) $HostHash $Base
+function Request-HarmoniUpdate($Active, $Base = $null) {
+    Get-HarmoniUpdate $Active (Get-HarmoniLatestRelease) $Base
 }
 
 function Assert-HarmoniDownload($Update, [IO.Stream]$Stream) {
@@ -152,11 +165,11 @@ function Start-UpdateTask([switch]$Download) {
             try {
                 . $path
                 if ($mode -eq 'check') {
+                    if ($base.host_hash -and -not [IO.Directory]::Exists($webRoot)) {
+                        throw 'Repair Harmoni to restore its website folder, then check for updates again.'
+                    }
                     $active = Get-ActiveWebRelease $base $webRoot
-                    $fingerprint = if ($webRoot) { $base.host_hash } else { '' }
-                    $plan = Request-HarmoniUpdate $active.version $fingerprint $base
-                    if ($plan.kind -eq 'parts') { $plan.active_web_hash = $active.web_hash }
-                    return $plan
+                    return Request-HarmoniUpdate $active $base
                 }
                 if ($available.kind -eq 'parts') {
                     $batch = Save-HarmoniParts $available $progress $dataRoot
