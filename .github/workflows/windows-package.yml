@@ -130,11 +130,11 @@ jobs:
           web="${bundles[0]}"
           manifest="GPBB-Harmoni-Release-$VERSION.json"
           jq -e --arg tag "$VERSION" --arg sha "$GITHUB_SHA" \
-            '.version == $tag and .revision == $sha and (.parts | length == 8)' "$manifest" >/dev/null
+            '.version == $tag and .revision == $sha and (.parts | length == 9)' "$manifest" >/dev/null
           host_hash=$(jq -er '.host_hash' "$manifest")
           [[ "$web" == "GPBB-Harmoni-Web-$VERSION-$host_hash.zip" ]]
           assets=("$installer" "$web" "$manifest")
-          for part in server config packages python nginx cloudflared ffmpeg windows; do
+          for part in server config packages python nginx cloudflared ffmpeg windows panel; do
             digest=$(jq -er --arg part "$part" '.parts[$part]' "$manifest")
             [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
             assets+=("GPBB-Harmoni-Part-$part-$VERSION-$digest.zip")

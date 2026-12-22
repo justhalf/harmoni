@@ -5,26 +5,6 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-if ([IO.File]::Exists((Join-Path $MachineRoot 'component-update.json'))) {
-    $notice = 'An update is in progress or was interrupted. If setup is still open, wait for it to finish. Otherwise choose Yes to restore the previous files and repair Harmoni.'
-    if ([Windows.Forms.MessageBox]::Show($notice, 'GPBB Harmoni update', 'YesNo', 'Warning') -eq 'Yes') {
-        $repair = Join-Path $InstallRoot 'deploy/windows/installer/Install-Harmoni.ps1'
-        Start-Process -FilePath $PowerShellPath -WindowStyle Hidden -ArgumentList ('-NoProfile -STA -ExecutionPolicy RemoteSigned -File "{0}" -InstallAction Repair' -f $repair)
-    }
-    return
-}
-. (Join-Path $PSScriptRoot 'Settings.ps1')
-. (Join-Path $PSScriptRoot 'Updates.ps1')
-$site = Read-JsonFile $ProfilePath
-if (-not $site -or -not (Test-Path -LiteralPath $OperatorRoot)) {
-    [void][Windows.Forms.MessageBox]::Show('Sign in to the installed AV profile or repair Harmoni from its setup package.', 'GPBB Harmoni')
-    return
-}
-$originalController = Read-JsonFile $IdentityPath
-if (-not $originalController -or -not (Test-ProcessIdentity $originalController.process)) {
-    $controller = Join-Path $PSScriptRoot 'Controller.ps1'
-    Start-Process -FilePath $PowerShellPath -WindowStyle Hidden -ArgumentList ('-NoProfile -ExecutionPolicy RemoteSigned -File "{0}"' -f $controller)
-}
 $uiMutex = [Threading.Mutex]::new($false, "$MutexName-Panel")
 try { $ownsPanel = $uiMutex.WaitOne(0) }
 catch [Threading.AbandonedMutexException] { $ownsPanel = $true }
@@ -35,13 +15,40 @@ if (-not $ownsPanel) {
     return
 }
 
+# Setup owns the same lock while replacing panel files. Acquire it before
+# loading any view dependencies or trying to start a controller.
+$initialized = $false
+try {
+    if ([IO.File]::Exists((Join-Path $MachineRoot 'component-update.json'))) {
+        $notice = 'An update is in progress or was interrupted. If setup is still open, wait for it to finish. Otherwise choose Yes to restore the previous files and repair Harmoni.'
+        if ([Windows.Forms.MessageBox]::Show($notice, 'GPBB Harmoni update', 'YesNo', 'Warning') -eq 'Yes') {
+            $repair = Join-Path $InstallRoot 'deploy/windows/installer/Install-Harmoni.ps1'
+            Start-Process -FilePath $PowerShellPath -WindowStyle Hidden -ArgumentList ('-NoProfile -STA -ExecutionPolicy RemoteSigned -File "{0}" -InstallAction Repair' -f $repair)
+        }
+        return
+    }
+    $site = Read-JsonFile $ProfilePath
+    if (-not $site -or -not (Test-Path -LiteralPath $OperatorRoot)) {
+        [void][Windows.Forms.MessageBox]::Show('Sign in to the installed AV profile or repair Harmoni from its setup package.', 'GPBB Harmoni')
+        return
+    }
+    . (Join-Path $PSScriptRoot 'PanelCommands.ps1')
+    . (Join-Path $PSScriptRoot 'Settings.ps1')
+    . (Join-Path $PSScriptRoot 'Updates.ps1')
+    . (Join-Path $PSScriptRoot 'UpdateView.ps1')
+    Connect-PanelController
+    $initialized = $true
+} finally {
+    if (-not $initialized) {
+        $uiMutex.ReleaseMutex()
+        $uiMutex.Dispose()
+    }
+}
+
 $iconPath = Join-Path $InstallRoot 'shared/brand/assets/harmoni.ico'
 $theme = Read-JsonFile (Join-Path $InstallRoot 'shared/theme.json')
-$appearancePath = Join-Path $OperatorRoot 'appearance.json'
-$appearance = (Read-JsonFile $appearancePath).mode
-if ($appearance -notin @('Day', 'Night', 'System')) { $appearance = 'System' }
-$maker = Join-Path $InstallRoot 'release.json'
-$release = Read-JsonFile $maker
+$appearance = Get-PanelAppearance
+$release = Read-JsonFile (Join-Path $InstallRoot 'release.json')
 # The actual window belongs to Windows PowerShell, not the shortcut launcher.
 # Use system DPI on this UI thread before WinForms creates any controls. A
 # host without this API keeps its existing DPI behavior.
@@ -271,27 +278,6 @@ function Get-Palette {
     return $colors
 }
 
-function Open-Admin([switch]$Local) {
-    try {
-        if ($Local) {
-            Start-Process "http://127.0.0.1:$($site.hosts.admin.local_port)/"
-        } else {
-            Start-Process "https://$($site.hosts.admin.hostname)/"
-        }
-    } catch {
-        $ui.error = 'Windows could not open the default browser. Choose See public links and copy the Admin address.'
-        Show-Status
-    }
-}
-# A status probe never owns the user's action slot. Keep the confirmed
-# payload intact while a probe finishes, including the command ID and sequence.
-function Get-PanelAction {
-    if ($ui.reconcile) { return 'reconcile' }
-    if ($ui.queued) { return $ui.queued.action }
-    if ($ui.job -and -not $ui.job.background) { return $ui.job.action }
-    return ''
-}
-
 function Get-ProgressText([string]$Action) {
     switch ($Action) {
         'start' { 'Starting Harmoni...' }
@@ -309,104 +295,6 @@ function Get-ProgressText([string]$Action) {
             else { 'Checking stop outcome...' }
         }
     }
-}
-
-function Start-PanelRequest($Request) {
-    $ps = [PowerShell]::Create()
-    try {
-        $command = {
-            param($ScriptPath, $Action, $Payload, $State)
-            $ErrorActionPreference = 'Stop'
-            . $ScriptPath
-            # Keep status-only retries responsive even when a controller
-            # accepts a connection and then stops answering.
-            if ($Action -eq 'status') { Send-ControlRequest 'status' $null -TimeoutMilliseconds 12000 }
-            else { Send-ControlRequest $Action $Payload -Progress $State }
-        }
-        if (-not $Request.background) { $Request.progress = [hashtable]::Synchronized(@{ step = '' }) }
-        [void]$ps.AddScript($command).AddArgument((Join-Path $PSScriptRoot 'Common.ps1')).AddArgument($Request.action).AddArgument($Request.payload).AddArgument($Request.progress)
-        $Request.worker = $ps
-        $Request.timer = [Diagnostics.Stopwatch]::StartNew()
-        $Request.result = $ps.BeginInvoke()
-        $ui.job = $Request
-    } catch {
-        $ps.Dispose()
-        $ui.error = "Could not start the $($Request.action) request. Please try again."
-    }
-}
-
-function Start-NextRequest {
-    if ($ui.job) { return }
-    if ($ui.queued) {
-        $request = $ui.queued
-        $ui.queued = $null
-        Start-PanelRequest $request
-        return
-    }
-    $now = [DateTime]::UtcNow
-    if (-not $ui.reconcile -and -not $ui.transition.retry -and $ui.status.phase -eq 'running' -and $now -ge $ui.nextRoutes) {
-        $ui.nextRoutes = $now.AddSeconds(90)
-        Start-PanelRequest @{ action = 'routes'; background = $true }
-    } elseif ($now -ge $ui.nextPoll) {
-        $ui.nextPoll = $now.AddMilliseconds(1500)
-        Start-PanelRequest @{ action = 'status'; background = $true }
-    }
-}
-
-function Invoke-Controller([string]$Action, $Payload = $null) {
-    if (Get-PanelAction) {
-        $ui.error = 'Wait for the current request to finish before taking another action.'
-        Show-Status
-        return
-    }
-    $ui.error = ''
-    $ui.notice = ''
-    $ui.routeVerdict = $null
-    if ($Action -in @('routes','retry_connector') -and $ui.status.phase -in @('stopped','complete')) {
-        $ui.error = 'Hosting is stopped. Choose Maintenance > Test locally, or start Harmoni to check public sites.'
-        Show-Status
-        return
-    }
-    if ($Action -eq 'local_routes') { $ui.setup = $null }
-    $ui.queued = @{ action = $Action; payload = $Payload; background = $false }
-    Start-NextRequest
-    Show-Status
-}
-
-function Resolve-PanelReceipt($Result) {
-    # Only an actual command ID can put the panel into a waiting state.
-    $checking = $Result.checking_command_id
-    if ($checking -is [string] -and $checking -match '^[a-f0-9]{32}$') {
-        if (-not $ui.reconcile -or $ui.reconcile.action -eq 'start') {
-            $ui.reconcile = @{
-                action = $Result.checking_command
-                payload = @{ command_id = $checking }
-                failure = 'The previous command was pending.'
-            }
-        }
-        return
-    }
-    if (-not $ui.reconcile) { return }
-    $original = $ui.reconcile
-    # Startup has no command receipt. Only a new serialized status can
-    # replace the previous run's cached completion after a lost reply.
-    if ($original.action -eq 'start') {
-        $ui.reconcile = $null
-        $ui.error = if ($Result.phase -eq 'running') { '' } else { $original.failure }
-        return
-    }
-    # The controller handles pipe requests serially, so this status read
-    # follows the failed request. Never resubmit an uncertain stop.
-    if ($Result.last_command_id -ceq $original.payload.command_id) {
-        $ui.error = [string]$Result.last_command_error
-        if (-not $ui.error) {
-            $ui.notice = if ($original.action -eq 'retry_export') { 'Export request confirmed. Check the recording result.' }
-                else { 'Stop request confirmed. Check the host and recording results.' }
-        }
-    } else {
-        $ui.error = "Could not verify the request. $($original.failure) Check the current service before retrying."
-    }
-    $ui.reconcile = $null
 }
 
 function Get-RouteTime($Time) {
@@ -508,15 +396,6 @@ function Show-RecordingDetails {
 }
 
 
-function Get-CommandPayload {
-    $state = $ui.status.snapshot
-    @{
-        run_id = $state.run_id
-        expected_sequence = $state.sequence
-        service_id = $state.service_id
-        command_id = [Guid]::NewGuid().ToString('N')
-    }
-}
 function Set-StopButtonStyle($Button, $Palette) {
     if ([Windows.Forms.SystemInformation]::HighContrast) { return }
     $fill, $ink, $border = if ($Palette.canvas.GetBrightness() -lt 0.5) {
@@ -735,11 +614,9 @@ function Show-RecentLogs {
     $view.ScrollBars = 'Vertical'
     Set-BoothBounds $view 22 48 555 300
     try {
-        $lines = foreach ($path in @("$HealthLogPath.previous", $HealthLogPath)) {
-            if (Test-Path -LiteralPath $path) { Get-Content -LiteralPath $path -Tail 60 }
-        }
+        $lines = Get-PanelLogLines
         if ($lines) {
-            foreach ($line in ($lines | Select-Object -Last 60)) { Add-HealthLogLine $view $line }
+            foreach ($line in $lines) { Add-HealthLogLine $view $line }
             $view.ScrollToCaret()
         } else { Set-BoothCheck $view pending 'No host or route checks have been recorded yet.' }
     } catch { Set-BoothCheck $view failed 'The recent log could not be read. Check the operator folder permissions.' }
@@ -747,46 +624,6 @@ function Show-RecentLogs {
     $close.Add_Click({ $window.Close() })
     $window.CancelButton = $close
     try { [void]$window.ShowDialog($form) } finally { $window.Dispose() }
-}
-
-function New-SupportReport([string]$Action, [string]$Failure) {
-    $status = $ui.status
-    $service = $status.snapshot.service_name
-    if (-not $service) { $service = 'Standby' }
-    elseif ($service -notin @('KU1', 'KU2', 'Christmas', 'Maundy Thursday')) { $service = 'Custom service' }
-    $time = [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromHours(8)).ToString('dd MMM yyyy HH:mm')
-    $routes = foreach ($role in @('admin', 'viewer', 'verifier')) {
-        $route = $status.routes.$role
-        if ($route) { "$role local $($route.local), public $($route.public)" }
-        else { "$role unchecked" }
-    }
-    # Share only the controller's known, operator-facing outcomes. Arbitrary
-    # exception text can contain a private folder, account name or endpoint.
-    $reason = switch -Regex ($Failure) {
-        '^An existing listener owns' { 'A required port already has a listener.'; break }
-        '^The public connector could not start' { 'The public connector could not start.'; break }
-        '^Could not confirm that (the Cloudflare connector|nginx) stopped\.' { "Shutdown unconfirmed for $($Matches[1]). Keep this PC on."; break }
-        '^A Harmoni Windows service is still running' { 'Windows service shutdown is unconfirmed. Keep this PC on.'; break }
-        '^A port is still listening' { 'A Harmoni port is still in use. Keep this PC on.'; break }
-        '^Recording export is pending' { 'Recording export needs recovery. Keep the booth PC on.'; break }
-        '^The host or service changed' { 'The service changed before the command was confirmed.'; break }
-        '^The previous runtime is still closing' { 'The previous runtime is still saving audio.'; break }
-        '^A local web route failed' { 'A local web route failed its run or build check.'; break }
-        '^(Local check failed\. )?The (private|local) runtime (did not|exited)' { 'The local runtime did not confirm readiness.'; break }
-        default { if ($Failure) { "The $Action action could not be confirmed." } else { 'Operator requested a check.' } }
-    }
-    foreach ($outcome in $status.snapshot.recording_outcomes) {
-        if ($outcome.problem -in @('missing','incomplete','export')) {
-            $label = if ($outcome.service_name -in @('KU1','KU2')) { $outcome.service_name } else { 'Service' }
-            $reason += " $label recording needs attention ($($outcome.problem))."
-        }
-    }
-    $id = [Guid]::NewGuid().ToString('N').Substring(0, 8)
-    return @{
-        id = $id; run = $status.snapshot.run_id; action = $Action; retry = ''; resolved = $false
-        message = "GPBB Harmoni - $service - $time SGT - $id. $reason $($routes -join '. ')."
-        details = "Host $($status.phase). Last confirmed service state: $($status.snapshot.state). Recording: $($status.snapshot.recording.state). Release: $($release.revision)."
-    }
 }
 
 function Show-ProblemReport {
@@ -814,8 +651,7 @@ function Show-ProblemReport {
     $details.Add_Click({ [void][Windows.Forms.MessageBox]::Show($record.details, 'Technical details') })
     $note = Add-SetupControl $report 'TextBox' 'Local note (optional)' 390
     $note.MaxLength = 180
-    $directory = Join-Path $OperatorRoot 'reports'
-    $savedPath = Join-Path $directory ($record.id + '.txt')
+    $savedPath = Get-SupportReportPath $record.id
     $copy = Add-SetupButton $report 'Copy message' 22 474 143
     $copy.Add_Click({ [Windows.Forms.Clipboard]::SetText($short) })
     $save = Add-SetupButton $report 'Save report' 174 474 152
@@ -826,8 +662,7 @@ function Show-ProblemReport {
     $dirty = @{ value = $false }
     $writeReport = {
         try {
-            [void][IO.Directory]::CreateDirectory($directory)
-            [IO.File]::WriteAllLines($savedPath, [string[]]@($short, $record.details, $note.Text))
+            Save-SupportReport $record $short $note.Text
             $dirty.value = $false
             Set-BoothCheck $saved passed 'Saved on this PC.'
             $open.Enabled = $true
@@ -838,9 +673,7 @@ function Show-ProblemReport {
     }
     $save.Add_Click($writeReport)
     $open.Add_Click({ if (Test-Path -LiteralPath $savedPath -PathType Leaf) { Start-Process -FilePath $savedPath } })
-    if (Test-Path -LiteralPath $savedPath -PathType Leaf) {
-        try { $lines = [IO.File]::ReadAllLines($savedPath); if ($lines.Length -ge 3) { $note.Text = $lines[2] } } catch { }
-    }
+    $note.Text = Get-SupportReportNote $record.id
     & $writeReport
     $note.Add_TextChanged({
         $dirty.value = $true
@@ -921,15 +754,14 @@ Add-MenuAction $maintenance 'Configure audio input' { Show-AudioSetup; $ui.setup
 Add-MenuAction $maintenance 'Configure tunnel' { Show-ConnectorSetup; $ui.setup = $null; Show-Status } -StoppedOnly
 $tunnelMenu = $stoppedItems[$stoppedItems.Count - 1]
 Add-MenuAction $maintenance 'Repair installation' {
-    $installedSetup = Join-Path $InstallRoot 'deploy/windows/installer/Install-Harmoni.ps1'
-    Start-Process -FilePath $PowerShellPath -ArgumentList ('-NoProfile -STA -ExecutionPolicy RemoteSigned -File "{0}" -InstallAction Repair' -f $installedSetup)
+    Start-PanelRepair
 } -StoppedOnly
 [void]$maintenance.DropDownItems.Add([Windows.Forms.ToolStripSeparator]::new())
 Add-MenuAction $maintenance 'Test locally' { Invoke-Controller 'local_routes' } -Exclusive
 Add-MenuAction $maintenance 'Public links and tunnel settings' { Show-PublicSites }
 Add-MenuAction $maintenance 'Retry public connector' { Invoke-Controller 'retry_connector' } -Exclusive
 Add-MenuAction $maintenance 'Open recording folder in File Explorer' {
-    try { Open-RecordingDirectory (Get-RecordingDirectory $site (Read-JsonFile $PrivateSettings)) }
+    try { Open-PanelRecordings }
     catch { [void][Windows.Forms.MessageBox]::Show($_.Exception.Message) }
 }
 Add-MenuAction $maintenance 'Open public Admin Dashboard' { Open-Admin }
@@ -950,14 +782,19 @@ Add-MenuAction $help 'Windows setup' { Open-Guide 'windows-setup' }
 Add-MenuAction $help 'KU quick guide' { Open-Guide 'ku-quick-guide' }
 Add-MenuAction $help 'Troubleshooting' { Open-Guide 'troubleshooting' }
 Add-MenuAction $help 'Maintainer runbook' { Open-Guide 'maintainer-runbook' }
-Add-MenuAction $help 'About Harmoni' { [void][Windows.Forms.MessageBox]::Show("Harmoni host $($release.version)`r`nRevision $($release.revision)`r`n`r`nWebsites $($updates.web.version)`r`nRevision $($updates.web.revision)", 'About Harmoni') }
+Add-MenuAction $help 'About Harmoni' {
+    $about = "Harmoni host $($release.version)`r`nRevision $($release.revision)"
+    if ($release.panel_version) { $about += "`r`n`r`nControl Panel $($release.panel_version)`r`nRevision $($release.panel_revision)" }
+    $about += "`r`n`r`nWebsites $($updates.web.version)`r`nRevision $($updates.web.revision)"
+    [void][Windows.Forms.MessageBox]::Show($about, 'About Harmoni')
+}
 $themeMenu = $menu.Items.Add('Appearance')
 foreach ($choice in @('System', 'Day', 'Night')) {
     $item = $themeMenu.DropDownItems.Add($choice)
     $item.Add_Click({
         param($Sender, $Event)
         $script:appearance = [string]$Sender.Text
-        Write-JsonFile $appearancePath @{ mode = $appearance }
+        Save-PanelAppearance $appearance
         Show-Status
     })
 }
@@ -1515,7 +1352,7 @@ foreach ($button in @($primary, $secondary, $alternate, $openLocal, $recoveryLin
             }
             'report' { Show-ProblemReport }
             'recordings' {
-                try { Open-RecordingDirectory (Get-RecordingDirectory $site (Read-JsonFile $PrivateSettings)) }
+                try { Open-PanelRecordings }
                 catch { $ui.error = $_.Exception.Message }
             }
             default { Confirm-Action $Sender.Tag }
@@ -1549,90 +1386,6 @@ function Get-SiteVerdict($Routes, [switch]$LocalOnly) {
         if ($stamp -like 'Checked *') { $message += " $stamp" }
     }
     return @{ passed = $true; localOnly = [bool]$LocalOnly; message = $message }
-}
-
-function Complete-PanelRequest {
-    $finished = $ui.job
-    $action = $finished.action
-    # One handoff per explicit start, including a lost reply reconciled
-    # through the next status poll. Never launch from routine polling.
-    $launch = $action -eq 'start' -or ($action -eq 'status' -and $ui.reconcile.action -eq 'start')
-    $siteCheck = $action -in @('routes','local_routes','retry_connector')
-    if ($siteCheck -or $action -eq 'start') { $ui.setup = $null }
-    $ui.job = $null
-    try {
-        $result = @($finished.worker.EndInvoke($finished.result)) | Select-Object -Last 1
-        if ($finished.worker.HadErrors) { throw $finished.worker.Streams.Error[0].Exception.GetBaseException().Message }
-        if (-not $result) { throw 'The local controller is unavailable.' }
-        if ($ui.status.phase -eq 'checking') { $ui.error = '' }
-        $ui.status = $result
-        if ($result.fresh) { $ui.statusAt = [DateTimeOffset]::UtcNow }
-        if ($siteCheck -and (-not $finished.background -or $ui.routeVerdict)) {
-            $ui.routeVerdict = Get-SiteVerdict $result.routes -LocalOnly:($action -eq 'local_routes')
-        }
-        if ($action -eq 'status') {
-            Resolve-PanelReceipt $result
-            if ($ui.transition.retry -or $ui.transition.feedback) {
-                $ui.transition.retry = $false
-                $ui.transition.feedback = 'Status checked. Still waiting for confirmation.'
-            }
-        }
-        if ($result.error -and (-not $ui.report -or $ui.report.run -ne $result.snapshot.run_id -or $ui.report.resolved)) {
-            $ui.report = New-SupportReport $action $result.error
-        } elseif ($ui.report -and $action -in @($ui.report.action, 'routes', 'retry_connector') -and -not $finished.background) {
-            $ui.report.resolved = -not $result.error
-            $ui.report.retry = "Latest $action check: Admin local $($result.routes.admin.local), public $($result.routes.admin.public)."
-        }
-        if ($action -in @('start','routes','retry_connector')) { $ui.nextRoutes = [DateTime]::UtcNow.AddSeconds(90) }
-        if (-not $finished.background) {
-            $ui.notice = switch ($action) {
-                'retry_export' { 'Export request confirmed. Check the recording result.' }
-                default { '' }
-            }
-        }
-        if ($result.focus_request -gt $ui.focus) {
-            $ui.focus = $result.focus_request
-            if ($form.WindowState -eq 'Minimized') { $form.WindowState = 'Normal' }
-            $form.Activate()
-        }
-    } catch {
-        $ui.status.fresh = $false
-        $failure = $_.Exception.GetBaseException().Message
-        if ($siteCheck) {
-            if ($ui.routeVerdict -and $finished.background) {
-                $ui.routeVerdict = @{ passed = $false; message = 'Site check unavailable. Run the check again.' }
-            }
-            $failure = if ($action -eq 'local_routes') { "Local check failed. $failure" } else { "Site check failed. $failure" }
-            if (-not $finished.background) {
-                $ui.routeVerdict = @{ passed = $false; localOnly = ($action -eq 'local_routes'); message = $failure }
-            }
-        }
-        if ($action -eq 'status' -and $ui.transition.retry) {
-            $ui.transition.retry = $false
-            $ui.transition.feedback = 'Still no reply. Open Help > Report a problem.'
-        }
-        if ($finished.payload.command_id -or $action -eq 'start') {
-            $ui.reconcile = @{ action = $action; payload = $finished.payload; failure = $failure }
-            $ui.nextPoll = [DateTime]::MinValue
-        } elseif (-not $finished.background -and -not $siteCheck) {
-            $ui.error = $failure
-        } elseif ($action -eq 'status' -and $ui.status.phase -eq 'checking') {
-            # The new controller may still be opening its pipe. Keep polling.
-            if (-not $ui.waitingSince) { $ui.waitingSince = [DateTime]::UtcNow }
-            return
-        }
-        if (-not $ui.report -or $ui.report.resolved -or (-not $finished.background -and $ui.report.action -ne $action)) {
-            $ui.report = New-SupportReport $action $failure
-        } else { $ui.report.retry = "The latest $action check was unconfirmed." }
-        return
-    } finally { $finished.worker.Dispose() }
-    if ($launch -and $result.phase -eq 'running' -and -not $ui.reconcile) {
-        if ($result.routes.admin.public -eq 'ready') {
-            try { Open-Admin } catch { $ui.error = 'The host is running. Open Admin from the Control Panel.' }
-        } elseif ($result.routes.admin.local -eq 'ready') {
-            $ui.notice = 'Public Admin did not pass. You can control this session from local Admin.'
-        }
-    }
 }
 
 $updateMenu = $menu.Items.Add('Updates')

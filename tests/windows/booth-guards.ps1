@@ -13,7 +13,8 @@ function Read-GuardSource([string]$Path) {
 $setup = Read-GuardSource 'installer/Install-Harmoni.ps1'
 $panel = Read-GuardSource 'launcher/ControlPanel.ps1'
 $controller = Read-GuardSource 'launcher/Controller.ps1'
-foreach ($ast in $setup, $panel, $controller) {
+$panelCommands = Read-GuardSource 'launcher/PanelCommands.ps1'
+foreach ($ast in $setup, $panel, $panelCommands, $controller) {
     foreach ($node in $ast.FindAll({
         param($item)
         $item -is [Management.Automation.Language.FunctionDefinitionAst] -and $item.Name -in @(
@@ -53,6 +54,10 @@ $statements = $panel.EndBlock.Statements
 $start = [Array]::IndexOf($statements.Extent.Text, '$uiMutex = [Threading.Mutex]::new($false, "$MutexName-Panel")')
 if ($start -lt 0 -or -not $statements[$start + 2].Extent.Text.StartsWith('if (-not $ownsPanel)')) {
     throw 'Could not isolate the panel entry guard.'
+}
+$guardEnd = $statements[$start + 2].Extent.EndOffset
+foreach ($file in 'Settings.ps1','UpdateView.ps1','PanelLayout.ps1') {
+    if ($panel.Extent.Text.IndexOf("'$file'") -lt $guardEnd) { throw "The panel must own the update lock before loading $file." }
 }
 $guard = $statements[$start..($start + 2)].Extent.Text -join [Environment]::NewLine
 $dispatch = $controller.Find({

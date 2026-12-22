@@ -23,11 +23,14 @@ function Close-HarmoniUpgrade($Upgrade) {
     }
 }
 
-function Open-HarmoniUpgrade([string]$InstallRoot) {
+function Open-HarmoniUpgrade([string]$InstallRoot, [switch]$PanelOnly) {
     $upgrade = @{}
     try {
         $upgrade.panel = Enter-UpgradeMutex "$MutexName-Panel"
         if (-not $upgrade.panel) { throw "Close the Harmoni Control Panel for $InstallRoot and retry setup." }
+        # Only the panel needs to close. The elevated worker verifies the file
+        # list independently before it can apply this type of update.
+        if ($PanelOnly) { return $upgrade }
         $upgrade.capture = Enter-UpgradeMutex "$MutexName-Capture"
         if (-not $upgrade.capture) { throw 'Stop hosting and close any booth settings or audio test before updating Harmoni.' }
 

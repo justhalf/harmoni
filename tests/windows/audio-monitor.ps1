@@ -2,7 +2,7 @@
 # and Python helper with a fake driver, without opening any microphone or UI.
 $ErrorActionPreference = 'Stop'
 $launcher = Join-Path $PSScriptRoot '../../deploy/windows/launcher'
-. (Join-Path $launcher 'Settings.ps1')
+. (Join-Path $launcher 'SettingsStore.ps1')
 $common = (Resolve-Path (Join-Path $launcher 'Common.ps1')).Path
 $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($common, [ref]$null, [ref]$errors)

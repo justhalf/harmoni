@@ -66,7 +66,7 @@ try {
     Check-Exit 'Windows update checks failed.'
     & powershell.exe -NoProfile -NonInteractive -File (Join-Path $repository 'tests/windows/web-package.ps1')
     Check-Exit 'Windows website package checks failed.'
-    foreach ($test in 'component-package','component-plan','component-stage','component-apply') {
+    foreach ($test in 'component-package','component-plan','component-stage','component-apply','panel-update') {
         & powershell.exe -NoProfile -NonInteractive -STA -File (Join-Path $repository "tests/windows/$test.ps1")
         Check-Exit "Windows $test checks failed."
     }

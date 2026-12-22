@@ -12,19 +12,23 @@ For hosted Verifier access, prepare the archive service first. Verify the access
 ## Repair and recovery
 
 - **Repair**. With Harmoni stopped, choose **Maintenance → Repair installation**. The cached package restores program files and shortcuts. If the cache is unavailable, run the same version’s verified installer with `-InstallAction Repair`. After either route, open the Control Panel and choose **Test locally** before hosting.
-- **Backup**. Before updating an installed booth, stop hosting and keep the working installer, ProgramData site profile, protected operator preferences, recordings and manifests, transcript database, service-day transitions and transfer outbox. Restrict access to maintainers.
+- **Backup**. Before a host upgrade, stop hosting and keep the working installer, ProgramData site profile, protected operator preferences, recordings and manifests, transcript database, service-day transitions and transfer outbox. Restrict access to maintainers.
 - **Rollback**. Stop hosting and run the previous release’s verified installer. Restore its matching backup. On a different Windows profile, set up the protected credentials again. Check recordings, site routes and access revocations before reopening the booth.
 - **Removal**. Running the installer with `-InstallAction Uninstall` removes Harmoni and its dedicated services while retaining operational data.
 
 ## Windows updates
 
-The Control Panel checks stable GitHub Releases at startup and every five minutes while open. It downloads updates automatically, even while hosting. Choose **Updates → Check now** for an extra check. Harmoni compares this PC directly with the latest release, so you can skip versions. It checks the size and SHA-256 from GitHub before using a download. Reopening the panel or retrying a failed download reuses verified files from the same update. **Help → About Harmoni** lists the host and website versions separately.
+The Control Panel checks stable GitHub Releases at startup and every five minutes while open. A blue arrow by **Updates** shows an update is available. Downloads start automatically, even while hosting. Choose **Updates → Check now** for an extra check. Harmoni compares this PC directly with the latest release, so you can skip versions. It checks the size and SHA-256 from GitHub before using a download. Reopening the panel or retrying a failed download reuses verified files from the same update. The panel, host and websites can have different versions. See **Help → About Harmoni**.
+
+**Control Panel only.** We recommend waiting until you shut down Harmoni so the panel stays available throughout the service. If you need the update now, choose **Install and restart panel** while hosting. Approve the Windows prompt and stay online while setup verifies the release. Only the panel closes and reopens. The same session, recording and browser tabs continue, and your settings stay in place.
 
 **Websites only.** When the server and Windows components match, the panel automatically downloads a small website package. It prepares all three sites before switching them together. The host, recording, tunnel and nginx keep running. New visits use the updated sites immediately. An open tab on a changed site shows a dismissible notice. Finish edits and end private rehearsal before refreshing. A failed check or incomplete download leaves the current sites in place. Open **Updates** to retry.
 
-**Host changes.** A blue arrow by **Updates** shows an update is available. Let the download finish in the background. Finish the session, wait for recording export and stop Harmoni. Choose **Close panel and install** and approve the Windows prompt. Keep the PC online while setup rechecks the selected release with GitHub. Reopen the panel, check both versions and test the sites. The Control Panel never stops a live session to install an update.
+**Control Panel and websites together.** Harmoni applies the compatible website update first. You can restart the panel whenever you are ready. Declining Windows approval leaves the new websites active and the panel update available for another attempt.
 
-The panel downloads a small release record and the components that changed. A mixed release installs together, including its websites if they changed. Setup rebuilds the offline repair package locally using verified files from the previous repair archive. Allow space for the temporary unpacked package, backups and the new repair archive.
+**Any release that changes the host.** Finish the session, wait for recording export and stop Harmoni. Choose **Close panel and install** and approve the Windows prompt. Keep the PC online while setup rechecks the selected release with GitHub. Reopen the panel, check the versions and test the sites. The Control Panel never stops a live session to install an update.
+
+The panel downloads a small release record and the components that changed. A host release installs together with its matching websites and panel. Setup rebuilds the offline repair package locally using verified files from the previous repair archive. Allow space for the temporary unpacked package, backups and the new repair archive.
 
 | Component | How Harmoni applies it |
 | --- | --- |
@@ -33,13 +37,19 @@ The panel downloads a small release record and the components that changed. A mi
 | Python packages | Replace the packaged libraries from the verified wheel build and test imports. No online pip install runs at the booth. |
 | Python runtime | Update the embedded interpreter independently of the libraries. |
 | nginx or cloudflared | Update each tool independently while the dedicated services are stopped. Keep the connector token. |
-| FFmpeg or Windows application | Update the media tools or the Windows files and offline Help independently. |
+| FFmpeg | Replace the media tools after shutdown. |
+| Control Panel | Install the view and offline Help while hosting. Restart only the panel. |
+| Windows application | Stop Harmoni before changing the controller, installer, settings storage or shared files. |
 
 If verification fails, setup keeps the previous version or restores the files it replaced. If the PC loses power during replacement, reopen the panel and follow the repair prompt before hosting. A missing or damaged repair archive requires the full installer.
 
 ## Publish a stable release
 
-To publish a qualified build, run **Windows qualification package** on the tested main commit with a new version such as `v1.2.3` and enable **Publish a stable Windows update from main to GitHub Releases**. The workflow publishes the full installer, website ZIP, release record, eight component ZIPs and their checksums. Publish the complete set so even a booth several versions behind can select only the downloads it needs. The website ZIP filename includes the aggregate host fingerprint. Each component ZIP filename identifies the contents of that component. Keep the version tag unique. Development commits, workflow artifacts, draft releases and prereleases are excluded from update checks. Deploy hosted archive changes separately.
+The Control Panel has its own small ZIP. The panel view, settings and update dialogs, display helpers and offline Help belong there. Keep command dispatch, storage, controller logic and update installation in the Windows component. A new view must work with its matching host interface. Changes to that interface belong in the same release as the affected controller code.
+
+The panel fingerprint is independent of the host fingerprint used for website compatibility. For a live panel restart, the updater verifies that only this component changed and the target websites match the active content, including any previous website update. The elevated installer checks the archive against the panel file list and the full set of release fingerprints before replacing files. A booth that skipped a host change still needs to shut down.
+
+To publish a qualified build, run **Windows qualification package** on the tested main commit with a new version such as `v1.2.3` and enable **Publish a stable Windows update from main to GitHub Releases**. The workflow publishes the full installer, website ZIP, release record, nine component ZIPs and their checksums. Publish the complete set so even a booth several versions behind can select only the downloads it needs. The website ZIP filename includes the aggregate host fingerprint. Each component ZIP filename identifies the contents of that component. Keep the version tag unique. Development commits, workflow artifacts, draft releases and prereleases are excluded from update checks. Deploy hosted archive changes separately.
 
 ## Website rollback
 

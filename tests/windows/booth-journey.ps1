@@ -34,7 +34,7 @@ $required = @(
     'Get-StepDelay','Get-TransitionRows','Invoke-ProgressRetry','Get-HostTransition',
     'Write-ControllerStep'
 )
-foreach ($scriptName in 'ControlPanel','Controller') {
+foreach ($scriptName in 'ControlPanel','PanelCommands','Controller') {
     $errors = $null
     $ast = [Management.Automation.Language.Parser]::ParseFile("$launcher/$scriptName.ps1", [ref]$null, [ref]$errors)
     if ($errors) { throw ($errors -join [Environment]::NewLine) }

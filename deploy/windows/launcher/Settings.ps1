@@ -1,3 +1,5 @@
+. (Join-Path $PSScriptRoot 'SettingsStore.ps1')
+
 # The panel and its dialogs share logical layout coordinates at 96 DPI.
 $script:boothDisplayFile = Join-Path $PSScriptRoot 'DisplayForm.cs'
 function New-BoothSize([int]$Width, [int]$Height) {
@@ -88,35 +90,6 @@ function Set-BoothCheck($Label, [string]$State, [string]$Text, [switch]$Dark, [s
     $Label.Text = if ($MarkOnly) { $check.symbol } else { "$($check.symbol) $Text" }
 }
 
-function Get-AudioCheckState($Result) {
-    if (-not $Result.state) { return 'pending' }
-    if ($Result.state -eq 'Listening') { return 'passed' }
-    return 'failed'
-}
-
-# Only Japan is configured on first use. A pasted address selects a trusted
-# region ID. Neither the credential check nor the host accepts arbitrary URLs.
-$script:sonioxRegions = [ordered]@{ jp = 'Japan'; eu = 'European Union'; us = 'United States'; 'in' = 'India' }
-
-function Get-SonioxDomain([string]$Region) {
-    if ($Region -cnotin $sonioxRegions.Keys) { throw 'Select a supported Soniox region.' }
-    if ($Region -eq 'us') { return 'soniox.com' }
-    return "$Region.soniox.com"
-}
-
-function Find-SonioxRegion([string]$Address) {
-    $value = $Address.Trim()
-    foreach ($code in $sonioxRegions.Keys) {
-        $domain = Get-SonioxDomain $code
-        $api = "api.$domain"
-        $stream = "stt-rt.$domain"
-        if ($value -in @($api, "https://$api", "https://$api/", "https://$api/v1", "https://$api/v1/",
-                $stream, "wss://$stream", "wss://$stream/", "wss://$stream/transcribe-websocket")) {
-            return $code
-        }
-    }
-}
-
 function Show-SonioxRegionSetup($Owner) {
     $dialog = New-BoothDialog 'Set up a Soniox region' 343
     try {
@@ -156,53 +129,32 @@ function Show-SonioxRegionSetup($Owner) {
 }
 
 function Get-BoothSetup {
-    # Report saved checks only. This runs during stopped-panel refresh and never
-    # starts capture, probes remote services or opens the connector's token.
-    $prefs = Read-JsonFile $PrivateSettings
-    $enrollment = Read-JsonFile (Join-Path $MachineRoot 'tunnel-status.json')
-    $lastCheck = Read-JsonFile (Join-Path $OperatorRoot 'local-check.json')
-    $access = (Read-ProfilePrivateValue $prefs.admin_password) -and
-        (Read-ProfilePrivateValue $prefs.soniox_key) -and
-        (Read-ProfilePrivateValue $prefs.signing_secret) -and
-        ($env:HARMONI_INVITATION_KEYS -or (Read-ProfilePrivateValue $prefs.invitation_key))
-    $region = $prefs.soniox_region
-    $regionValid = $region -cin $sonioxRegions.Keys
-    $key = $access -and $regionValid -and [bool]$prefs.soniox_verified_at
-    $audio = [bool]$prefs.audio_device.name
-    $signal = $audio -and $prefs.audio_test.state -eq 'Listening'
-    $tunnel = [bool]$enrollment.saved
-    $local = [bool]$lastCheck.checked_at
-    $folder = [bool]$prefs.recording_checked_at
-    $rows = @(
+    $checks = Get-BoothSetupStatus
+    $checks.rows = @(
         @{ name = 'Windows components'; result = 'Installed for this AV account'; action = 'guide'; label = 'Setup guide' }
-        @{ name = 'GPBB tunnel'; action = 'tunnel'; issue = -not $tunnel
-           label = if ($tunnel) { 'Manage tunnel' } else { 'Configure tunnel' }
-           result = if ($tunnel) { 'Token saved. Check public routes when hosting.' } else { 'Connector token required for public access' } }
-        @{ name = 'Access and Soniox key'; action = 'access'; label = 'Set access'; issue = -not $key
-           result = if (-not $access) { 'Save access for this Windows profile' }
-                    elseif (-not $regionValid) { 'Choose a valid Soniox region' }
-                    elseif ($key) { "Access saved. $($sonioxRegions[$region]) key verified." } else { 'Access saved. Check key.' } }
-        @{ name = 'Recording folder'; issue = -not $folder; action = 'recordings'
-           label = if ($folder) { 'Change folder' } else { 'Choose folder' }
-           result = if ($folder) { 'Write check passed when saved' } else { 'Choose and test the recording folder' } }
-        @{ name = 'KU audio input'; action = 'audio'; label = 'Choose input'; issue = -not $signal
-           result = if (-not $audio) { 'Select a mixer input' } elseif ($signal) { 'Saved. Signal detected at last test.' }
-                    elseif ($prefs.audio_test.state) { "Saved. Last test - $($prefs.audio_test.state)" } else { 'Saved. Not tested.' } }
-        @{ name = 'Viewer, Admin and Verifier'; action = 'local_routes'; label = 'Test locally'; issue = -not $local
-           result = if ($local) { 'All three sites passed the local check' }
-                    elseif ($lastCheck.failed_at) { 'Local check failed. Test again.' } else { 'Local checks pending' } }
+        @{ name = 'GPBB tunnel'; action = 'tunnel'; issue = -not $checks.tunnel
+           label = if ($checks.tunnel) { 'Manage tunnel' } else { 'Configure tunnel' }
+           result = if ($checks.tunnel) { 'Token saved. Check public routes when hosting.' } else { 'Connector token required for public access' } }
+        @{ name = 'Access and Soniox key'; action = 'access'; label = 'Set access'; issue = -not $checks.key
+           result = if (-not $checks.access) { 'Save access for this Windows profile' }
+                    elseif (-not $checks.regionValid) { 'Choose a valid Soniox region' }
+                    elseif ($checks.key) { "Access saved. $($sonioxRegions[$checks.region]) key verified." } else { 'Access saved. Check key.' } }
+        @{ name = 'Recording folder'; issue = -not $checks.folder; action = 'recordings'
+           label = if ($checks.folder) { 'Change folder' } else { 'Choose folder' }
+           result = if ($checks.folder) { 'Write check passed when saved' } else { 'Choose and test the recording folder' } }
+        @{ name = 'KU audio input'; action = 'audio'; label = 'Choose input'; issue = -not $checks.signal
+           result = if (-not $checks.input) { 'Select a mixer input' } elseif ($checks.signal) { 'Saved. Signal detected at last test.' }
+                    elseif ($checks.audioTest.state) { "Saved. Last test - $($checks.audioTest.state)" } else { 'Saved. Not tested.' } }
+        @{ name = 'Viewer, Admin and Verifier'; action = 'local_routes'; label = 'Test locally'; issue = -not $checks.local
+           result = if ($checks.local) { 'All three sites passed the local check' }
+                    elseif ($checks.localFailed) { 'Local check failed. Test again.' } else { 'Local checks pending' } }
     )
-    foreach ($row in $rows) {
-        $row.check = if ($row.action -eq 'audio' -and $audio) { Get-AudioCheckState $prefs.audio_test }
-            elseif ($row.action -eq 'local_routes' -and $lastCheck.failed_at) { 'failed' }
+    foreach ($row in $checks.rows) {
+        $row.check = if ($row.action -eq 'audio' -and $checks.input) { Get-AudioCheckState $checks.audioTest }
+            elseif ($row.action -eq 'local_routes' -and $checks.localFailed) { 'failed' }
             elseif ($row.issue) { 'pending' } else { 'passed' }
     }
-    return @{
-        access = $access; key = $key; tunnel = $tunnel; input = $audio; signal = $signal; local = $local
-        canStart = $access -and $regionValid
-        complete = $access -and $folder -and $key -and $signal -and $local -and $tunnel
-        rows = $rows
-    }
+    return $checks
 }
 
 function Show-BoothSetup {
@@ -267,36 +219,18 @@ function Show-BoothSettings([switch]$RecordingFolder, [switch]$Audience) {
         [void][Windows.Forms.MessageBox]::Show('Stop Harmoni before changing booth settings.')
         return
     }
-    $capture = [Threading.Mutex]::new($false, "$MutexName-Capture")
+    $capture = Enter-BoothCapture
+    if (-not $capture) {
+        [void][Windows.Forms.MessageBox]::Show('Close the running host or audio test before changing booth settings.')
+        return
+    }
     try {
-        try { $ownsCapture = $capture.WaitOne(0) }
-        catch [Threading.AbandonedMutexException] { $ownsCapture = $true }
-        if (-not $ownsCapture) {
-            [void][Windows.Forms.MessageBox]::Show('Close the running host or audio test before changing booth settings.')
-            return
-        }
-        try {
-            if ($RecordingFolder) { Show-RecordingFolderDialog }
-            elseif ($Audience) { Show-AudiencePassphraseDialog }
-            else { Show-BoothSettingsDialog }
-        }
-        catch { [void][Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, 'Booth settings') }
-        finally { $capture.ReleaseMutex() }
-    } finally { $capture.Dispose() }
-}
-
-# Each dialog updates only its own fields.
-function Save-BoothRecordingFolder([string]$Path) {
-    if ([string]::IsNullOrWhiteSpace($Path)) { throw 'Choose a recording folder.' }
-    $recordings = Get-RecordingDirectory $site @{ recordings_directory = $Path.Trim() }
-    Assert-RecordingDirectory $recordings
-    $prefs = Read-JsonFile $PrivateSettings
-    if (-not $prefs) { $prefs = [pscustomobject]@{} }
-    $prefs | Add-Member -NotePropertyMembers @{
-        recordings_directory = $recordings
-        recording_checked_at = [DateTime]::UtcNow.ToString('o')
-    } -Force
-    Write-JsonFile $PrivateSettings $prefs
+        if ($RecordingFolder) { Show-RecordingFolderDialog }
+        elseif ($Audience) { Show-AudiencePassphraseDialog }
+        else { Show-BoothSettingsDialog }
+    }
+    catch { [void][Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, 'Booth settings') }
+    finally { Exit-BoothCapture $capture }
 }
 
 function Show-RecordingFolderDialog {
@@ -307,11 +241,11 @@ function Show-RecordingFolderDialog {
     $status = [Windows.Forms.Label]::new()
     Set-BoothBounds $status 22 128 555 51
     $settings.Controls.Add($status)
-    $prefs = Read-JsonFile $PrivateSettings
     Set-BoothCheck $status pending 'Save to create the folder if needed and test write access.'
     try {
-        $folder.Text = Get-RecordingDirectory $site $prefs
-        if ($prefs.recording_checked_at) { Set-BoothCheck $status passed 'Write access passed when this folder was saved.' }
+        $saved = Get-BoothRecordingFolder
+        $folder.Text = $saved.path
+        if ($saved.checked) { Set-BoothCheck $status passed 'Write access passed when this folder was saved.' }
     } catch { Set-BoothCheck $status failed 'The saved folder path is invalid. Choose a new recording folder.' }
     $folder.Add_TextChanged({ Set-BoothCheck $status pending 'Save to test write access to this folder.' })
     $browse.Add_Click({
@@ -383,80 +317,18 @@ function Show-AudiencePassphraseDialog {
     finally { $settings.Dispose() }
 }
 
-function Save-BoothAccess([string]$AdminPassword, [string]$SonioxKey, $VerifiedAt, [string]$Region = $site.soniox_region, [string[]]$Regions) {
-    $prefs = Read-JsonFile $PrivateSettings
-    if (-not $prefs) { $prefs = [pscustomobject]@{} }
-    $savedPassword = Read-ProfilePrivateValue $prefs.admin_password
-    if (-not $AdminPassword) { $AdminPassword = $savedPassword }
-    if ([string]::IsNullOrWhiteSpace($AdminPassword) -or [string]::IsNullOrWhiteSpace($SonioxKey)) {
-        throw 'Enter the Admin Dashboard password and Soniox project key.'
-    }
-    if ($Region -cnotin $sonioxRegions.Keys) { throw 'Select a supported Soniox region.' }
-    $configured = @('jp', $Region) + @($prefs.soniox_regions) + @($Regions)
-    $updates = @{
-        soniox_region = $Region; soniox_verified_at = $VerifiedAt
-        soniox_regions = @($sonioxRegions.Keys | Where-Object { $_ -cin $configured })
-    }
-    if ($AdminPassword -cne $savedPassword) {
-        $updates.admin_password = ConvertTo-SecureString $AdminPassword -AsPlainText -Force | ConvertFrom-SecureString
-    }
-    if ($SonioxKey -cne (Read-ProfilePrivateValue $prefs.soniox_key)) {
-        $updates.soniox_key = ConvertTo-SecureString $SonioxKey -AsPlainText -Force | ConvertFrom-SecureString
-    }
-    if (-not (Read-ProfilePrivateValue $prefs.signing_secret)) {
-        $raw = [Guid]::NewGuid().ToString('N') + [Guid]::NewGuid().ToString('N')
-        $updates.signing_secret = ConvertTo-SecureString $raw -AsPlainText -Force | ConvertFrom-SecureString
-    }
-    if (-not $env:HARMONI_INVITATION_KEYS -and -not (Read-ProfilePrivateValue $prefs.invitation_key)) {
-        $updates.invitation_key = New-PrivateInvitationKey
-    }
-    $prefs | Add-Member -NotePropertyMembers $updates -Force
-    Write-JsonFile $PrivateSettings $prefs
-    Remove-Item -LiteralPath (Join-Path $OperatorRoot 'local-check.json') -ErrorAction SilentlyContinue
-    if ($ui) { $ui.routeVerdict = $null }
-}
-
-function Stop-BoothKeyCheck($KeyTest, [switch]$Cancel) {
-    if ($KeyTest.process) {
-        # This is the short-lived check-key child we started, never the host.
-        if ($Cancel) {
-            try { if (-not $KeyTest.process.HasExited) { $KeyTest.process.Kill() } }
-            catch [InvalidOperationException] { }
-            catch [ComponentModel.Win32Exception] { }
-        }
-        $KeyTest.process.Dispose()
-    }
-    $KeyTest.process = $null
-    $KeyTest.result = $null
-    $KeyTest.clock = $null
-}
-
 function Update-BoothKeyCheck($KeyTest, $Label) {
-    if (-not $KeyTest.result) { return }
-    if ($KeyTest.checking -ne $KeyTest.revision) {
-        Stop-BoothKeyCheck $KeyTest -Cancel
-        return
-    }
-    if (-not $KeyTest.result.IsCompleted) {
-        # The worker allows 12 seconds for Soniox. Bound startup and a stalled
-        # output pipe as well so the operator can retry without closing setup.
-        if ($KeyTest.clock.ElapsedMilliseconds -lt 20000) { return }
-        Stop-BoothKeyCheck $KeyTest -Cancel
-        Set-BoothCheck $Label failed 'The key check timed out. Check your connection and retry.'
-        return
-    }
-    try {
-        $line = $KeyTest.result.GetAwaiter().GetResult()
-        $reply = if ($line) { ConvertFrom-Json -InputObject $line -ErrorAction Stop }
-        if ($reply.verified -is [bool] -and $reply.verified -and $reply.region -ceq $KeyTest.region) {
-            $KeyTest.verifiedAt = [DateTime]::UtcNow.ToString('o')
-            Set-BoothCheck $Label passed 'Real-time access verified. Save access to keep this result.'
-        } else {
-            $reason = if ($reply.state -and -not $reply.verified) { $reply.state } else { 'No matching verification result. Please retry.' }
+    $reply = Receive-BoothKeyCheck $KeyTest
+    if (-not $reply) { return }
+    switch ($reply.state) {
+        'timeout' { Set-BoothCheck $Label failed 'The key check timed out. Check your connection and retry.' }
+        'passed' { Set-BoothCheck $Label passed 'Real-time access verified. Save access to keep this result.' }
+        'failed' {
+            $reason = if ($reply.reason) { $reply.reason } else { 'No matching verification result. Please retry.' }
             Set-BoothCheck $Label failed $reason
         }
-    } catch { Set-BoothCheck $Label failed 'Could not check the key. Please try again.' }
-    finally { Stop-BoothKeyCheck $KeyTest }
+        default { Set-BoothCheck $Label failed 'Could not check the key. Please try again.' }
+    }
 }
 
 function Set-BoothSecretMask($Field, [bool]$Masked) {
@@ -467,13 +339,13 @@ function Set-BoothSecretMask($Field, [bool]$Masked) {
 }
 
 function Show-BoothSettingsDialog {
-    $prefs = Read-JsonFile $PrivateSettings
+    $prefs = Get-BoothAccess
     $settings = New-BoothDialog 'Set Harmoni access' 448
     $admin = Add-SetupControl $settings 'TextBox' 'Set Admin Dashboard Password' 25 -LabelWidth 240
     Set-BoothBounds $admin 22 50 506 31
     $admin.UseSystemPasswordChar = $true
     # Keep the saved password out of the editable field on a shared booth PC.
-    $hasPassword = [bool](Read-ProfilePrivateValue $prefs.admin_password)
+    $hasPassword = $prefs.hasPassword
     $adminHelp = 'Sign in to the Admin Dashboard to start and end sessions.'
     $admin.AccessibleDescription = $adminHelp
     if ($hasPassword) {
@@ -554,13 +426,12 @@ function Show-BoothSettingsDialog {
         if ($e.KeyCode -eq 'Escape' -and $hint.Visible) { $hint.Visible = $false; $e.SuppressKeyPress = $true }
     })
 
-    $region = if ($prefs.soniox_region) { $prefs.soniox_region } else { $site.soniox_region }
-    $regionValid = $region -cin $sonioxRegions.Keys
-    if (-not $regionValid) { $region = 'jp' }
+    $region = $prefs.region
+    $regionValid = $prefs.regionValid
     $keyTest = @{ process = $null; result = $null; clock = $null; revision = 0; checking = -1; verifiedAt = $null; region = $region }
     $soniox = Add-SetupControl $settings 'TextBox' 'Soniox project key' 111 -LabelWidth 240
     $soniox.UseSystemPasswordChar = $true
-    if ($regionValid) { $soniox.Text = Read-ProfilePrivateValue $prefs.soniox_key }
+    if ($regionValid) { $soniox.Text = $prefs.key }
     $regionLabel = [Windows.Forms.Label]::new()
     $regionLabel.Text = 'Region'
     Set-BoothBounds $regionLabel 283 109 62 23
@@ -577,7 +448,7 @@ function Show-BoothSettingsDialog {
     })
     $codes = [Collections.Generic.List[string]]::new()
     foreach ($code in $sonioxRegions.Keys) {
-        if ($code -in @('jp', $region) -or $code -cin $prefs.soniox_regions) {
+        if ($code -in @('jp', $region) -or $code -cin $prefs.regions) {
             $codes.Add($code)
             $item = [Windows.Forms.ToolStripMenuItem]::new($sonioxRegions[$code])
             $item.Tag = $code
@@ -597,7 +468,7 @@ function Show-BoothSettingsDialog {
     if ($hasPassword -and $soniox.Text) { Set-BoothCheck $status passed 'Access saved for this Windows account.' }
     else { Set-BoothCheck $status pending 'Enter both credentials. Windows protects them for this AV account.' }
     $settings.Controls.Add($status)
-    if ($soniox.Text -and $prefs.soniox_region -ceq $region) { $keyTest.verifiedAt = $prefs.soniox_verified_at }
+    if ($soniox.Text) { $keyTest.verifiedAt = $prefs.verifiedAt }
     if (-not $regionValid) { Set-BoothCheck $keySummary failed 'Unknown saved region. Choose a Soniox region and enter its project key.' }
     elseif ($keyTest.verifiedAt) { Set-BoothCheck $keySummary passed 'Real-time access verified for the saved key.' }
     else { Set-BoothCheck $keySummary pending 'Key not yet verified.' }
@@ -657,9 +528,7 @@ function Show-BoothSettingsDialog {
         Set-BoothCheck $keySummary checking 'Checking real-time access...'
         $keySummary.Refresh()
         try {
-            $keyTest.clock = [Diagnostics.Stopwatch]::StartNew()
-            $keyTest.process = Start-AudioHelper 'check-key' @{ key = $soniox.Text; region = $keyTest.region }
-            $keyTest.result = $keyTest.process.StandardOutput.ReadLineAsync()
+            Start-BoothKeyCheck $keyTest $soniox.Text
         } catch {
             Set-BoothCheck $keySummary failed 'Could not start the key check. Please try again.'
             Stop-BoothKeyCheck $keyTest -Cancel
@@ -674,6 +543,7 @@ function Show-BoothSettingsDialog {
             Set-BoothCheck $status checking 'Saving access for this Windows account...'
             $status.Refresh()
             Save-BoothAccess $admin.Text $soniox.Text $keyTest.verifiedAt $keyTest.region $codes.ToArray()
+            if ($ui) { $ui.routeVerdict = $null }
             $settings.Close()
         } catch { Set-BoothCheck $status failed $_.Exception.Message }
     })
@@ -691,15 +561,6 @@ function Show-BoothSettingsDialog {
     }
 }
 
-function Find-MatchingInputs($Devices, $Target) {
-    foreach ($candidate in $Devices) {
-        if ($candidate.name -ceq $Target.name -and $candidate.host_api -ceq $Target.host_api -and
-            $candidate.channels -eq $Target.channels -and $candidate.sample_rate -eq $Target.sample_rate) {
-            $candidate
-        }
-    }
-}
-
 function Get-AudioCheckText($Result) {
     if (-not $Result.checked_at) { return 'Not tested' }
     $when = ([DateTime]$Result.checked_at).ToLocalTime().ToString('dd MMM HH:mm')
@@ -714,70 +575,6 @@ function Get-AudioCheckText($Result) {
 function Set-LastAudioCheck($Label, $Result) {
     $state = if ($Result.checked_at) { Get-AudioCheckState $Result } else { 'pending' }
     Set-BoothCheck $Label $state (Get-AudioCheckText $Result)
-}
-
-function Start-InputProbe([string]$Action, $Device = $null) {
-    $process = $null
-    try {
-        $process = Start-AudioHelper $Action $Device
-        return @{
-            action = $Action; process = $process; line = $process.StandardOutput.ReadLineAsync()
-            clock = [Diagnostics.Stopwatch]::StartNew(); releasing = $false; closed = $false
-        }
-    } catch {
-        if ($process) { $process.Dispose() }
-        throw 'Could not start the audio helper. Refresh devices or repair Harmoni.'
-    }
-}
-
-function Stop-InputProbe($Probe, [switch]$Wait) {
-    if (-not $Probe -or $Probe.closed) { return }
-    if (-not $Probe.releasing) {
-        $Probe.releasing = $true
-        $Probe.clock.Restart()
-        # EOF asks the reader to finish its current frame before closing PyAudio.
-        if ($Probe.action -eq 'monitor') {
-            try { $Probe.process.StandardInput.Close() } catch [IO.IOException] { }
-        }
-    }
-    $remaining = [Math]::Max(0, 3000 - [int]$Probe.clock.ElapsedMilliseconds)
-    if (-not $Wait -and $remaining -gt 0 -and -not $Probe.process.HasExited) { return }
-    try {
-        if (-not $Probe.process.WaitForExit($remaining)) {
-            # Last resort for a hung driver in this isolated helper process.
-            try { $Probe.process.Kill() } catch [InvalidOperationException] { }
-            [void]$Probe.process.WaitForExit(1000)
-        }
-    } finally {
-        $Probe.process.Dispose()
-        $Probe.closed = $true
-    }
-}
-
-function Receive-InputProbe($Probe) {
-    if ($Probe.releasing) { Stop-InputProbe $Probe; return }
-    if (-not $Probe.line.IsCompleted) {
-        if ($Probe.clock.ElapsedMilliseconds -gt 12000) {
-            throw 'The audio input did not respond. Reconnect the mixer and refresh devices.'
-        }
-        return
-    }
-    $line = $Probe.line.GetAwaiter().GetResult()
-    if (-not $line) {
-        $code = if ($Probe.process.HasExited) { " (exit code $($Probe.process.ExitCode))" } else { '' }
-        throw "The audio helper exited$code. Refresh devices and retry. If this continues, repair Harmoni."
-    }
-    try { $reply = ConvertFrom-Json -InputObject $line -ErrorAction Stop }
-    catch { throw 'Invalid audio response. Refresh devices and try again.' }
-    if ($Probe.action -eq 'list' -and $line.TrimStart().StartsWith('[')) {
-        return @{ devices = @(if ($null -ne $reply) { $reply | ForEach-Object { $_ } }) }
-    }
-    if ($reply.error) { throw $reply.error }
-    if ($Probe.action -eq 'list') { throw 'Could not read the list of audio inputs.' }
-    if (-not $reply.state -or $null -eq $reply.level) { throw 'The audio helper returned an invalid level.' }
-    $Probe.clock.Restart()
-    $Probe.line = $Probe.process.StandardOutput.ReadLineAsync()
-    return $reply
 }
 
 function Show-AudioSetup {
@@ -813,8 +610,7 @@ function Show-AudioSetup {
     $done = Add-SetupButton $settings 'Close' 265 378 147
     $done.DialogResult = 'Cancel'
     $settings.CancelButton = $done
-    $prefs = Read-JsonFile $PrivateSettings
-    if (-not $prefs) { $prefs = [pscustomobject]@{} }
+    $prefs = Get-BoothAudioInput
     $meter = @{ devices = @(); probe = $null; setting = $false; pending = ''; testing = $false; result = $null }
     function Reset-Monitor([switch]$SelectionChanged) {
         Stop-InputProbe $meter.probe
@@ -928,19 +724,14 @@ function Show-AudioSetup {
         try {
             Set-BoothCheck $savedChoice checking 'Saving this audio input...'
             $savedChoice.Refresh()
-            $updated = $prefs.PSObject.Copy()
-            $updated | Add-Member -NotePropertyName audio_device -NotePropertyValue $device -Force
-            $updated | Add-Member -NotePropertyName audio_test -NotePropertyValue $meter.result -Force
-            Write-JsonFile $PrivateSettings $updated
-            $prefs | Add-Member -NotePropertyMembers @{ audio_device = $device; audio_test = $meter.result } -Force
+            Save-BoothAudioInput $device $meter.result
+            $prefs.audio_device = $device
+            $prefs.audio_test = $meter.result
             Set-BoothCheck $savedChoice passed 'Saved as the KU input.'
         } catch { Set-BoothCheck $savedChoice failed 'Could not save this input. Check the AV profile permissions and try again.' }
     })
-    $capture = [Threading.Mutex]::new($false, "$MutexName-Capture")
-    try { $ownsCapture = $capture.WaitOne(0) }
-    catch [Threading.AbandonedMutexException] { $ownsCapture = $true }
-    if (-not $ownsCapture) {
-        $capture.Dispose()
+    $capture = Enter-BoothCapture
+    if (-not $capture) {
         $timer.Dispose()
         $settings.Dispose()
         [void][Windows.Forms.MessageBox]::Show('Production capture already owns the audio input.')
@@ -954,8 +745,7 @@ function Show-AudioSetup {
         $timer.Dispose()
         try { Stop-InputProbe $meter.probe -Wait }
         finally {
-            $capture.ReleaseMutex()
-            $capture.Dispose()
+            Exit-BoothCapture $capture
             $settings.Dispose()
         }
     }
@@ -1130,19 +920,13 @@ function Show-PublicSites {
     } finally { $refresh.Dispose(); $tips.Dispose(); $window.Dispose(); $bold.Dispose() }
 }
 
-function Get-CloudflareTunnelsUrl {
-    $account = [string]$site.cloudflare_account_id
-    if ($account -match '\A[a-f0-9]{32}\z') { return "https://dash.cloudflare.com/$account/tunnels" }
-    return 'https://dash.cloudflare.com/?to=/:account/tunnels'
-}
-
 function Update-ConnectorTokenCheck($Tokens, $Acknowledge, $ShowToken, $Count, $Status, $Save) {
     $Tokens.Enabled = $ShowToken.Enabled = $Acknowledge.Checked
     if (-not $Acknowledge.Checked) { $ShowToken.Checked = $false }
     Set-BoothSecretMask $Tokens (-not $ShowToken.Checked)
     $token = $Tokens.Text.Trim()
     $Count.Text = "$($token.Length) characters"
-    $Save.Enabled = $Acknowledge.Checked -and $token -cmatch '\A[A-Za-z0-9_+/=-]{30,4096}\z'
+    $Save.Enabled = $Acknowledge.Checked -and (Test-BoothConnectorToken $token)
     if (-not $Acknowledge.Checked) { Set-BoothCheck $Status pending 'Confirm the Cloudflare accounts to enter a token.' }
     elseif (-not $token) { Set-BoothCheck $Status pending 'Paste the connector token, without the installation command.' }
     elseif (-not $Save.Enabled) { Set-BoothCheck $Status failed 'Check the token format. Paste only the complete connector token.' }
@@ -1187,42 +971,16 @@ function Show-ConnectorSetup {
         $token = $tokens.Text.Trim()
         Set-BoothCheck $status checking 'Waiting for Windows approval to save the connector token...'
         $dialog.Refresh()
-        $pipe = $null
-        $helper = $null
         try {
-            $key = [Guid]::NewGuid().ToString('N')
-            $security = [IO.Pipes.PipeSecurity]::new()
-            $security.SetAccessRuleProtection($true, $false)
-            $networkSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-2')
-            $security.AddAccessRule([IO.Pipes.PipeAccessRule]::new($networkSid, 'FullControl', 'Deny'))
-            $security.AddAccessRule([IO.Pipes.PipeAccessRule]::new($Sid, 'FullControl', 'Allow'))
-            $administrators = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
-            $security.AddAccessRule([IO.Pipes.PipeAccessRule]::new($administrators, 'Read', 'Allow'))
-            $pipe = [IO.Pipes.NamedPipeServerStream]::new("GpbbHarmoniEnroll-$key", 'Out', 1, 'Byte', 'Asynchronous', 4096, 4096, $security)
-            $installer = Join-Path $InstallRoot 'deploy/windows/installer/Install-Harmoni.ps1'
-            $current = Current-ProcessIdentity
-            $arguments = '-NoProfile -STA -ExecutionPolicy RemoteSigned -File "{0}" -Elevated -InstallAction Enroll -OperatorSid {1} -OperatorPid {2} -Started {3} -EnrollmentPipe {4}' -f
-                $installer, $Sid.Value, $PID, $current.started, $key
-            $waiting = $pipe.BeginWaitForConnection($null, $null)
-            $helper = Start-Process -FilePath $PowerShellPath -Verb RunAs -WindowStyle Hidden -ArgumentList $arguments -PassThru
-            [void]$helper.Handle
-            Set-BoothCheck $status checking 'Saving the connector token...'
-            $status.Refresh()
-            if (-not $waiting.AsyncWaitHandle.WaitOne(15000)) { throw 'Harmoni could not establish the authorized connection. The previous token still applies.' }
-            $pipe.EndWaitForConnection($waiting)
-            $writer = [IO.StreamWriter]::new($pipe, [Text.UTF8Encoding]::new($false), 1024, $true)
-            try { $writer.WriteLine($token) } finally { $writer.Dispose() }
-            $pipe.Dispose()
-            if (-not $helper.WaitForExit(20000) -or $helper.ExitCode -ne 0) { throw 'The connector token could not be saved.' }
+            Save-BoothConnectorToken $token {
+                Set-BoothCheck $status checking 'Saving the connector token...'
+                $status.Refresh()
+            }
             Set-BoothCheck $status passed 'Token saved. Check all three routes during the next host run.'
             $status.Refresh()
             [void][Windows.Forms.MessageBox]::Show('Saved. Validate the three routes during the next host run.')
             $dialog.Close()
         } catch { Set-BoothCheck $status failed 'Could not confirm the save. Approve the Windows prompt and retry.' }
-        finally {
-            if ($pipe) { $pipe.Dispose() }
-            if ($helper) { $helper.Dispose() }
-        }
     })
     try { [void]$dialog.ShowDialog($form) }
     finally { $dialog.Dispose() }

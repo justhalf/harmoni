@@ -57,6 +57,13 @@ At 200% Windows scaling, start with a **1024 × 560** client area and **Details*
 | End KU1. Try **Keep hosting**, then prepare for KU2. Test a KU1-only run separately. | **Wait for KU2** leaves the current window in front. Admin stays primary on the right. The red shutdown option on the left explains when to use it. Confirming **Skip KU2 and finish** goes straight to shutdown, yields one playable KU1 file and marks KU2 skipped for this run. A concurrent KU2 start and skip cannot both succeed. |
 | End KU2 and check **Shut down Harmoni...**. Simulate a failed export in a separate run. | Shutdown becomes primary on the left. Admin is secondary. Recovery appears for unresolved recordings. Require **Safe to shut down the PC**, two playable recordings, closed routes and restored Maintenance actions. |
 
+## Control Panel updates during a test service
+
+1. During a recorded test KU, keep Admin and Viewer open. Note the controller and server process IDs, session ID and versions. With a verified panel-only update ready, check that shutdown is recommended and **Install and restart panel** is enabled. Cancel Windows approval once and verify the previous panel still works. Retry and approve.
+2. Verify that one panel reopens at the correct KU step. Only the panel version should advance. Check that the same processes and session continue, both tabs receive new captions without refreshing, and another check does not offer the same update. Play back speech spanning the restart to check for gaps.
+3. Repeat with a website update already active. Verify the site versions stay in place. Then update both the websites and panel together. Check that open tabs stay connected and that the panel restart remains available after declining approval and reopening the panel.
+4. Try a release that also changes the controller. Installation must wait for shutdown. On a disposable booth, interrupt an update during replacement and check that repair restores a working installation and retains settings.
+
 ## Admin tab handover
 
 1. In one profile open Admin A, then B and C across two windows. Use the browser’s **Duplicate tab**, different Admin paths, the panel button, Maintenance and **See public links**. Repeat with parallel launches, recording actual admission order. Only the first tab can use Admin. Check that waiting tabs expose no login or dashboard controls and make no Admin API, token or socket requests.

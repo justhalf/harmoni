@@ -19,7 +19,7 @@ function Send-ControlRequest($Action, $Payload, $TimeoutMilliseconds) {
     return @{ retiring = $true }
 }
 
-function Test-Upgrade([string]$Held, [string]$Scenario, [bool]$Allowed, [string]$Expected) {
+function Test-Upgrade([string]$Held, [string]$Scenario, [bool]$Allowed, [string]$Expected, [switch]$PanelOnly) {
     # Use a separate thread because Windows mutexes allow recursive acquisition.
     $requests.Clear()
     $ready = [Threading.ManualResetEventSlim]::new()
@@ -35,13 +35,15 @@ function Test-Upgrade([string]$Held, [string]$Scenario, [bool]$Allowed, [string]
         }).AddArgument($Held).AddArgument($ready).AddArgument($release)
         $handle = $worker.BeginInvoke()
         if (-not $ready.Wait(3000)) { throw 'The fixture lock did not start.' }
-        try { $upgrade = Open-HarmoniUpgrade 'fixture' }
+        try { $upgrade = Open-HarmoniUpgrade 'fixture' -PanelOnly:$PanelOnly }
         catch { if ($Allowed) { throw } }
         if ([bool]$upgrade -ne $Allowed -or ($requests -join ',') -cne $Expected) {
             throw "Unexpected setup decision or pipe request for $Scenario."
         }
-        if ($upgrade -and (-not $upgrade.panel -or -not $upgrade.capture -or -not $upgrade.controller)) {
-            throw 'Setup proceeded without holding all update locks.'
+        $lockHost = -not $PanelOnly
+        if ($upgrade -and (-not $upgrade.panel -or [bool]$upgrade.capture -ne $lockHost -or
+            [bool]$upgrade.controller -ne $lockHost)) {
+            throw "Incorrect update locks for $Scenario."
         }
     } finally {
         Close-HarmoniUpgrade $upgrade
@@ -62,6 +64,9 @@ function Test-Upgrade([string]$Held, [string]$Scenario, [bool]$Allowed, [string]
 Test-Upgrade "$MutexName-Unrelated" 'new' $true ''
 Test-Upgrade "$MutexName-Panel" 'panel' $false ''
 Test-Upgrade "$MutexName-Capture" 'capture' $false ''
+Test-Upgrade "$MutexName-Panel" 'panel still open' $false '' -PanelOnly
+Test-Upgrade "$MutexName-Capture" 'panel during capture' $true '' -PanelOnly
+Test-Upgrade $MutexName 'panel during hosting' $true '' -PanelOnly
 foreach ($scenario in 'busy','lost','invalid','retire') {
     Test-Upgrade $MutexName $scenario ($scenario -eq 'retire') 'retire_if_idle'
 }
@@ -99,4 +104,4 @@ if (Test-IdleController) { throw 'An unresolved stop was treated as idle.' }
 $pendingCommand = $null
 $backendProcess = @{ HasExited = $false }
 if (Test-IdleController) { throw 'A live backend was treated as idle.' }
-Write-Output 'Windows controller update locks, reply loss and idle retirement passed.'
+Write-Output 'Panel updates during capture and hosting, controller locks, reply loss and idle retirement passed.'

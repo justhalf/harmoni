@@ -5,10 +5,8 @@ $path = (Resolve-Path (Join-Path $PSScriptRoot '../../deploy/windows/launcher/Co
 $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$errors)
 if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
-$functions = @(
-    'Get-CommandPayload', 'Invoke-Controller', 'Get-PanelAction', 'Start-NextRequest', 'Get-SiteVerdict',
-    'Get-ProgressText', 'Complete-PanelRequest', 'Resolve-PanelReceipt', 'Get-RouteTime', 'Get-RecordingResult', 'Get-PanelSetup', 'New-SupportReport'
-)
+. (Join-Path $PSScriptRoot '../../deploy/windows/launcher/PanelCommands.ps1')
+$functions = @('Get-SiteVerdict', 'Get-ProgressText', 'Get-RouteTime', 'Get-RecordingResult', 'Get-PanelSetup')
 foreach ($node in $ast.FindAll({
     param($item)
     $item -is [Management.Automation.Language.FunctionDefinitionAst] -and $item.Name -in $functions
@@ -20,6 +18,7 @@ function Start-PanelRequest($Request) {
     $ui.job = $Request
 }
 function Show-Status {}
+function Open-Admin { throw 'Unexpected Admin Dashboard launch in the panel test.' }
 
 foreach ($probe in @('status','routes')) {
     $sent.Clear()

@@ -1,5 +1,5 @@
-# Only the elevated, installed worker enters this module. A stopped booth
-# retains its protected repair source until every selected change has passed.
+# Only the elevated, installed worker enters this module. Retain the prior
+# protected repair source until every selected change has passed.
 function Merge-HarmoniSiteDefaults($Current, $Defaults) {
     foreach ($property in $Defaults.PSObject.Properties) {
         $saved = $Current.PSObject.Properties[$property.Name]
@@ -109,7 +109,7 @@ function Install-HarmoniChanges([string]$ProgramPath, [string]$DataPath, [string
     }
 }
 
-function Get-HarmoniProgramChanges($Staged, [string]$ProgramPath, [string]$Work, $Changed) {
+function Get-HarmoniProgramChanges($Staged, [string]$ProgramPath, [string]$Work, $Changed, [switch]$PanelOnly) {
     $inventory = Read-JsonFile (Join-Path $ProgramPath 'harmoni-install.json')
     if ($inventory.install_location -ine $ProgramPath -or -not $inventory.files.Count) {
         throw 'Repair Harmoni to restore its installation record before updating.'
@@ -124,6 +124,7 @@ function Get-HarmoniProgramChanges($Staged, [string]$ProgramPath, [string]$Work,
         $name = $file.path
         if ($name -cin $skip -or $name -ceq 'release.json') { continue }
         $current[$name] = $true
+        if ($PanelOnly -and -not (Test-HarmoniPanelFile $name)) { continue }
         $part = Get-HarmoniFilePart $name
         if ($part -notin 'web','metadata' -and $part -notin $Changed) { continue }
         $target = [IO.Path]::Combine($ProgramPath,$name)
@@ -144,6 +145,7 @@ function Get-HarmoniProgramChanges($Staged, [string]$ProgramPath, [string]$Work,
     foreach ($name in $before.Keys) {
         if ($name -in $skip -or $name -eq 'release.json' -or $current[$name] -or -not $owned[$name]) { continue }
         $part = Get-HarmoniFilePart $name
+        if ($PanelOnly -and $part -ne 'panel') { throw "Panel update would remove $name." }
         if ($part -notin $Changed -and $part -ne 'web') { throw "Missing unchanged component file $name." }
         $target = [IO.Path]::Combine($ProgramPath,$name)
         if ([IO.File]::Exists($target)) {
@@ -192,11 +194,29 @@ function Remove-HarmoniWorkFolder([string]$DataPath, [string]$Id) {
     }
 }
 
-function Invoke-HarmoniComponentUpgrade([string]$ProgramPath, [string]$DataPath, [string]$Batch, [string]$ExpectedHash) {
+function Save-HarmoniPanelRepair($Staged, [string]$Cache, [string]$Zip) {
+    # Work on a copy. Do not unpack/recompress the server and its runtime
+    # during a recording, or write anything to the active repair archive.
+    [IO.File]::Copy($Cache, $Zip)
+    $archive = [IO.Compression.ZipFile]::Open($Zip, 'Update')
+    try {
+        foreach ($entry in @($archive.Entries)) {
+            $name = $entry.FullName.Replace('\','/')
+            if ($name -cin 'release.json','checksums.json' -or (Test-HarmoniPanelFile $name)) { $entry.Delete() }
+        }
+        foreach ($name in @($Staged.files.path) + 'checksums.json') {
+            if ($name -cin 'release.json','checksums.json' -or (Test-HarmoniPanelFile $name)) {
+                [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, (Join-Path $Staged.package $name), $name)
+            }
+        }
+    } finally { $archive.Dispose() }
+}
+
+function Invoke-HarmoniComponentUpgrade([string]$ProgramPath, [string]$DataPath, [string]$Batch, [string]$ExpectedHash, [switch]$PanelOnly) {
     $ErrorActionPreference = 'Stop'
     Assert-ProgramAccess ([IO.DirectoryInfo]::new($DataPath))
     foreach ($service in 'GpbbHarmoniConnector','GpbbHarmoniNginx') {
-        if (-not (Get-ExistingService $service)) { throw 'A Harmoni service is missing. Repair the installation first.' }
+        if (-not (Get-ExistingService $service -AllowRunning:$PanelOnly)) { throw 'A Harmoni service is missing. Repair the installation first.' }
     }
     $base = Read-JsonFile (Join-Path $ProgramPath 'release.json')
     $root = Get-WebUpdateRoot $base $DataPath
@@ -206,6 +226,10 @@ function Invoke-HarmoniComponentUpgrade([string]$ProgramPath, [string]$DataPath,
     $plan = Request-HarmoniUpdate $active.version $base.host_hash $base
     if ($plan.kind -ne 'parts' -or $plan.hash -cne $ExpectedHash) {
         throw 'The release or installation changed. Open Updates and check again.'
+    }
+    $plan.active_web_hash = $active.web_hash
+    if ($PanelOnly -and ($plan.changed.Count -ne 1 -or $plan.changed[0] -cne 'panel')) {
+        throw 'This release also changes the host. Stop Harmoni before installing.'
     }
     $repair = Read-JsonFile (Join-Path $DataPath 'repair-source.json')
     if (-not $repair.archive_sha256) { throw 'The local repair package is missing. Run the full Windows installer.' }
@@ -220,38 +244,41 @@ function Invoke-HarmoniComponentUpgrade([string]$ProgramPath, [string]$DataPath,
     try {
         Set-SetupStep 'Checking downloads and recovering unchanged components from this PC...'
         $downloads = Join-Path $DataPath "operator/Updates/$Batch"
-        $staged = New-HarmoniComponentStage $plan $downloads $cache $work $base
-        Set-SetupStep 'Preparing the website configuration and checking the saved booth settings...'
-        $entries = @(Get-HarmoniProgramChanges $staged $ProgramPath $work $plan.changed)
-        $settings = Join-Path $DataPath 'site-profile.json'
-        $site = Read-JsonFile $settings
-        if (-not $site) { throw 'The saved booth profile is missing. Repair Harmoni first.' }
-        if ($plan.changed -contains 'config') {
-            $original = $site | ConvertTo-Json -Depth 12 -Compress
-            $defaults = Read-JsonFile (Join-Path $staged.package 'deploy/windows/site-profile.example.json')
-            Merge-HarmoniSiteDefaults $site $defaults
-            if (($site | ConvertTo-Json -Depth 12 -Compress) -cne $original) {
-                $settings = Join-Path $work 'site-profile.json'
-                Write-JsonFile $settings $site
-                $entries += @{ machine = $true; path = 'site-profile.json'; source = $settings }
+        $staged = New-HarmoniComponentStage $plan $downloads $cache $work $base -PanelOnly:$PanelOnly
+        $entries = @(Get-HarmoniProgramChanges $staged $ProgramPath $work $plan.changed -PanelOnly:$PanelOnly)
+        if (-not $PanelOnly) {
+            Set-SetupStep 'Preparing the website configuration and checking the saved booth settings...'
+            $settings = Join-Path $DataPath 'site-profile.json'
+            $site = Read-JsonFile $settings
+            if (-not $site) { throw 'The saved booth profile is missing. Repair Harmoni first.' }
+            if ($plan.changed -contains 'config') {
+                $original = $site | ConvertTo-Json -Depth 12 -Compress
+                $defaults = Read-JsonFile (Join-Path $staged.package 'deploy/windows/site-profile.example.json')
+                Merge-HarmoniSiteDefaults $site $defaults
+                if (($site | ConvertTo-Json -Depth 12 -Compress) -cne $original) {
+                    $settings = Join-Path $work 'site-profile.json'
+                    Write-JsonFile $settings $site
+                    $entries += @{ machine = $true; path = 'site-profile.json'; source = $settings }
+                }
             }
+            if ($site.nginx_service -cne 'GpbbHarmoniNginx' -or $site.connector_service -cne 'GpbbHarmoniConnector') {
+                throw 'The saved profile does not match the dedicated Harmoni services.'
+            }
+            # Each host has its own website overlay. The old slot cannot override
+            # the new bundled sites even if a booth skipped a series of releases.
+            $web = Initialize-WebFolder $staged.release
+            $runtime = Join-Path $DataPath 'nginx'
+            Assert-ProgramAccess ([IO.DirectoryInfo]::new($runtime))
+            $candidate = Join-Path $work 'nginx.conf'
+            & (Join-Path $staged.package 'deploy/windows/nginx/Render-Config.ps1') -InstallRoot $ProgramPath -RuntimeRoot $runtime -SiteProfile $settings -WebRoot $web -OutputFile $candidate
+            $entries += @{ machine = $true; path = 'nginx/nginx.conf'; source = $candidate }
         }
-        if ($site.nginx_service -cne 'GpbbHarmoniNginx' -or $site.connector_service -cne 'GpbbHarmoniConnector') {
-            throw 'The saved profile does not match the dedicated Harmoni services.'
-        }
-        # Each host has its own website overlay. The old slot cannot override
-        # the new bundled sites even if a booth skipped a series of releases.
-        $web = Initialize-WebFolder $staged.release
-        $runtime = Join-Path $DataPath 'nginx'
-        Assert-ProgramAccess ([IO.DirectoryInfo]::new($runtime))
-        $candidate = Join-Path $work 'nginx.conf'
-        & (Join-Path $staged.package 'deploy/windows/nginx/Render-Config.ps1') -InstallRoot $ProgramPath -RuntimeRoot $runtime -SiteProfile $settings -WebRoot $web -OutputFile $candidate
-        $entries += @{ machine = $true; path = 'nginx/nginx.conf'; source = $candidate }
         $entries += @{ path = 'release.json'; source = (Join-Path $staged.package 'release.json') }
 
         Set-SetupStep 'Preparing the updated offline repair package...'
         $zip = Join-Path $work 'repair.zip'
-        [IO.Compression.ZipFile]::CreateFromDirectory($staged.package, $zip, 'Fastest', $false)
+        if ($PanelOnly) { Save-HarmoniPanelRepair $staged $cache $zip }
+        else { [IO.Compression.ZipFile]::CreateFromDirectory($staged.package, $zip, 'Fastest', $false) }
         $hash = (Get-FileHash -LiteralPath $zip).Hash
         $nextCache = Get-RepairArchivePath $hash
         if ([IO.File]::Exists($nextCache)) {
@@ -261,17 +288,36 @@ function Invoke-HarmoniComponentUpgrade([string]$ProgramPath, [string]$DataPath,
         Write-JsonFile $pointer @{ archive_sha256 = $hash }
         $entries += @{ machine = $true; path = 'repair-source.json'; source = $pointer }
 
-        Assert-Stopped
-        $names = @($plan.changed | ForEach-Object { Get-UpdatePartLabel $_ })
-        Set-SetupStep "Updating $($names -join ', ') and websites..."
-        Install-HarmoniChanges $ProgramPath $DataPath $id $entries {
-            # Exercise the actual installed interpreter and libraries together
-            # with the changed files before committing the new repair source.
-            Test-HarmoniRuntimeUpdate $ProgramPath $work $plan.changed
-            Set-SetupStep 'Checking the installed nginx configuration...'
-            $prefix = Join-Path $ProgramPath 'nginx'
-            Invoke-Checked (Join-Path $prefix 'nginx.exe') @('-p', "$prefix/", '-c', (Join-Path $runtime 'nginx.conf'), '-e', (Join-Path $work 'check.log'), '-t', '-q')
+        if ($PanelOnly) {
+            Set-SetupStep 'Updating the Control Panel...'
+            foreach ($entry in $entries) {
+                if ($entry.machine -and $entry.path -ceq 'repair-source.json') { continue }
+                if (-not $entry.machine -and ($entry.path -cin 'harmoni-install.json','release.json' -or
+                    (Test-HarmoniPanelFile $entry.path))) { continue }
+                throw 'The panel update attempted to change the host.'
+            }
+            Install-HarmoniChanges $ProgramPath $DataPath $id $entries {
+                foreach ($file in $staged.files) {
+                    if ($file.path -cne 'release.json' -and -not (Test-HarmoniPanelFile $file.path)) { continue }
+                    $target = Join-Path $ProgramPath $file.path
+                    if ((Get-FileHash -LiteralPath $target).Hash -ine $file.sha256) {
+                        throw "The installed panel file $($file.path) failed verification."
+                    }
+                }
+            }
+        } else {
             Assert-Stopped
+            $names = @($plan.changed | ForEach-Object { Get-UpdatePartLabel $_ })
+            Set-SetupStep "Updating $($names -join ', ') and websites..."
+            Install-HarmoniChanges $ProgramPath $DataPath $id $entries {
+                # Exercise the actual installed interpreter and libraries together
+                # with the changed files before committing the new repair source.
+                Test-HarmoniRuntimeUpdate $ProgramPath $work $plan.changed
+                Set-SetupStep 'Checking the installed nginx configuration...'
+                $prefix = Join-Path $ProgramPath 'nginx'
+                Invoke-Checked (Join-Path $prefix 'nginx.exe') @('-p', "$prefix/", '-c', (Join-Path $runtime 'nginx.conf'), '-e', (Join-Path $work 'check.log'), '-t', '-q')
+                Assert-Stopped
+            }
         }
         if ($cache -ine $nextCache) {
             try { [IO.File]::Delete($cache) } catch { } # The verified pointer is already committed.

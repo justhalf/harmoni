@@ -5,6 +5,14 @@ $path = (Resolve-Path (Join-Path $PSScriptRoot '../../deploy/windows/installer/I
 $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$errors)
 if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
+$guard = $ast.EndBlock.Statements | Where-Object { $_.Extent.Text.StartsWith('if ($PanelOnly -and') }
+$validate = [scriptblock]::Create($ast.ParamBlock.Extent.Text + [Environment]::NewLine + $guard.Extent.Text)
+foreach ($action in 'Install','Repair','Uninstall','Enroll','Update') {
+    $accepted = $true
+    try { & $validate -InstallAction $action -PanelOnly }
+    catch { $accepted = $false }
+    if ($accepted -ne ($action -eq 'Update')) { throw "Invalid panel-only setup action policy for $action." }
+}
 $functions = @('Get-ExistingService', 'Assert-Stopped', 'Install-Service', 'Resolve-ProgramFolder',
     'Save-ProgramInventory', 'Remove-ProgramFiles', 'Assert-ProgramAccess',
     'Initialize-ProgramFolder', 'Assert-ProgramTree', 'Test-ProgramInstallation', 'Get-RepairArchivePath', 'Get-RepairFileHashes')
@@ -115,6 +123,10 @@ try {
     foreach ($conflict in @('running', 'foreign')) {
         $registry[$nginx].State = if ($conflict -eq 'running') { 'Running' } else { 'Stopped' }
         if ($conflict -eq 'foreign') { $registry[$nginx].PathName = Join-Path $root 'other.exe' }
+        $accepted = $true
+        try { [void](Get-ExistingService $nginx -AllowRunning) }
+        catch { $accepted = $false }
+        if ($accepted -ne ($conflict -eq 'running')) { throw "Wrong panel update service check for $conflict." }
         foreach ($check in @({ Assert-Stopped }, { Install-Service $nginx 'other.exe' 'other' })) {
             $rejected = $false
             try { & $check } catch { $rejected = $_.Exception.Message -like "*$nginx*" }

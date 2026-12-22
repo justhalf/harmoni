@@ -98,14 +98,21 @@ try {
         throw 'A failed write check replaced the last good folder.'
     }
 
-    # Saving access must preserve the mixer and recording selections.
-    $prefs | Add-Member -NotePropertyMembers @{
-        audio_device = @{ name = 'Mixer' }
-        audio_test = @{ state = 'Listening' }
+    # Only data needed by the dialogs crosses the view boundary.
+    Save-BoothAudioInput @{ name = 'Mixer' } @{ state = 'Listening' }
+    $inputChoice = Get-BoothAudioInput
+    if ($inputChoice.audio_device.name -ne 'Mixer' -or $inputChoice.audio_test.state -ne 'Listening' -or
+        $inputChoice.Count -ne 2 -or (Get-BoothRecordingFolder).path -ne $first) {
+        throw 'Saving the mixer changed the recording folder or returned unrelated settings.'
     }
-    Write-JsonFile $PrivateSettings $prefs
     Save-BoothAccess 'fixture-admin' 'fixture-key' '2026-12-11T12:00:00Z'
     $access = Read-JsonFile $PrivateSettings
+    $editor = Get-BoothAccess
+    $fields = $editor | ConvertTo-Json -Depth 4
+    if (-not $editor.hasPassword -or $editor.key -cne 'fixture-key' -or -not $editor.verifiedAt -or
+        $fields.Contains('fixture-admin') -or $fields.Contains($access.admin_password)) {
+        throw 'The settings view must only receive an indication of whether an Admin password is saved.'
+    }
     if (((Get-BoothSetup).rows.check -join ',') -ne 'passed,pending,passed,passed,passed,pending') {
         throw 'Saved folder, audio and key checks should be distinct from the remaining checks.'
     }

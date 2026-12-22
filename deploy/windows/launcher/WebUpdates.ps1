@@ -124,7 +124,24 @@ function Install-WebUpdate($Update, [string]$File, $HostRelease, [string]$WebRoo
     $guard = [IO.File]::Open((Join-Path $WebRoot 'update.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
     try {
         $current = Get-ActiveWebRelease $HostRelease $WebRoot
-        if (-not (Test-NewerRelease $current.version $Update.version)) { throw 'The website version changed. Check again.' }
+        if (-not (Test-NewerRelease $current.version $Update.version) -or
+            ($HostRelease.panel_version -and -not (Test-NewerRelease $HostRelease.panel_version $Update.version))) {
+            throw 'The website version changed. Check again.'
+        }
+        # Compare future panel releases with what is actually being served,
+        # even when a previous website update superseded the bundled pages.
+        $webFiles = foreach ($name in $package.files.Keys) {
+            $role, $relative = $name.Split('/', 2)
+            if ($role -eq 'viewer') { $role = 'client' }
+            $stream = [IO.MemoryStream]::new($package.files[$name], $false)
+            try { @{ path = "$role/dist/$relative"; sha256 = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash } }
+            finally { $stream.Dispose() }
+        }
+        $active = @{ version = $Update.version; revision = $package.revision; host_hash = $HostRelease.host_hash
+            web_hash = Get-HarmoniWebHash $webFiles }
+        if ($Update.web_hash -and ($active.web_hash -cne $Update.web_hash -or $active.revision -cne $Update.revision)) {
+            throw 'The websites do not match the selected Control Panel release.'
+        }
         $a = Join-Path $WebRoot 'a.json'
         $b = Join-Path $WebRoot 'b.json'
         $slot = if ([IO.File]::Exists($b) -or -not [IO.File]::Exists($a)) { 'a' } else { 'b' }
@@ -141,7 +158,6 @@ function Install-WebUpdate($Update, [string]$File, $HostRelease, [string]$WebRoo
             } else { Write-WebFile $WebRoot "$slot/$name" $bytes }
         }
         if ($Progress.cancelled) { throw 'Update cancelled.' }
-        $active = @{ version = $Update.version; revision = $package.revision; host_hash = $HostRelease.host_hash }
         $marker = [Text.Encoding]::UTF8.GetBytes(($active | ConvertTo-Json -Compress))
         # A single atomic marker operation switches all three entry points.
         # When B is serving, A is fully prepared before B is unselected.
