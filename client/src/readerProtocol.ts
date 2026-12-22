@@ -9,6 +9,7 @@ export interface Service {
     state: 'prepared' | 'live' | 'ending' | 'ended' | 'interrupted';
     edition_id: string | null;
     email_delivery?: 'disabled' | 'pending' | 'ready';
+    archive_editions?: boolean;
 }
 
 export interface Resolution {
@@ -75,7 +76,7 @@ export class ReaderRequestError extends Error {
 }
 
 export async function readerRequest<T>(path: string, init?: RequestInit): Promise<T> {
-    const response = await fetch(path, { credentials: 'same-origin', cache: 'no-store', ...init });
+    const response = await fetch(path, { credentials: 'same-origin', cache: 'no-store', redirect: 'error', ...init });
     if (!response.ok) throw new ReaderRequestError(response.status, response.headers.get('Retry-After'));
     return response.json() as Promise<T>;
 }

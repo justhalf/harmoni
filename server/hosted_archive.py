@@ -476,6 +476,8 @@ class ArchiveTransfer:
 
     def booth_handoff(self, service_id: str) -> dict[str, str]:
         """Only describe a queued item as pending if this booth can upload it."""
+        if not self.services.legacy_outbox:
+            return {"text": "unavailable", "eligibility": "unavailable", "audio": "unavailable"}
         configured = archive_upload_configured()
         states = {"acknowledged": "received", "not_queued": "unavailable",
                   "pending": "pending" if configured else "unavailable"}

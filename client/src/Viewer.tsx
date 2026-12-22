@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { UIEvent } from 'react';
-import LegacyViewer from './App';
 import type { FontSize } from './components/DisplaySettings';
 import { focusRing, HarmoniBrand, Icon, UpdateNotice } from './components/HarmoniUi';
 import { FlagComposer, FlagReceipt, PassageDetails, PassageText, ReaderPanel, ReaderServices, ReaderSettings, primaryButton, secondaryButton } from './components/ReaderPanels';
@@ -51,7 +50,7 @@ const screenText = {
     starting: ['Starting', 'Captions are starting', 'Stay on this page while the translation service connects.'],
     live: ['Live', 'Waiting for the speaker', 'English captions appear as the service is spoken.'],
     reconnecting: ['Reconnecting', 'Reconnecting captions', 'Harmoni will check the connection again automatically.'],
-    ended: ['Service ended', 'The service has ended', 'The transcript remains available for this service.'],
+    ended: ['Service ended', 'The service has ended', 'This service is no longer live.'],
     pending: ['Pending', 'Transcript is unavailable', 'Harmoni has not confirmed that this service’s transcript is available yet.'],
     auth: ['Join', 'Join the service', 'Enter the audience passphrase to view eligible services.'],
 } as const;
@@ -107,7 +106,7 @@ function ViewerSwitch({ label, checked, disabled, reason, onClick }: {
 
 const dockIconClass = `grid size-11 place-items-center rounded-lg border border-[var(--harmoni-boundary)] aria-expanded:border-[var(--harmoni-boundary)] aria-expanded:ring-1 aria-expanded:ring-[var(--harmoni-boundary)] aria-expanded:bg-[var(--harmoni-primary)] aria-expanded:text-[var(--harmoni-on-primary)] ${focusRing}`;
 
-function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
+export default function Viewer() {
     const [resolution, setResolution] = useState<Resolution | null>(null);
     const [offline, setOffline] = useState(false);
     const [error, setError] = useState('');
@@ -149,6 +148,7 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
 
     const updateResolution = useCallback((value: Resolution) => {
         if (value.service && value.service.service_id !== pin.current) {
+            if (pin.current) saveTabValue(readerCacheKey(pin.current), null);
             pin.current = value.service.service_id;
             rememberService(pin.current);
         }
@@ -213,13 +213,11 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
                 }
             };
             if (failure instanceof ReaderRequestError) {
-                if ([404, 405].includes(failure.status) && !pin.current && !resolutionRef.current) {
-                    onLegacy();
-                } else if (failure.status === 401) {
+                if (failure.status === 401) {
                     if (pin.current) saveTabValue(readerCacheKey(pin.current), null);
                     updateResolution({ phase: 'auth', service: null, services: [], current_service: null });
                     setError('Invalid passphrase. Ask the church team for the current passphrase.');
-                } else if ([403, 404].includes(failure.status)) {
+                } else if ([403, 404, 405].includes(failure.status)) {
                     if (pin.current) saveTabValue(readerCacheKey(pin.current), null);
                     if (!explicit || !resolutionRef.current) {
                         updateResolution({ phase: 'pending', service: null, services: [], current_service: null });
@@ -242,7 +240,7 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
                 if (explicit) setBusy(false);
             }
         }
-    }, [onLegacy, updateResolution]);
+    }, [updateResolution]);
 
     useEffect(() => {
         const refresh = () => {
@@ -704,10 +702,4 @@ function ScopedViewer({ onLegacy }: { onLegacy: () => void }) {
             </footer>
         </main>
     );
-}
-
-export default function Viewer() {
-    const [legacy, setLegacy] = useState(false);
-    const useLegacy = useCallback(() => setLegacy(true), []);
-    return legacy ? <LegacyViewer /> : <ScopedViewer onLegacy={useLegacy} />;
 }

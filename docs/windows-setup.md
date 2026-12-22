@@ -1,5 +1,7 @@
 # Windows setup
 
+Already using the booth and tunnel? Follow [Update the booth first](booth-archive.md). Leave the optional online archive off.
+
 Sign in to the Windows account the AV team will use. Have the GPBB Cloudflare connector token, Soniox project key and mixer ready. The installer includes nginx and cloudflared.
 
 ## Install Harmoni

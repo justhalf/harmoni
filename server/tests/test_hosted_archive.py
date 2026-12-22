@@ -187,7 +187,8 @@ def test_ku1_and_ku2_eligibility_and_private_audio(setup):
         transfer(sender, client, key)
         assert sender.status(ku1)["transcript"]["state"] == "acknowledged"
         assert sender.status(ku1)["audio"]["state"] == "acknowledged"
-        assert client.post("/api/viewer/resolve", json={}).json()["service"]["service_id"] == ku1
+        selected = client.post("/api/viewer/resolve", json={}).json()["service"]
+        assert selected["service_id"] == ku1 and selected["archive_editions"] is True
         assert client.get(f"/api/viewer/services/{ku2}/snapshot").status_code == 404
         retry = client.post(f'/api/viewer/services/{ku1}/passages/{passage["passage_id"]}/flags',
                             json={"observed_revision": 1, "action_id": "same-action", "language": "both"})

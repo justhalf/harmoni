@@ -479,7 +479,7 @@ class HostedStore:
             return "ready" if configured else "disabled"
 
         # The booth can prove eligibility handoff, not mail-worker health.
-        if not archive_upload_configured():
+        if not self.services.legacy_outbox or not archive_upload_configured():
             return "disabled"
         if connection.execute(
             "SELECT 1 FROM transfer_outbox WHERE service_id=? AND acknowledged_at IS NULL LIMIT 1",

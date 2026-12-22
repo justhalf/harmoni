@@ -1,0 +1,198 @@
+"""Exercise controller commands, local booth data and the production D1 SQL together."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from typing import Any
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+import httpx
+import pytest
+
+import archive_sync
+from archive_cli import execute
+from archive_sync import ArchiveSync, LiveArchive, check_live_run, writer
+from service_store import ServiceStore
+from tests.test_archive_d1 import PROFILE, install_d1
+from tests.test_archive_journal import end, start
+
+
+@pytest.fixture
+def booth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ServiceStore:
+    def offline(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("Unexpected external request")
+    monkeypatch.setattr(httpx, "get", offline)
+    monkeypatch.setattr(httpx, "post", offline)
+    store = ServiceStore(tmp_path / "harmoni.sqlite3", invitation_keys={"x": b"x" * 32}, invitation_key_id="x")
+    store.legacy_outbox = False
+    store.booth_passphrase("Sample phrase")
+    store.journal = ArchiveSync(tmp_path, PROFILE).journal
+    return store
+
+
+def request(folder: Path) -> dict[str, str]:
+    status = execute("status", PROFILE, folder)
+    return {**PROFILE, "command_id": uuid4().hex, "target": status["target"]}
+
+
+def test_stopped_partial_and_persistent_confirmation(booth: ServiceStore, tmp_path: Path,
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    assert execute("status", PROFILE, tmp_path)["state"] == "empty"
+    first = start(booth, "KU1")
+    booth.append_passage(first, "sensitive original", "translation")
+    end(booth, first)
+    second = start(booth, "KU2")
+    end(booth, second, close=True)
+    db = install_d1(monkeypatch)
+    post = httpx.post
+
+    def outage(url: str, **kwargs: Any) -> httpx.Response:
+        if db.execute("SELECT 1 FROM booth_receipts WHERE sid=?", (first,)).fetchone():
+            raise httpx.ConnectTimeout("offline")
+        return post(url, **kwargs)
+
+    # Let the KU1 insert be verified before losing access on the KU2 lookup.
+    def partial(url: str, **kwargs: Any) -> httpx.Response:
+        if "FROM booth_receipts r" in kwargs["json"]["sql"] and db.execute(
+                "SELECT 1 FROM booth_receipts WHERE op=?", (kwargs["json"]["params"][0],)).fetchone():
+            return post(url, **kwargs)
+        return outage(url, **kwargs)
+
+    monkeypatch.setattr(httpx, "post", partial)
+    failed = execute("sync", request(tmp_path), tmp_path)
+    assert failed["state"] == "partial" and failed["confirmed"] == 1 and failed["total"] == 2
+    assert failed["can_sync"] and failed["last_synced"]
+    monkeypatch.setattr(httpx, "post", post)
+    result = execute("sync", request(tmp_path), tmp_path)
+    assert result["state"] == "synced" and result["scope"] == "KU1 and KU2"
+    assert not result["can_sync"] and result["last_synced"].endswith("+08:00")
+    assert db.execute("SELECT count(*) FROM booth_receipts").fetchone()[0] == 3
+    assert db.execute("SELECT stopped FROM booth_transfers").fetchone()[0] == 1
+    assert db.execute("SELECT mode FROM authority").fetchone()[0] == "ARCHIVE"
+    local = (tmp_path / "archive-status.json").read_text()
+    assert json.loads(local) == result
+    for private in ["Sample phrase", "sensitive original", PROFILE["token"], PROFILE["PHRASE_KEY"]]:
+        assert private not in local
+    proc = subprocess.run([sys.executable, "-m", "archive_cli", "status"], input=json.dumps(PROFILE),
+                          env={**os.environ, "HARMONI_DATA_DIR": str(tmp_path)}, text=True,
+                          capture_output=True, check=True, cwd=Path(__file__).parents[1], timeout=10)
+    assert json.loads(proc.stdout) == result and not proc.stderr
+
+
+def test_lost_day_reply_reconciles_without_writes(booth: ServiceStore, tmp_path: Path,
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    end(booth, start(booth, "KU1"), close=True)
+    db = install_d1(monkeypatch)
+    post = httpx.post
+
+    def lose_reply(url: str, **kwargs: Any) -> httpx.Response:
+        response = post(url, **kwargs)
+        if "INSERT INTO booth_transfers" in kwargs["json"]["sql"]:
+            raise httpx.ReadTimeout("lost reply")
+        return response
+
+    monkeypatch.setattr(httpx, "post", lose_reply)
+    status = execute("sync", request(tmp_path), tmp_path)
+    assert status["state"] == "unconfirmed" and status["can_sync"]
+    assert db.execute("SELECT count(*) FROM booth_transfers").fetchone()[0] == 1
+    writes = db.total_changes
+    params = request(tmp_path)
+    assert execute("sync", params, tmp_path)["state"] == "synced"
+    assert execute("sync", params, tmp_path)["state"] == "synced"
+    assert db.total_changes == writes
+
+
+def test_stale_target_yield_and_single_writer(booth: ServiceStore, tmp_path: Path) -> None:
+    sid = start(booth, "KU1")
+    old = request(tmp_path)
+    end(booth, sid, close=True)
+    assert execute("sync", old, tmp_path)["state"] == "pending"
+    params = request(tmp_path)
+    with writer(tmp_path) as acquired:
+        assert acquired and execute("status", PROFILE, tmp_path) == {"ok": False}
+        assert execute("sync", params, tmp_path)["state"] == "pending"
+    signal = tmp_path / f"archive-yield-{params['command_id']}"
+    signal.touch()
+    assert execute("sync", params, tmp_path)["state"] == "pending"
+    assert not signal.exists()
+
+
+def test_retry_delay_and_credential_recheck(booth: ServiceStore, tmp_path: Path,
+                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    end(booth, start(booth, "Special service"), close=True)
+    params = request(tmp_path)
+    before = int(time.time())
+    with monkeypatch.context() as busy:
+        busy.setattr(httpx, "post", lambda *a, **k: httpx.Response(429, headers={"Retry-After": "60"}))
+        status = execute("sync", params, tmp_path)
+    assert status["state"] == "pending" and status["retry_at"] >= before + 60
+    assert execute("sync", params, tmp_path) == status
+    with monkeypatch.context() as denied:
+        denied.setattr(time, "time", lambda: before + 120)
+        denied.setattr(httpx, "post", lambda *a, **k: httpx.Response(403))
+        assert execute("sync", params, tmp_path)["state"] == "attention"
+    db = install_d1(monkeypatch)
+    before_retry = db.total_changes
+    assert not execute("sync", params, tmp_path)["can_sync"] and db.total_changes == before_retry
+    params["checked_at"] = "2026-12-22T01:00:00Z"
+    assert execute("sync", params, tmp_path)["state"] == "synced"
+
+
+def test_public_probe_is_run_specific(monkeypatch: pytest.MonkeyPatch) -> None:
+    def get(url: str, **kwargs: Any) -> httpx.Response:
+        assert url == PROFILE["viewer_origin"] + "/health/probe" and kwargs["params"]["probe"]
+        assert kwargs["follow_redirects"] is False and kwargs["timeout"] <= 2
+        return httpx.Response(200, json={"status": "online", "run_id": "current", "protocol": 2})
+    monkeypatch.setattr(httpx, "get", get)
+    assert check_live_run(PROFILE["viewer_origin"], "current")
+    assert not check_live_run(PROFILE["viewer_origin"], "old")
+    assert not check_live_run("http://other", "current")
+
+
+def test_live_handoff(booth: ServiceStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = install_d1(monkeypatch)
+    monkeypatch.setattr(archive_sync, "check_live_run", lambda *_: True)
+    archive = LiveArchive(tmp_path, PROFILE, "current")
+    booth.journal = archive.journal
+    sid = start(booth, "KU1")
+    booth.append_passage(sid, "Indonesian", "English")
+    archive.marker.touch()
+    archive.start()
+    try:
+        deadline = time.monotonic() + 5
+        while archive.journal.status()["confirmed"] == 0 and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert db.execute("SELECT mode FROM authority").fetchone()[0] == "BOOTH"
+        assert archive.journal.status()["confirmed"] == 1
+        end(booth, sid, close=True)
+        archive.finish(5)
+    finally:
+        archive.stop()
+    assert archive.journal.status()["state"] == "synced"
+    assert db.execute("SELECT mode FROM authority").fetchone()[0] == "ARCHIVE"
+    assert db.execute("SELECT stopped FROM booth_transfers").fetchone()[0] == 0
+
+
+def test_only_anonymous_viewer_can_check_readiness(monkeypatch: pytest.MonkeyPatch) -> None:
+    import main
+    client = TestClient(main.app)
+    url = "/api/booth-ready"
+    monkeypatch.setattr(main.app.state, "archive", None, raising=False)
+    monkeypatch.setattr(main.app.state, "hosting_draining", False, raising=False)
+    assert client.get(url).status_code == 404
+    client.headers["x-harmoni-origin"] = "viewer"
+    monkeypatch.setattr(main.app.state, "viewer_ready", False, raising=False)
+    assert client.get(url).json() == {"status": "SYNCING"}
+    monkeypatch.setattr(main.app.state, "viewer_ready", True)
+    response = client.get(url)
+    assert response.json() == {"status": "SERVING"} and response.headers["cache-control"] == "no-store"
+    for name in ("cookie", "authorization"):
+        assert client.get(url, headers={name: "hidden"}).status_code == 400
+    assert client.get(url + "?user=1").status_code == 400
+    assert client.request("GET", url, content=b"x").status_code == 400
+    assert client.post(url).status_code == 405
+    monkeypatch.setattr(main.app.state, "hosting_draining", True)
+    assert client.get(url).json() == {"status": "OFFLINE"}

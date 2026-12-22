@@ -479,6 +479,17 @@ function Assert-Stopped {
     foreach ($name in $dedicated) { [void](Get-ExistingService $name) }
     $journal = Read-JsonFile $JournalPath
     if ($journal -and (Test-ProcessIdentity $journal.backend)) { throw 'Close the active Harmoni capture before continuing.' }
+    # A stopped sync can outlive its controller. It still uses the installed
+    # Python runtime, even when the capture and controller locks are free.
+    if ($InstallAction -eq 'Enroll') { return }
+    $syncRunning = $false
+    try {
+        $operation = Read-JsonFile (Join-Path $OperatorRoot 'archive-operation.json')
+        if ($operation.id -is [string] -and $operation.id -cmatch '\A[a-f0-9]{32}\z') {
+            $syncRunning = Test-ProcessIdentity $operation.identity
+        }
+    } catch { } # Unreadable optional history cannot establish a live process.
+    if ($syncRunning) { throw 'Wait for archive sync to finish before changing the installation.' }
 }
 function Assert-TunnelAvailability($Listeners = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()) {
     Set-SetupStep 'Checking local tunnel connections...'

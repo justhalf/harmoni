@@ -214,7 +214,7 @@ function Show-BoothSetup {
     }
 }
 
-function Show-BoothSettings([switch]$RecordingFolder, [switch]$Audience) {
+function Show-BoothSettings([switch]$RecordingFolder, [switch]$Audience, [switch]$Archive) {
     if ($ui.status.phase -notin @('stopped', 'complete')) {
         [void][Windows.Forms.MessageBox]::Show('Stop Harmoni before changing booth settings.')
         return
@@ -225,11 +225,17 @@ function Show-BoothSettings([switch]$RecordingFolder, [switch]$Audience) {
         return
     }
     try {
-        if ($RecordingFolder) { Show-RecordingFolderDialog }
+        if ($Archive) {
+            if (-not (Test-ArchiveRequest)) { Show-BoothArchiveDialog }
+        }
+        elseif ($RecordingFolder) { Show-RecordingFolderDialog }
         elseif ($Audience) { Show-AudiencePassphraseDialog }
         else { Show-BoothSettingsDialog }
     }
-    catch { [void][Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, 'Booth settings') }
+    catch {
+        $reason = if ($Archive) { 'Could not open the protected archive settings. Check the Windows account.' } else { $_.Exception.Message }
+        [void][Windows.Forms.MessageBox]::Show($form, $reason, 'Booth settings')
+    }
     finally { Exit-BoothCapture $capture }
 }
 
@@ -984,4 +990,155 @@ function Show-ConnectorSetup {
     })
     try { [void]$dialog.ShowDialog($form) }
     finally { $dialog.Dispose() }
+}
+
+function Format-ArchiveTime($Value) {
+    if (-not $Value) { return '' }
+    try {
+        $date = [DateTimeOffset]$Value
+        return $date.ToOffset([TimeSpan]::FromHours(8)).ToString('d MMM, h:mm tt', [cultureinfo]::InvariantCulture) + ' SGT'
+    } catch { return '' }
+}
+
+# Opening a saved profile is local. Only Check connection contacts D1, and
+# only Enable online archive promotes a checked draft to the active profile.
+function Show-BoothArchiveDialog {
+    $saved = Get-BoothArchiveSettings
+    $dialog = New-BoothDialog 'Set up online archive' 538
+    $viewer = Add-SetupControl $dialog 'TextBox' 'Viewer address' 12
+    $viewer.Text = "https://$($site.hosts.viewer.hostname)"
+    $viewer.ReadOnly = $true
+    $account = Add-SetupControl $dialog 'TextBox' 'Cloudflare account ID' 74
+    $database = Add-SetupControl $dialog 'TextBox' 'D1 database UUID' 136
+    $account.Text = $saved.account_id
+    $database.Text = $saved.database_id
+    $token = Add-SetupControl $dialog 'TextBox' 'Dedicated D1 token (leave blank to keep a saved token for this site)' 198
+    $token.UseSystemPasswordChar = $true
+    Set-BoothBounds $token 22 223 428 31
+    $show = Add-SetupControl $dialog 'CheckBox' 'Show token' 223
+    Set-BoothBounds $show 462 223 115 31
+    $show.Add_CheckedChanged({ Set-BoothSecretMask $token (-not $show.Checked) })
+    $dialog.Add_Deactivate({ $show.Checked = $false })
+    $import = Add-SetupButton $dialog 'Import keys...' 22 264 144
+    $keys = [Windows.Forms.Label]::new()
+    $keys.Font = $dialog.Typeface('Segoe UI', 9)
+    $keys.TextAlign = 'MiddleLeft'
+    $keys.UseMnemonic = $false
+    Set-BoothBounds $keys 174 264 403 37
+    $dialog.Controls.Add($keys)
+    $names = 'PHRASE_KEY, SNAPSHOT_KEY, RECEIPT_KEY'
+    $keys.Text = if ($saved.has_credentials) { "Saved keys - $names" } else { 'Choose the private harmoni.secrets.json file.' }
+    $check = Add-SetupButton $dialog 'Check connection' 22 313 190
+    $save = Add-SetupButton $dialog 'Save draft' 223 313 150
+    $save.Enabled = $false
+    $status = [Windows.Forms.Label]::new()
+    $status.AccessibleRole = 'StatusBar'
+    Set-BoothBounds $status 22 361 555 72
+    $dialog.Controls.Add($status)
+    $enable = Add-SetupButton $dialog 'Enable online archive' 22 442 216
+    $disable = Add-SetupButton $dialog 'Disable online archive' 249 442 216
+    $enable.Enabled = $saved.has_credentials -and $saved.checked_at -and ($saved.draft -or -not $saved.enabled)
+    $disable.Enabled = $saved.enabled
+    $cancel = Add-SetupButton $dialog 'Cancel' 476 442 101
+    $cancel.DialogResult = 'Cancel'
+    $dialog.CancelButton = $cancel
+    $checked = Format-ArchiveTime $saved.checked_at
+    if ($saved.checked_at -and -not $saved.has_credentials) {
+        Set-BoothCheck $status failed 'This Windows account cannot read the saved credentials. Enter the D1 token and import the keys again.'
+    } elseif ($saved.draft -or ($checked -and -not $saved.enabled)) {
+        $active = if ($saved.enabled) { ' The previous profile is active.' }
+        Set-BoothCheck $status pending "Checked $([char]0x00B7) Not enabled. Last checked $checked.$active"
+    } elseif ($saved.enabled) {
+        Set-BoothCheck $status passed "Enabled. Last checked $checked."
+    } else { Set-BoothCheck $status pending 'Off. Check the connection before saving a draft.' }
+
+    $timer = [Windows.Forms.Timer]::new()
+    $timer.Interval = 200
+    $edit = @{ probe = $null; path = '' }
+    $reset = {
+        $timer.Stop()
+        Stop-BoothArchiveCheck $edit.probe -Cancel
+        $edit.probe = $null
+        $save.Enabled = $enable.Enabled = $false
+        $check.Enabled = $true
+        $cancel.Text = 'Cancel'
+        $check.Text = 'Check connection'
+        if ($edit.path) { $keys.Text = 'File selected. Check the connection to verify all three keys.' }
+        Set-BoothCheck $status pending 'Check the connection before saving these changes.'
+    }
+    foreach ($field in $account,$database,$token) { $field.Add_TextChanged($reset) }
+    $import.Add_Click({
+        $picker = [Windows.Forms.OpenFileDialog]::new()
+        $picker.Filter = 'Harmoni archive keys|harmoni.secrets.json'
+        try {
+            if ($picker.ShowDialog($dialog) -ne 'OK') { return }
+            & $reset
+            $edit.path = $picker.FileName
+            $keys.Text = 'File selected. Check the connection to verify all three keys.'
+        } finally { $picker.Dispose() }
+    })
+    $timer.Add_Tick({
+        $reply = Receive-BoothArchiveCheck $edit.probe
+        if (-not $reply) { return }
+        $timer.Stop()
+        $check.Enabled = $true
+        $check.Text = 'Check again'
+        if ($reply.ok) {
+            $keys.Text = "Verified keys - $names"
+            $save.Enabled = $true
+            Set-BoothCheck $status passed 'D1 access and keys verified. Save the draft to keep these settings.'
+        } else { Set-BoothCheck $status failed $reply.error }
+    })
+    $check.Add_Click({
+        $show.Checked = $false
+        & $reset
+        try {
+            $edit.probe = Start-BoothArchiveCheck $account.Text $database.Text $token.Text.Trim() $edit.path
+            $check.Enabled = $false
+            Set-BoothCheck $status checking 'Checking D1 access, the database and shared keys...'
+            $timer.Start()
+        } catch {
+            $check.Text = 'Check again'
+            $reason = if ($_.Exception -is [Management.Automation.RuntimeException] -and
+                $_.Exception.Message -match '^(Enter |Choose |Import )') { $_.Exception.Message }
+                else { 'Could not check D1 access. Check the settings and try again.' }
+            Set-BoothCheck $status failed $reason
+        }
+    })
+    $save.Add_Click({
+        $show.Checked = $false
+        if (-not $save.Enabled) { return }
+        try {
+            Save-BoothArchiveDraft $edit.probe
+            $checked = Format-ArchiveTime $edit.probe.entry.checked_at
+            & $reset
+            $edit.path = ''
+            $token.Clear()
+            $keys.Text = "Saved keys - $names"
+            $cancel.Text = 'Close'
+            $enable.Enabled = $true
+            $active = if ($saved.enabled) { ' The previous profile is active.' }
+            Set-BoothCheck $status pending "Draft saved. Checked $([char]0x00B7) Not enabled. Last checked $checked.$active"
+        } catch { Set-BoothCheck $status failed 'Could not save the protected draft. Check your Windows account and retry.' }
+    })
+    $enable.Add_Click({
+        if (-not $enable.Enabled -or -not (Test-MaintenanceReady) -or (Test-ArchiveRequest)) { return }
+        $question = "Only continue after testing the Worker, Viewer, database and routes for this site. Enable the online archive for future services?"
+        if ([Windows.Forms.MessageBox]::Show($dialog, $question, 'Enable online archive', 'YesNo', 'Question', 'Button2') -ne 'Yes') { return }
+        try { Enable-BoothArchive; $dialog.Close() }
+        catch { Set-BoothCheck $status failed 'Could not enable this profile. Check the connection and save the draft again.' }
+    })
+    $disable.Add_Click({
+        if (-not $disable.Enabled -or -not (Test-MaintenanceReady) -or (Test-ArchiveRequest)) { return }
+        $question = 'Stop archive transfers from this booth? Local work will be kept. This does not remove online copies or turn off the Worker.'
+        if ([Windows.Forms.MessageBox]::Show($dialog, $question, 'Disable online archive', 'YesNo', 'Question', 'Button2') -ne 'Yes') { return }
+        try { Disable-BoothArchive; $dialog.Close() }
+        catch { Set-BoothCheck $status failed 'Could not disable the online archive. Check your Windows account and retry.' }
+    })
+    try { [void]$dialog.ShowDialog($form) }
+    finally {
+        $timer.Dispose()
+        Stop-BoothArchiveCheck $edit.probe -Cancel
+        $dialog.Dispose()
+    }
 }

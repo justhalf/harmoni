@@ -15,6 +15,7 @@ import unicodedata
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 
+from archive_journal import ArchiveJournal
 from audience_access import AudiencePassphraseUnreadable, default_passphrase, protect_passphrase, read_passphrase
 
 
@@ -192,6 +193,9 @@ def _found(row: sqlite3.Row | None, message: str = "Service access unavailable."
 
 class ServiceStore:
     archive_enabled = False
+    # The legacy Python archive also uses this store. Production disables its queue.
+    legacy_outbox = True
+    journal: ArchiveJournal | None = None
 
     def __init__(
         self, path: str | Path, *,
@@ -472,9 +476,15 @@ class ServiceStore:
             value["service"] = dict(self._service(db, service_id))
         event = {"type": kind, "cursor": cursor, "service_id": service_id, **value}
         db.execute("INSERT INTO events VALUES (?,?,?)", (service_id, cursor, _json(event)))
+        if self.journal is not None:
+            self.journal.event(db, event)
         return event
 
     def _outbox(self, db: sqlite3.Connection, service_id: str, kind: str, entity_id: str, version: int) -> None:
+        if self.journal is not None:
+            self.journal.review_changed(db, service_id, kind, entity_id)
+        if not self.legacy_outbox:
+            return
         db.execute(
             "INSERT OR IGNORE INTO transfer_outbox VALUES (?,?,?,?,?,?,NULL)",
             (str(uuid4()), service_id, kind, entity_id, version, _now()),
@@ -506,6 +516,8 @@ class ServiceStore:
             db.execute("UPDATE booth_runs SET day=? WHERE run_id=?", (service["day"], run_id))
             db.execute("UPDATE service_days SET closed_at=NULL,final_service_id=NULL WHERE day=?", (service["day"],))
             db.execute("UPDATE services SET state='live',started_at=? WHERE service_id=?", (_now(), service_id))
+            if self.journal is not None:
+                self.journal.enrol(db, service)
             event = self._event(db, service_id, "service.changed")
             return self._save_action(db, scope, "booth", action_id, {"start": payload}, {**event["service"], "sequence": sequence})
 
@@ -583,6 +595,8 @@ class ServiceStore:
                 db.execute(
                     "UPDATE service_days SET closed_at=?,final_service_id=? WHERE day=?", (_now(), final_id, run["day"]),
                 )
+                if self.journal is not None:
+                    self.journal.close_day(db, final_id, skip)
                 self._outbox(db, final_id, "closed_day", run["day"], sequence)
             receipt = {"run_id": run_id, "day": run["day"], "sequence": sequence,
                        "final_service_id": final_id, "closed": True, "skipped_ku2": skip}
@@ -861,6 +875,8 @@ class ServiceStore:
                 if current == phrase:
                     return
             db.execute("INSERT OR REPLACE INTO booth_audience_access VALUES (1, ?)", (protect_passphrase(phrase),))
+            if self.journal is not None:
+                self.journal.rotate(db, phrase)
             self._revoke_readers(db)
 
     def _revoke_readers(self, db: sqlite3.Connection) -> None:
@@ -1138,6 +1154,10 @@ class ServiceStore:
     def _verifier_outbox(
         self, db: sqlite3.Connection, service_id: str | None, kind: str, entity_id: str, version: int,
     ) -> None:
+        if self.journal is not None:
+            self.journal.verifier_changed(db, service_id, kind, version)
+        if not self.legacy_outbox:
+            return
         if service_id is None:
             # A global grant or revocation needs one new eligibility snapshot.
             # Before the first End the ordinary transfer will carry it.

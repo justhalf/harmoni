@@ -313,3 +313,127 @@ function Save-BoothConnectorToken([string]$Token, [scriptblock]$OnApproved) {
         if ($helper) { $helper.Dispose() }
     }
 }
+
+# The archive is independent of the tunnel and of the required setup steps.
+# Protect the entire checked profile with the AV user's Windows identity.
+function Get-BoothArchiveStore {
+    $saved = Read-JsonFile (Join-Path $OperatorRoot 'archive-profile.json')
+    if ($saved) { return $saved }
+    return [pscustomobject]@{ enabled = $false; active = $null; draft = $null }
+}
+
+function Get-BoothArchiveSettings {
+    $saved = Get-BoothArchiveStore
+    $entry = if ($saved.draft) { $saved.draft } else { $saved.active }
+    return @{
+        enabled = $saved.enabled -eq $true
+        draft = [bool]$saved.draft
+        account_id = if ($entry) { $entry.account_id } else { $site.cloudflare_account_id }
+        database_id = $entry.database_id
+        host_id = $entry.host_id
+        checked_at = $entry.checked_at
+        has_credentials = [bool](Read-BoothArchiveProfile $entry)
+    }
+}
+
+function Start-BoothArchiveCheck([string]$Account, [string]$Database, [string]$Token, [string]$JsonPath) {
+    $account = $Account.Trim().ToLowerInvariant()
+    $database = $Database.Trim().ToLowerInvariant()
+    if ($account -cnotmatch '\A[0-9a-f]{32}\z') { throw 'Enter the 32-character Cloudflare account ID.' }
+    if ($database -cnotmatch '\A[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\z') { throw 'Enter the D1 database UUID.' }
+    $saved = Get-BoothArchiveStore
+    $prior = if ($saved.draft) { $saved.draft } else { $saved.active }
+    $keys = if ($prior.account_id -ceq $account -and $prior.database_id -ceq $database) {
+        Read-BoothArchiveProfile $prior
+    }
+    if (-not $Token) { $Token = $keys.token }
+    if (-not $Token -or $Token.Length -gt 2048 -or $Token -match '\s') {
+        throw 'Enter the dedicated D1 token for this site.'
+    }
+    if ($JsonPath) {
+        try {
+            $file = Get-Item -LiteralPath $JsonPath -ErrorAction Stop
+            if ($file.PSIsContainer -or $file.Length -gt 16384) { throw 'Invalid key file.' }
+            $keys = Read-JsonFile $file.FullName
+            if (@($keys.PSObject.Properties).Count -ne 3) { throw 'Unexpected fields.' }
+        } catch { throw 'Choose the original three-key harmoni.secrets.json file.' }
+    }
+    $hostId = if ($prior.host_id) { $prior.host_id } else { [Guid]::NewGuid().ToString('N') }
+    $config = @{
+        account_id = $account; database_id = $database; token = $Token
+        viewer_origin = "https://$($site.hosts.viewer.hostname)"; host_id = $hostId
+    }
+    foreach ($name in 'PHRASE_KEY','SNAPSHOT_KEY','RECEIPT_KEY') {
+        if ($keys.PSObject.Properties.Name -cnotcontains $name -or $keys.$name -isnot [string] -or
+            $keys.$name -notmatch '\A[a-f0-9]{64}\z') {
+            throw 'Import all three 32-byte archive keys from harmoni.secrets.json.'
+        }
+        $config[$name] = $keys.$name.ToLowerInvariant()
+    }
+    $cipher = ConvertTo-SecureString ($config | ConvertTo-Json -Compress) -AsPlainText -Force | ConvertFrom-SecureString
+    $probe = Start-BoothArchiveHelper 'check' $config
+    $probe.entry = @{
+        account_id = $account; database_id = $database; host_id = $hostId
+        secret = $cipher; checked_at = $null
+    }
+    return $probe
+}
+
+function Stop-BoothArchiveCheck($Probe, [switch]$Cancel) {
+    if (-not $Probe) { return }
+    if ($Cancel) { $Probe.entry = $null }
+    if ($Probe.process) {
+        try {
+            if ($Cancel -and -not $Probe.process.HasExited) { $Probe.process.Kill() }
+        } catch [InvalidOperationException] { } catch [ComponentModel.Win32Exception] { }
+        finally { $Probe.process.Dispose(); $Probe.process = $null }
+    }
+    $Probe.result = $null
+}
+
+function Receive-BoothArchiveCheck($Probe) {
+    if (-not $Probe.result) { return }
+    if (-not $Probe.result.IsCompleted) {
+        if ($Probe.clock.ElapsedMilliseconds -lt 45000) { return }
+        Stop-BoothArchiveCheck $Probe -Cancel
+        return @{ ok = $false; error = 'D1 did not respond. Check the connection and try again.' }
+    }
+    try {
+        $answer = ConvertFrom-Json -InputObject $Probe.result.GetAwaiter().GetResult() -ErrorAction Stop
+        if ($answer.ok -is [bool] -and $answer.ok) {
+            $Probe.entry.checked_at = [DateTime]::UtcNow.ToString('o')
+            return @{ ok = $true }
+        }
+        if ($answer.error -is [string] -and $answer.error.Length -le 200 -and $answer.error) {
+            return @{ ok = $false; error = $answer.error }
+        }
+    } catch { }
+    finally { Stop-BoothArchiveCheck $Probe }
+    return @{ ok = $false; error = 'Could not verify D1 access. Check the settings and try again.' }
+}
+
+function Save-BoothArchiveDraft($Probe) {
+    if (-not $Probe.entry.checked_at) { throw 'Check the archive connection before saving the draft.' }
+    $saved = Get-BoothArchiveStore
+    $saved.draft = $Probe.entry
+    Write-JsonFile (Join-Path $OperatorRoot 'archive-profile.json') $saved
+}
+
+function Enable-BoothArchive {
+    $saved = Get-BoothArchiveStore
+    $entry = if ($saved.draft) { $saved.draft } else { $saved.active }
+    $config = Read-BoothArchiveProfile $entry
+    if (-not $config -or $config.viewer_origin -ine "https://$($site.hosts.viewer.hostname)") {
+        throw 'Check the archive credentials for this booth before enabling.'
+    }
+    $saved.active = $entry
+    $saved.draft = $null
+    $saved.enabled = $true
+    Write-JsonFile (Join-Path $OperatorRoot 'archive-profile.json') $saved
+}
+
+function Disable-BoothArchive {
+    $saved = Get-BoothArchiveStore
+    $saved.enabled = $false
+    Write-JsonFile (Join-Path $OperatorRoot 'archive-profile.json') $saved
+}

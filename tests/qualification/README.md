@@ -1,3 +1,30 @@
+# 09A booth update qualification
+
+Use [booth-cases.tsv](booth-cases.tsv) for a fresh run on the candidate. Keep all production credentials and profiles out of the rehearsal. The worksheet tracks evidence only. It does not run the installer or contact the booth.
+
+1. Repeat the [Control Panel and Admin checks](../../docs/service-desk-qualification.md) and applicable [A–H cases](cases.tsv), including A03, B01–B03, G01–G11, H04, H08 and H12. Keep these results separate from RC16.
+2. Run **R01–R08** with archive off and the Worker absent. Repeat with archive traffic blocked. Capture attempted requests in both booth and browsers, including failed calls. Require zero archive attempts. Retain GitHub, the normal tunnel and Soniox. Rehearse a supported upgrade, real mixer and recordings, phones on cellular data, KU1 only, both KUs, a custom service and restart.
+3. Run **T01–T12** with intercepted requests and synthetic data only. Fail the test if a request escapes the fixture. Vary D1 and Worker availability independently. Include every sync status in the panel display matrix, a panel restart, recording errors and local shutdown. Keep destructive recovery drills on disposable Windows hosts.
+
+From the candidate source root in PowerShell, use Python 3.12. Verify the installer against the trusted release record first. Use the matching build commit and replace the example installer path.
+
+```powershell
+$revision = git rev-parse HEAD
+$setup = '../candidate/GPBB-Harmoni-Setup-VERSION-win-x64.exe'
+New-Item -ItemType Directory -Path ../booth-evidence
+python tests/qualification/booth.py prepare ../booth-evidence/09A.tsv --revision $revision --setup $setup
+```
+
+In the private UTF-8 tab-separated worksheet, edit only the columns from `Result` through `EvidenceFile`. Supply actual observations, tester, date (YYYY-MM-DD), environment, redacted run and operation IDs, owner generation and cutoff. Use `n/a` for inapplicable metadata. Reference a nonempty, redacted screenshot or log by relative path inside the evidence directory. Never include tokens, passphrases or service content.
+
+Use `Pass`, `Fail`, `Blocked` or `Pending`. Blank results are pending. Each A row needs automated proof. Each H row needs separate human observations. Verify all 34 rows against the same build.
+
+```powershell
+python tests/qualification/booth.py check ../booth-evidence/09A.tsv --revision $revision --setup $setup
+```
+
+Exit 0 means all 20 cases have recorded passes. Exit 1 means outstanding results. Exit 2 means an invalid worksheet, build mismatch or file error. Review the evidence and the separate PR #3 checks before sign-off. Repeat T01–T12 separately during 09B before enabling the archive.
+
 # RC16 booth qualification
 
 For a current build, follow the [Control Panel and Admin checks](../../docs/service-desk-qualification.md) and use [cases.tsv](cases.tsv) for a fresh rehearsal. The worksheet includes the current manual startup and tab handover steps. The collector, probe and historical findings below are pinned to RC16. To reproduce that run, use the matching checkout and its original worksheet.

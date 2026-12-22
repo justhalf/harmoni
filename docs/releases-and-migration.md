@@ -7,12 +7,12 @@
 3. Rehearse cancellation before KU1, KU1-only, KU1/KU2, a custom service and a stale skip. Verify recordings and local Admin recovery. Open Viewer and Verifier on external phones. Have a second maintainer restore the stopped test booth without starting a second connector.
 4. Record the revision, Windows and browser versions, audio source and channels, Soniox region, nginx and tunnel profile, observed outcomes and outstanding defects in the private booth record.
 
-For hosted Verifier access, prepare the archive service first. Verify the access acknowledgement and check for duplicate names and the intended access scope in **Verifiers Dashboard**. Replace a pending invitation to give it a fresh 200-hour acceptance window. Check each device’s access and reapply any revocations after a restore.
+For this host update, [qualify with the archive off](booth-archive.md). Hosted Verifier access requires a separate, matched online rollout. Verify the access acknowledgement and check for duplicate names and the intended access scope in **Verifiers Dashboard**. Replace a pending invitation to give it a fresh 200-hour acceptance window. Check each device’s access and reapply any revocations after a restore.
 
 ## Repair and recovery
 
 - **Repair**. With Harmoni stopped, choose **Maintenance → Repair installation**. The cached package restores program files and shortcuts. If the cache is unavailable, run the same version’s verified installer with `-InstallAction Repair`. After either route, open the Control Panel and choose **Test locally** before hosting.
-- **Backup**. Before a host upgrade, stop hosting and keep the working installer, ProgramData site profile, protected operator preferences, recordings and manifests, transcript database, service-day transitions and transfer outbox. Restrict access to maintainers.
+- **Backup**. Before a host upgrade, stop hosting and keep the working installer, ProgramData site profile, protected operator preferences, recordings and manifests, transcript database, service-day transitions, transfer outbox, archive settings and sync receipts. Restrict access to maintainers.
 - **Rollback**. Stop hosting and run the previous release’s verified installer. Restore its matching backup. On a different Windows profile, set up the protected credentials again. Check recordings, site routes and access revocations before reopening the booth.
 - **Removal**. Running the installer with `-InstallAction Uninstall` removes Harmoni and its dedicated services while retaining operational data.
 

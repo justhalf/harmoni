@@ -75,7 +75,7 @@ Panel previews use simulated service data. Fonts and window styling vary by syst
 3. Choose **Continue setup**. Configure the Cloudflare tunnel, Admin password, Soniox project key and region, recording folder and mixer input.
 4. Run **Test locally**, then **Start server** and **See public links → Test public links**. Rehearse with a phone on a separate network before the first service.
 
-[Windows setup](docs/windows-setup.md) · [Maintainer runbook](docs/maintainer-runbook.md) · [Releases and updates](docs/releases-and-migration.md)
+[Windows setup](docs/windows-setup.md) · [Update an existing booth](docs/booth-archive.md) · [Maintainer runbook](docs/maintainer-runbook.md) · [Releases and updates](docs/releases-and-migration.md)
 
 ## Architecture
 

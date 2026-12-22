@@ -1,5 +1,7 @@
 # Use the actual panel dispatcher with an isolated worker. No host, devices
 # or WinForms event loop are required for these checks.
+param([switch]$DispatcherOnly)
+
 $ErrorActionPreference = 'Stop'
 $path = (Resolve-Path (Join-Path $PSScriptRoot '../../deploy/windows/launcher/ControlPanel.ps1')).Path
 $errors = $null
@@ -87,11 +89,74 @@ if ($mixed.passed -or $mixed.message -notlike '*4 of 6*Admin (public) - awaiting
 if (-not (Get-SiteVerdict $checks -LocalOnly).passed) { throw 'Public status blocked a local-only check.' }
 if ((Get-SiteVerdict $null -LocalOnly).passed) { throw 'Missing results reported success.' }
 
+# Only an explicit stopped request may queue a transfer. Preserve the target
+# through a background poll, but let a queued Start server take priority.
+. (Join-Path $PSScriptRoot '../../deploy/windows/launcher/PanelLayout.ps1')
+. (Join-Path $PSScriptRoot '../../deploy/windows/launcher/Settings.ps1')
+$sent.Clear()
+$archiveFixture = @{
+    enabled = $true; state = 'partial'; target = 'known'; can_sync = $true
+    service_date = '2026-12-20'; scope = 'KU1 and KU2'; total = 2; confirmed = 1
+    last_synced = '2026-12-20T04:24:00Z'
+    details = @(
+        @{ name = '2026-12-20 KU1'; result = 'Synced' }
+        @{ name = '2026-12-20 KU2'; result = 'Pending' }
+        @{ name = '2026-12-20 Handoff'; result = 'Confirmation pending' }
+    )
+}
+$ui = @{ status = @{ phase = 'running'; archive = $archiveFixture }; nextPoll = [DateTime]::MaxValue }
+Request-ArchiveSync 'known'
+$ui.status.phase = 'stopped'
+Request-ArchiveSync 'other'
+if ($sent.Count) { throw 'Live or stale archive actions were accepted.' }
+$ui.job = @{ action = 'status'; background = $true }
+Request-ArchiveSync 'known'
+$archiveFixture.target = 'changed'
+$ui.job = $null
+Start-NextRequest
+if ($sent.Count) { throw 'A stale queued sync was silently retargeted.' }
+$archiveFixture.target = 'known'
+$ui.job = @{ action = 'status'; background = $true }
+Request-ArchiveSync 'known'
+Invoke-Controller 'start'
+$ui.job = $null
+Start-NextRequest
+if ($sent.Count -ne 1 -or $ui.job.action -ne 'start' -or $ui.archiveRequest) { throw 'Sync blocked Start server.' }
+$ui.job = $null
+$sent.Clear()
+Request-ArchiveSync 'known'
+Request-ArchiveSync 'known'
+if ((Get-PanelAction) -or $sent.Count -ne 1 -or $ui.job.action -ne 'sync_archive' -or
+    $ui.job.payload.target -cne 'known' -or $ui.job.payload.command_id -cnotmatch '^[a-f0-9]{32}$') {
+    throw 'Repeated input blocked hosting or sent duplicate sync requests.'
+}
+$worker = [PowerShell]::Create()
+[void]$worker.AddScript({ throw 'Lost reply' })
+$ui.job.worker = $worker
+$ui.job.result = $worker.BeginInvoke()
+Complete-PanelRequest
+Start-NextRequest
+if ($sent.Count -ne 2 -or $ui.job.action -ne 'status' -or (Get-PanelAction) -or (Test-ArchiveReady 'known')) {
+    throw 'A lost sync reply triggered a resubmission or blocked live controls.'
+}
+$display = Get-ArchiveDisplay $archiveFixture
+if ($display.text -notlike 'Partly synced*1 of 2' -or $display.scope -ne '20 Dec KU2 pending' -or
+    $display.stamp -ne 'Last synced 20 Dec, 12:24 PM SGT' -or (Get-ArchiveDisplay @{}).stamp -ne 'No confirmed sync yet') {
+    throw 'Service scope or the last confirmed Singapore time was lost.'
+}
+$unknown = Get-ArchiveDisplay @{ state = 'unconfirmed'; total = 2; confirmed = 0; scope = 'KU1 and KU2' }
+$received = Get-ArchiveDisplay @{ state = 'synced'; last_synced = '2026-12-20T23:05:00Z' }
+if ($unknown.text -cne 'Confirmation pending' -or $unknown.scope -ne 'KU1 and KU2' -or
+    $received.text -ne 'Synced' -or $received.stamp -ne '21 Dec, 7:05 AM SGT') {
+    throw 'An unknown receipt invented coverage or a verified time lost the Singapore date.'
+}
+Write-Output 'Stopped archive requests, lost replies, live priority and confirmed Singapore time passed.'
+if ($DispatcherOnly) { return }
+
 # Construct the real controls without running startup, timers, or the message
 # loop. Exercise the same layout functions the panel uses after a status poll.
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-. (Join-Path $PSScriptRoot '../../deploy/windows/launcher/Settings.ps1')
 $iconPath = Join-Path $PSScriptRoot 'fixture-missing-icon.ico'
 $theme = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../../shared/theme.json')) | ConvertFrom-Json
 $appearance = 'Day'
@@ -180,7 +245,8 @@ function Assert-DetailsLayout {
     }
     $before = @{}
     foreach ($control in $timeline, $mainPane, $primary, $secondary, $alternate, $openLocal,
-        $startHint, $skipHint, $recoveryLink, $indicators, $detailsToggle, $serverLamp, $publicLinks) {
+        $startHint, $skipHint, $recoveryLink, $indicators, $detailsToggle, $serverLamp, $publicLinks,
+        $archiveButton, $archiveScope, $archiveState, $archiveTime) {
         if (Test-VisibleInPanel $control) {
             Assert-FitsParent $control
             $before[$control] = $control.Bounds
@@ -378,7 +444,7 @@ try {
             throw 'A stopped controller blocked first-run setup.'
         }
     }
-    if ($stoppedItems.Count -ne 7 -or ($stoppedItems | Where-Object { -not $_.Enabled })) {
+    if ($archiveMenu.Text -ne 'Set up online archive' -or $stoppedItems.Count -ne 8 -or ($stoppedItems | Where-Object { -not $_.Enabled })) {
         throw 'Stopped maintenance actions failed to unlock.'
     }
     Assert-DetailsLayout
@@ -460,6 +526,54 @@ try {
     }
     $appearance = 'Day'
     $ui.routeVerdict = $null
+    $ui.status = @{ phase = 'stopped'; archive = $archiveFixture }
+    foreach ($width in 350,1024) {
+        $height = if ($width -eq 350) { 590 } else { 560 }
+        $form.ClientSize = [Drawing.Size]::new($width,$height)
+        $form.PerformLayout()
+        foreach ($appearance in 'Day','Night') {
+            $archiveFixture.state = 'partial'
+            Show-Status
+            $mainBounds = $primary.Bounds
+            $syncBounds = $archiveButton.Bounds
+            Assert-DetailsLayout
+            if ($archiveButton.Text -ne 'Sync archive' -or $archiveScope.Text -ne '20 Dec KU2 pending' -or
+                $archiveTime.Text -notlike 'Last synced*SGT' -or $summaryRows[2].key.Text -ne '2026-12-20 KU2' -or
+                $archiveState.Bounds.IntersectsWith($indicators.Bounds) -or $archiveButton.Bounds.IntersectsWith($detailsToggle.Bounds)) {
+                throw 'The archive obscured the other checks or lost an outstanding service.'
+            }
+            foreach ($stateName in 'empty','pending','partial','unconfirmed','checking','syncing','synced','attention') {
+                $archiveFixture.state = $stateName
+                Show-Status
+                Assert-StableBounds $primary $mainBounds
+                Assert-StableBounds $archiveButton $syncBounds
+                if (-not (Test-VisibleInPanel $archiveButton) -or -not (Test-VisibleInPanel $archiveState) -or
+                    $archiveButton.Enabled -ne ($stateName -in 'pending','partial','unconfirmed') -or
+                    $archiveMenu.Enabled -eq ($stateName -in 'checking','syncing') -or
+                    $archiveButton.AccessibleDescription -notlike '*20 Dec*SGT*' -or
+                    -not $primary.Enabled -or $primary.Tag -ne 'start' -or $form.DetailsOpen) {
+                    throw "Wrong sync availability or primary action while $stateName in $appearance mode."
+                }
+            }
+        }
+    }
+    $archiveFixture.state = 'pending'
+    $sent.Clear()
+    Show-Status
+    Invoke-DetailsClick $archiveButton
+    Invoke-DetailsClick $archiveButton
+    if ($archiveButton.Enabled -or $sent.Count -ne 1 -or $ui.job.action -ne 'sync_archive' -or
+        $archiveState.Text -notlike '*Checking*' -or -not $primary.Enabled) { throw 'Sync failed to coalesce taps.' }
+    $ui.job = $null
+    $ui.status = @{ phase = 'running'; fresh = $true; archive = $archiveFixture; snapshot = @{ state = 'live'; service_name = 'KU2' } }
+    Show-Status
+    if ($archiveButton.Enabled -or $archiveMenu.Enabled -or $archiveButton.AccessibleDescription -notlike '*after shutdown*' -or
+        $primary.Tag -ne 'admin' -or -not $primary.Enabled -or $secondary.Enabled) { throw 'Archive changed live KU2 controls.' }
+    $ui.status = @{ phase = 'stopped' }
+    Show-Status
+    if ((Test-VisibleInPanel $archiveButton) -or (Test-VisibleInPanel $archiveState) -or
+        (Test-VisibleInPanel $archiveScope) -or (Test-VisibleInPanel $archiveTime)) { throw 'Disabled archive is visible.' }
+    $appearance = 'Day'
     $route = @{ local = 'ready'; public = 'ready'; local_checked_at = [DateTimeOffset]::UtcNow; public_checked_at = [DateTimeOffset]::UtcNow.AddMinutes(-4) }
     if ((Get-RouteDisplay $route 'Local').check -ne 'passed' -or (Get-RouteDisplay $route 'Public').check -ne 'pending' -or
         (Get-RouteDisplay $checks.admin 'Public').check -ne 'failed') { throw 'Stale, successful and failed routes must be distinct.' }
@@ -626,7 +740,7 @@ try {
             $ui.status = @{ phase = 'running'; fresh = $true; snapshot = $snapshot; routes = @{} }
             Show-Status
             if ($stageList[1].Text -cne 'Before KU1' -or $statusHeading.Text -cne 'Go to the Admin Dashboard' -or
-                $serverLamp.AccessibleName -ne 'Server on' -or $summaryRows[6].value.Text -cne 'Unavailable' -or
+                $serverLamp.AccessibleName -ne 'Server on' -or (Format-PanelStatus 'unavailable') -cne 'Unavailable' -or (Test-VisibleInPanel $archiveButton) -or
                 $summaryRows[0].key.Text -notlike 'Public Viewer*' -or $summaryRows[5].key.Text -notlike 'Local Verifier*') {
                 throw 'Standby lost the KU1 prompt or status capitalization.'
             }

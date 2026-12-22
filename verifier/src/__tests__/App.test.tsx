@@ -246,6 +246,10 @@ describe('Post-service editing', () => {
         expect(await screen.findByText(unavailable)).toBeVisible();
         expect(screen.queryByText(/pending|private draft/i)).not.toBeInTheDocument();
         expect(screen.queryByRole('region', { name: 'Reader edition' })).not.toBeInTheDocument();
+        const workspace = screen.getByRole('button', { name: 'Workspace' });
+        fireEvent.click(workspace);
+        expect(screen.queryByRole('button', { name: 'Post-service errata' })).not.toBeInTheDocument();
+        fireEvent.click(workspace);
         fireEvent.click(screen.getByRole('button', { name: /Paulus menulis/ }));
         expect(screen.queryByRole('button', { name: 'Edit passage' })).not.toBeInTheDocument();
         expect(screen.queryByRole('button', { name: 'Back to live' })).not.toBeInTheDocument();

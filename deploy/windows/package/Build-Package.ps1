@@ -201,6 +201,8 @@ try {
         Check-Exit 'Backend dependencies are inconsistent.'
         & $testPython -m pytest -q tests
         Check-Exit 'The booth or archive backend test suite failed.'
+        & $testPython -m unittest discover -s (Join-Path $repository 'tests/qualification') -p test_booth.py
+        Check-Exit 'Booth evidence checks failed.'
     } finally {
         $env:PATH = $originalPath
         Pop-Location

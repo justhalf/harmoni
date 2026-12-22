@@ -1,6 +1,6 @@
 """Check the server entry points used by the Viewer, Verifier and Control Panel."""
 
-import subprocess
+from unittest.mock import Mock
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -60,25 +60,13 @@ def test_translations_with_early_endpoints_stay_paired_through_final_flush():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [None, subprocess.TimeoutExpired("upload", 8), OSError("unavailable")])
-async def test_final_archive_attempt_is_bounded_and_outages_leave_closure_available(monkeypatch, failure):
-    attempts = []
-
-    def upload(args, *, cwd, env, stdout, stderr, timeout, check, creationflags):
-        attempts.append((args, timeout))
-        assert cwd.name == "server"
-        assert creationflags == getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        assert env["HARMONI_DATA_DIR"] == str(main.DATA_DIR)
-        assert env["HARMONI_RECORDINGS_DIR"] == str(recording.recording_root())
-        if failure:
-            raise failure
-        return subprocess.CompletedProcess(args, 0)
-
-    monkeypatch.setenv("HARMONI_ARCHIVE_URL", "https://fixture.invalid")
-    monkeypatch.setenv("HARMONI_ARCHIVE_KEY", "fixture-handoff-key")
-    monkeypatch.setattr(main.subprocess, "run", upload)
+@pytest.mark.parametrize("failure", [None, TimeoutError(), OSError("unavailable")])
+async def test_final_archive_failure_does_not_block_local_stop(monkeypatch, failure):
+    archive = Mock()
+    archive.finish.side_effect = failure
+    monkeypatch.setattr(main.app.state, "archive", archive, raising=False)
     await main.attempt_archive_handoff()
-    assert attempts == [([main.sys.executable, "-m", "hosted_worker", "upload"], 8)]
+    archive.finish.assert_called_once_with()
 
 
 @pytest.mark.usefixtures("isolated_booth")
@@ -133,11 +121,9 @@ def test_live_correction_replays_to_same_service_and_local_controls_keep_scope(m
         monkeypatch.setenv("HARMONI_EMAIL_SERVICES", sid)
         monkeypatch.setenv("HARMONI_ARCHIVE_URL", "https://archive.example.org")
         monkeypatch.setenv("HARMONI_ARCHIVE_KEY", "k" * 32)
-        receipt = spare.post(subscriptions, json=opt_in).json()
-        assert receipt["email_delivery"] == "pending"
+        # Legacy mail credentials must not opt a booth into collecting addresses.
+        assert spare.post(subscriptions, json=opt_in).status_code == 409
         monkeypatch.setenv("HARMONI_ARCHIVE_URL", "")
-        assert spare.post(subscriptions + "/cancel", json={"cancel_token": receipt["cancel_token"]}).json()["status"] == "canceled"
-
 
         async def publish_sample():
             captured = session.record_audio(b"\x01\x00" * 1600, session.session_start_ts + 0.1)
@@ -188,10 +174,12 @@ def test_live_correction_replays_to_same_service_and_local_controls_keep_scope(m
             subtitle = admin.get(subtitle_path, headers=credentials)
             assert subtitle.status_code == 200 and "00:00:00,100" in subtitle.text and wording in subtitle.text
         snapshot = admin.get("/api/local/status", headers=local).json()
-        # A normal End queues durable snapshots even on a booth with no archive.
+        # No enrolled archive means no transfer work, even after a credential change.
         # The operator and verifier should see the same availability.
         editorial = f"/api/verifier/services/{sid}/editorial"
-        assert main.archive_transfer.status(sid)["transcript"]["state"] == "pending"
+        assert main.archive_transfer.status(sid)["transcript"]["state"] == "not_queued"
+        with main.store.connection() as db:
+            assert not db.execute("SELECT 1 FROM transfer_outbox WHERE service_id=?", (sid,)).fetchone()
         assert set(snapshot["handoff"].values()) == {"unavailable"}
         assert verifier.get(editorial).json()["handoff"] == "unavailable"
         with monkeypatch.context() as configured:
@@ -199,9 +187,9 @@ def test_live_correction_replays_to_same_service_and_local_controls_keep_scope(m
             configured.setenv("HARMONI_ARCHIVE_KEY", "incomplete")
             assert verifier.get(editorial).json()["handoff"] == "unavailable"
             configured.setenv("HARMONI_ARCHIVE_KEY", "k" * 32)
-            assert admin.get("/api/local/status", headers=local).json()["handoff"]["text"] == "pending"
+            assert admin.get("/api/local/status", headers=local).json()["handoff"]["text"] == "unavailable"
             review = verifier.get(editorial).json()
-            assert review["handoff"] == "pending" and not review["ready"]
+            assert review["handoff"] == "unavailable" and not review["ready"]
         first_export, = tmp_path.rglob("*.wav")
         expected_audio = first_export.read_bytes()
         second = admin.post("/api/admin/services", json={"name": "KU2"}, headers=credentials).json()["service_id"]

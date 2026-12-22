@@ -68,6 +68,56 @@ function New-PrivateInvitationKey {
     }
 }
 
+# A desktop environment cannot opt this booth into either archive system.
+# Only a verified DPAPI profile can be injected into the production runtime.
+function Clear-BoothArchiveEnvironment($Start) {
+    foreach ($key in @($Start.EnvironmentVariables.Keys)) {
+        if ($key -match '^(HARMONI_(D1_|ARCHIVE_|MAIL_|EMAIL_|PRODUCER_|LOCAL_PROBE)|CLOUDFLARE_|D1_|CF_API_|PHRASE_KEY$|SNAPSHOT_KEY$|RECEIPT_KEY$|RESEND_)') {
+            $Start.EnvironmentVariables.Remove($key)
+        }
+    }
+}
+
+function Read-BoothArchiveProfile($Saved) {
+    if (-not $Saved.secret) { return }
+    try {
+        $plain = Read-ProfilePrivateValue $Saved.secret
+        if (-not $plain) { return }
+        $config = ConvertFrom-Json -InputObject $plain -ErrorAction Stop
+        if ($config.account_id -ceq $Saved.account_id -and $config.database_id -ceq $Saved.database_id -and
+            $config.host_id -ceq $Saved.host_id -and $config.token -and $Saved.checked_at) { return $config }
+    } catch { } # An unreadable profile must never block live hosting.
+}
+
+function Start-BoothArchiveHelper([ValidateSet('check','status','sync')][string]$Action, $Body) {
+    $start = [Diagnostics.ProcessStartInfo]::new($PythonPath, "-m archive_cli $Action")
+    $start.WorkingDirectory = Join-Path $InstallRoot 'server'
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.StandardOutputEncoding = [Text.Encoding]::UTF8
+    Clear-BoothArchiveEnvironment $start
+    $start.EnvironmentVariables['PYTHONUTF8'] = '1'
+    $start.EnvironmentVariables['HARMONI_DATA_DIR'] = Join-Path $OperatorRoot 'data'
+    # Configuration travels over a private stdin pipe, never the command
+    # line. Drain stderr without copying process output into the health log.
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $process.BeginErrorReadLine()
+        $result = $process.StandardOutput.ReadLineAsync()
+        $bytes = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 6 -Compress) + "`n")
+        $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+        $process.StandardInput.Close()
+        return @{ process = $process; result = $result; clock = [Diagnostics.Stopwatch]::StartNew() }
+    } catch {
+        $process.StandardInput.Dispose()
+        $process.Dispose()
+        throw 'Could not submit the archive request.'
+    }
+}
+
 function Start-AudioHelper([string]$Action, $Body = $null) {
     $runtime = Join-Path $InstallRoot 'server'
     $helperArgs = '"{0}" {1}' -f (Join-Path $PSScriptRoot 'audio_setup.py'), $Action
@@ -78,6 +128,7 @@ function Start-AudioHelper([string]$Action, $Body = $null) {
     $start.RedirectStandardInput = $true
     $start.RedirectStandardOutput = $true
     $start.EnvironmentVariables['PYTHONUTF8'] = '1'
+    Clear-BoothArchiveEnvironment $start
     $start.EnvironmentVariables['PYTHONPATH'] = $runtime
     $start.EnvironmentVariables['HARMONI_DATA_DIR'] = Join-Path $OperatorRoot 'data'
     $process = [Diagnostics.Process]::Start($start)

@@ -69,6 +69,7 @@ interface Options {
 export default function useReaderTranscript(options: Options) {
     const { service, available, live, offline } = options;
     const serviceId = available ? service?.service_id : undefined;
+    const archiveEditions = service?.archive_editions === true;
     const callbacks = useRef(options);
     const [transcript, setTranscript] = useState(() => emptyTranscript(''));
 
@@ -79,7 +80,6 @@ export default function useReaderTranscript(options: Options) {
         let disposed = false;
         let socket: WebSocket | undefined;
         let retryTimer: number | undefined;
-        let pollTimer: number | undefined;
         let failures = 0;
         let cursor: number | null = null;
         let recovering = true;
@@ -88,7 +88,6 @@ export default function useReaderTranscript(options: Options) {
         let edition: Edition | null = null;
         const abortController = new AbortController();
         const cache = cachedReaderSnapshot(serviceId);
-        const cachedEdition = cache?.edition ?? null;
 
         const publish = (next: ReaderTranscript) => {
             if (disposed) return;
@@ -105,9 +104,9 @@ export default function useReaderTranscript(options: Options) {
             } satisfies SavedSnapshot);
         };
 
-        if (cache) {
+        if (cache && (!cache.edition || archiveEditions)) {
             cursor = cache.cursor;
-            edition = cachedEdition;
+            edition = cache.edition;
             publish({
                 ...current, status: 'reconnecting', passages: cache.passages, lastReceived: cache.savedAt, edition,
                 previous: cache.previous ?? {}, corrections: cache.corrections ?? [],
@@ -169,7 +168,9 @@ export default function useReaderTranscript(options: Options) {
                 persist();
             } catch (error) {
                 if (error instanceof ReaderRequestError && [401, 403].includes(error.status)) denied();
-                // A live booth may not have a hosted edition endpoint or published receipt.
+                // A published edition may not exist yet.
+            } finally {
+                if (!disposed) retryTimer = window.setTimeout(() => void loadEdition(), 8_000);
             }
         };
 
@@ -292,32 +293,35 @@ export default function useReaderTranscript(options: Options) {
             retryTimer = window.setTimeout(() => void connect(true), delay);
         };
 
-        const pollArchive = async () => {
+        const loadClosedService = async () => {
             try {
                 if (!edition) await loadSnapshot();
-                await loadEdition();
+                // A closed booth transcript is a single snapshot. Only a
+                // verified archive resolution may request a hosted edition.
+                if (!disposed && archiveEditions) await loadEdition();
             } catch (error) {
                 if (disposed) return;
-                if (error instanceof ReaderRequestError && [401, 403].includes(error.status)) denied();
-                else publish({ ...current, status: 'reconnecting' });
-            } finally {
-                if (!disposed) pollTimer = window.setTimeout(() => void pollArchive(), 8_000);
+                if (error instanceof ReaderRequestError && [401, 403, 404].includes(error.status)) {
+                    denied();
+                    return;
+                }
+                publish({ ...current, status: 'reconnecting' });
+                retryTimer = window.setTimeout(() => void loadClosedService(), 8_000);
             }
         };
 
         if (!offline) {
             if (live) void connect(false);
-            else void pollArchive();
+            else void loadClosedService();
         }
 
         return () => {
             disposed = true;
             abortController.abort();
             window.clearTimeout(retryTimer);
-            window.clearTimeout(pollTimer);
             socket?.close();
         };
-    }, [serviceId, live, offline]);
+    }, [serviceId, live, offline, archiveEditions]);
 
     return transcript.serviceId === serviceId ? transcript : emptyTranscript(serviceId ?? '');
 }

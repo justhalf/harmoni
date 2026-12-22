@@ -188,6 +188,19 @@ $secondary = [Harmoni.ActionButton]::new()
 $alternate = [Harmoni.ActionButton]::new()
 $openLocal = [Harmoni.ActionButton]::new()
 $recoveryLink = [Harmoni.ActionButton]::new()
+$archiveButton = [Harmoni.ActionButton]::new()
+$archiveButton.Visible = $false
+$archiveButton.Add_Click({ Request-ArchiveSync $archiveButton.Tag })
+$archiveState = [Windows.Forms.Label]::new()
+$archiveState.AccessibleRole = 'StatusBar'
+$archiveScope = [Windows.Forms.Label]::new()
+$archiveTime = [Windows.Forms.Label]::new()
+foreach ($item in $archiveState,$archiveScope,$archiveTime) {
+    $item.UseMnemonic = $item.Visible = $false
+    $item.AutoEllipsis = $true
+    $item.TextAlign = 'MiddleLeft'
+    $content.Controls.Add($item)
+}
 $detailsToggle = [Harmoni.ActionButton]::new()
 $detailsToggle.Add_Click({ Switch-PanelDetails })
 $detailPrev = [Windows.Forms.Button]::new()
@@ -215,7 +228,7 @@ $indicatorList = foreach ($index in 0..2) {
     $indicators.Controls.AddRange(@($key,$value))
     @{ key = $key; value = $value }
 }
-foreach ($button in @($primary, $secondary, $alternate, $openLocal, $recoveryLink, $detailsToggle)) {
+foreach ($button in @($primary, $secondary, $alternate, $openLocal, $recoveryLink, $archiveButton, $detailsToggle)) {
     $button.FlatStyle = 'Flat'
     $button.UseMnemonic = $false
     $content.Controls.Add($button)
@@ -247,7 +260,7 @@ function Set-PanelDisplay {
     $operationMessage.Font = $form.Typeface('Segoe UI', 13)
     $operationTime.Font = $form.Typeface('Segoe UI', 11)
     foreach ($stage in $stageList) { $stage.ScaleFactor = $boothScale }
-    foreach ($item in $primary,$secondary,$alternate,$openLocal,$recoveryLink,$detailsToggle) { $item.ScaleFactor = $boothScale }
+    foreach ($item in $primary,$secondary,$alternate,$openLocal,$recoveryLink,$archiveButton,$detailsToggle) { $item.ScaleFactor = $boothScale }
 }
 Set-PanelDisplay
 $form.Add_LayoutScaleChanged({ Set-PanelDisplay; Show-Status })
@@ -759,6 +772,12 @@ Add-MenuAction $maintenance 'Audience passphrase' { Show-BoothSettings -Audience
 Add-MenuAction $maintenance 'Configure audio input' { Show-AudioSetup; $ui.setup = $null; Show-Status } -StoppedOnly
 Add-MenuAction $maintenance 'Configure tunnel' { Show-ConnectorSetup; $ui.setup = $null; Show-Status } -StoppedOnly
 $tunnelMenu = $stoppedItems[$stoppedItems.Count - 1]
+Add-MenuAction $maintenance 'Set up online archive' {
+    if (Test-ArchiveRequest) { return }
+    Show-BoothSettings -Archive
+    $ui.nextPoll = [DateTime]::MinValue
+} -StoppedOnly
+$archiveMenu = $stoppedItems[$stoppedItems.Count - 1]
 Add-MenuAction $maintenance 'Repair installation' {
     Start-PanelRepair
 } -StoppedOnly
@@ -995,15 +1014,6 @@ function Get-TransitionRows([bool]$Starting, [bool]$Unconfirmed) {
         if ($Starting -or -not $result -or $result -eq 'not probed') { $result = 'Unchecked' }
         @{ name = "Public $role"; result = $result; cached = $true }
     }
-    foreach ($item in @(
-        @{ name = 'Hosted transcript'; key = 'text' }
-        @{ name = 'Hosted reader access'; key = 'eligibility' }
-        @{ name = 'Hosted verifier clips'; key = 'audio' }
-    )) {
-        $result = $ui.status.snapshot.handoff.($item.key)
-        if ($Starting -or -not $result) { $result = 'Unchecked' }
-        @{ name = $item.name; result = $result; cached = $true }
-    }
     if (-not $Starting) {
         foreach ($recording in $ui.status.snapshot.recording_outcomes) {
             @{ name = "$($recording.service_name) recording"; result = Get-RecordingResult $recording; cached = $true }
@@ -1145,7 +1155,7 @@ function Update-PanelLayout {
     if ($phase -eq 'complete') {
         $current = $stages.Count
         $head = 'Safe to shut down the PC'
-        $next = 'Harmoni has stopped. Check the recordings and archive status before leaving.'
+        $next = 'Harmoni has stopped. Check the recordings before leaving.'
         if ($ui.status.completed_command -eq 'emergency_end') {
             $next = "$name was interrupted and its recording was checked. Reconcile the service day separately."
         }
@@ -1308,9 +1318,6 @@ function Update-PanelLayout {
         } else {
             $rows += @{ name = 'Host'; result = $phase; issue = ($phase -in @('recovery','interrupted')) }
         }
-        if ($state.handoff.text) { $rows += @{ name = 'Hosted transcript'; result = $state.handoff.text; informational = $true } }
-        if ($state.handoff.eligibility) { $rows += @{ name = 'Hosted reader access'; result = $state.handoff.eligibility; informational = $true } }
-        if ($state.handoff.audio) { $rows += @{ name = 'Hosted verifier clips'; result = $state.handoff.audio; informational = $true } }
     }
     Set-PanelFooter $rows
 }
@@ -1440,7 +1447,7 @@ $form.Add_Resize({ Show-Status })
 $form.Add_Shown({ Show-Status; Start-NextRequest; $poll.Start() })
 $form.Add_FormClosing({
     param($Sender, $Event)
-    if ($ui.queued -and $Event.CloseReason -eq 'UserClosing') {
+    if (($ui.queued -or $ui.archiveRequest) -and $Event.CloseReason -eq 'UserClosing') {
         $ui.notice = 'Wait until your request reaches the controller before closing.'
         $Event.Cancel = $true
         Show-Status

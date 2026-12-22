@@ -41,7 +41,7 @@ function reviewStatus(editorial: EditorialState | undefined, failed: boolean, of
     if (!editorial) return 'Checking post-service editing availability…';
     if (editorial.ready) return 'Post-service editing is available.';
     if (editorial.handoff === 'pending') return 'Waiting for the archive to receive the transcript and reader access details.';
-    if (editorial.handoff === 'received') return 'The archive received this service. Post-service editing is available only on the archive.';
+    if (editorial.handoff === 'received') return 'The archive received this service. Post-service editing requires a connection to the archive.';
     return 'Post-service editing is unavailable for this service.';
 }
 
@@ -346,8 +346,10 @@ export default function Workspace({ assignment, services, onSwitch, appearance, 
                 <p className="font-semibold">Signed in as {assignment.name} · {service.name}</p>
                 <p className="text-sm text-[var(--harmoni-secondary)]">{service.day} · Singapore</p>
                 <div className="flex flex-wrap gap-2">
-                    <button type="button" className="verifier-switch" aria-pressed={!inEditorial} onClick={() => changeMode('live')}>Live errata</button>
-                    <button type="button" className="verifier-switch" aria-pressed={inEditorial} onClick={() => changeMode('editorial')}>Post-service errata</button>
+                    {editorialReady && <>
+                        <button type="button" className="verifier-switch" aria-pressed={!inEditorial} onClick={() => changeMode('live')}>Live errata</button>
+                        <button type="button" className="verifier-switch" aria-pressed={inEditorial} onClick={() => changeMode('editorial')}>Post-service errata</button>
+                    </>}
                     <button type="button" className={secondary} aria-expanded={accessExpanded} onClick={() => setAccessExpanded(!accessExpanded)}>Verifier access</button>
                     <button type="button" className={secondary} disabled={leaving} onClick={() => void signOut()}>Sign out</button>
                 </div>

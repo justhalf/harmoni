@@ -70,9 +70,36 @@ $registeredProgram = $program
 $previousProgram = $null
 $package = Join-Path $root 'package'
 $MachineRoot = Join-Path $root 'ProgramData'
+$OperatorRoot = Join-Path $MachineRoot 'operator'
+$JournalPath = Join-Path $OperatorRoot 'resources.json'
 $wrapper = Join-Path $program 'tools/WinSW.exe'
 $nginx, $connector = $dedicated
 try {
+    # Simulate a surviving helper with this test process. No controller or
+    # archive is started, and a reused PID must not prevent future repair.
+    & {
+        $common = Join-Path $PSScriptRoot '../../deploy/windows/launcher/Common.ps1'
+        $scriptAst = [Management.Automation.Language.Parser]::ParseFile($common, [ref]$null, [ref]$null)
+        foreach ($node in $scriptAst.FindAll({
+            param($item)
+            $item -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                $item.Name -in 'Current-ProcessIdentity','Test-ProcessIdentity'
+        }, $true)) { . ([scriptblock]::Create($node.Extent.Text)) }
+        [void][IO.Directory]::CreateDirectory($OperatorRoot)
+        $file = Join-Path $OperatorRoot 'archive-operation.json'
+        $operation = @{ id = [Guid]::NewGuid().ToString('N'); identity = Current-ProcessIdentity }
+        Write-JsonFile $file $operation
+        foreach ($InstallAction in 'Install','Update','Repair','Uninstall') {
+            try { Assert-Stopped; throw "Allowed $InstallAction during archive sync." }
+            catch { if ($_.Exception.Message -notlike 'Wait for archive sync*') { throw } }
+        }
+        $operation.identity.started = '1'
+        Write-JsonFile $file $operation
+        Assert-Stopped
+        [IO.File]::WriteAllText($file, '{')
+        Assert-Stopped
+        [IO.File]::Delete($file)
+    }
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $wrapper))
     [IO.File]::WriteAllText($wrapper, 'fixture')
     foreach ($scenario in @('fresh', 'repeat', 'repair', 'partial')) {

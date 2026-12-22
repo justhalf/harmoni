@@ -51,6 +51,20 @@ try {
             -not $block[0].Value.Contains(('/{0}/dist";' -f $spec.build))) {
             throw "Wrong role, root or host guard for $role."
         }
+        $probe = [regex]::Match($block[0].Value, '(?ms)^        location = /api/booth-ready \{.*?^        \}').Value
+        if (-not $probe.Contains('add_header Cache-Control "no-store" always;')) {
+            throw "Missing uncached readiness location on $role."
+        }
+        if ($role -eq 'viewer') {
+            foreach ($line in @('proxy_pass_request_headers off;', 'proxy_pass_request_body off;',
+                    'proxy_hide_header Set-Cookie;', 'proxy_set_header X-Harmoni-Origin viewer;',
+                    'if ($http_authorization != "") { return 400; }', 'if ($http_cookie != "") { return 400; }',
+                    'if ($http_transfer_encoding != "") { return 400; }', 'if ($http_content_length !~ "^0?$") { return 400; }')) {
+                if (-not $probe.Contains($line)) { throw "Missing Viewer probe guard: $line" }
+            }
+        } elseif (-not $probe.Contains('return 404;') -or $probe.Contains('proxy_pass')) {
+            throw "Unexpected readiness access from $role."
+        }
         $listeners = @("listen 127.0.0.1:$($spec.port);", "listen 127.0.0.1:$($spec.local_port);")
         $origins += ('"{0}:{1}" 1;' -f $spec.port, $spec.hostname)
         $origins += ('"{0}:localhost" 1;' -f $spec.local_port)

@@ -104,8 +104,41 @@ describe('service-aware Viewer', () => {
     });
 
     afterEach(() => {
+        vi.useRealTimers();
         vi.restoreAllMocks();
         vi.unstubAllGlobals();
+    });
+
+    it.each([404, 405])('does not fall back to an unscoped feed when resolution returns %i', async status => {
+        const requests = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({}, status));
+        render(<Viewer />);
+        expect(await screen.findByText('This service is unavailable to this browser.')).toBeVisible();
+        expect(requests.mock.calls.map(([url]) => url)).toEqual(['/api/viewer/resolve']);
+        expect(requests.mock.calls[0][1]?.redirect).toBe('error');
+        expect(ReaderSocket.connections).toHaveLength(0);
+    });
+
+    it.each([false, true])('loads one closed snapshot and checks editions only with archive support (%s)', async archive => {
+        vi.useFakeTimers();
+        const ended: Service = { ...service, state: 'ended', ...(archive ? { archive_editions: true } : {}) };
+        const requests = vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+            const url = String(input);
+            if (url === '/api/viewer/resolve') return json(resolution(ended, 'ended', [ended]));
+            if (url.endsWith('/snapshot')) return json({ service: ended, cursor: 3, passages: [passage] });
+            if (url.endsWith('/editions/current')) return json({
+                service_id: ended.service_id, edition_id: 'published', published_at: '2026-12-13T14:10:00Z',
+                passages: [{ ...passage, en: 'Approved correction.' }],
+            });
+            return json({}, 404);
+        });
+        render(<Viewer />);
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
+        const paths = requests.mock.calls.map(([url]) => String(url));
+        expect(paths.filter(path => path.endsWith('/snapshot'))).toHaveLength(1);
+        expect(paths.filter(path => path.endsWith('/editions/current'))).toHaveLength(archive ? 3 : 0);
+        expect(paths.some(path => path.startsWith('/v1/'))).toBe(false);
+        expect(screen.getByRole('button', { name: archive ? 'Approved correction.' : passage.en })).toBeVisible();
     });
 
     it('gives English the primary reading pane when the original is visible', async () => {
@@ -141,6 +174,23 @@ describe('service-aware Viewer', () => {
             version: 2, service_id: service.service_id, after: 3,
         })));
         expect(history.state.harmoniService).toBe(service.service_id);
+    });
+
+    it('reconnects live KU2 through the booth without fetching an archive or KU1', async () => {
+        vi.useFakeTimers();
+        const requests = fixture({ getResolution: () => resolution(nextService, 'live', [nextService, service]) });
+        render(<Viewer />);
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        act(() => ReaderSocket.connections[0].onclose?.({ code: 1006 }));
+        await act(async () => { await vi.advanceTimersByTimeAsync(2_100); });
+        expect(ReaderSocket.connections).toHaveLength(2);
+        expect(ReaderSocket.connections[1].send).toHaveBeenCalledWith(JSON.stringify({
+            version: 2, service_id: nextService.service_id, after: 3,
+        }));
+        expect(requests.mock.calls.map(([url]) => url)).toEqual([
+            '/api/viewer/resolve', `/api/viewer/services/${nextService.service_id}/snapshot`, '/api/viewer/resolve',
+        ]);
+        expect(JSON.parse(String(requests.mock.calls[2][1]?.body))).toEqual({ service_id: nextService.service_id });
     });
 
     it('exposes a selected reading size without a checkmark', async () => {

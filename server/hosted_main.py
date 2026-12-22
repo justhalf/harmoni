@@ -76,6 +76,9 @@ class ArchiveServiceStore(ServiceStore):
             selected = result["service"]
             if selected and not self._ready(connection, selected["service_id"]):
                 return {"phase": "pending", "service": None, "services": result["services"], "current_service": None}
+            if selected:
+                # Only this archive origin can offer the hosted edition endpoint.
+                selected["archive_editions"] = True
         return result
 
     def _verifier_services(self, db: sqlite3.Connection) -> list[dict[str, Any]]:

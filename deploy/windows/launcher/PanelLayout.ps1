@@ -15,6 +15,11 @@ function Set-MaintenanceState([switch]$Busy) {
         $item.AccessibleDescription = if ($canEdit) { '' } else { $maintenanceReason.Text }
         $item.ShortcutKeyDisplayString = if ($canEdit) { '' } else { 'Locked' }
     }
+    if ($canEdit -and $archiveMenu -and (Test-ArchiveRequest)) {
+        $archiveMenu.Enabled = $false
+        $archiveMenu.AccessibleDescription = 'Wait for archive sync before changing the settings.'
+        $archiveMenu.ShortcutKeyDisplayString = 'Sync in progress'
+    }
 }
 
 function Set-CenteredLink($Link, $X, $Y, $Width, $Height) {
@@ -85,7 +90,10 @@ function Set-PanelFrame {
     Set-BoothBounds $timeline 16 0 $availableWidth $timelineHeight
     $top = $timelineHeight + 6
     $indicatorHeight = if ($narrow) { 68 } else { 54 }
-    $footer = $viewHeight - $indicatorHeight - 5
+    # At narrow widths stack the archive above the indicators. Reserve this
+    # space for every state, even while there is nothing to send.
+    $archiveHeight = if ($narrow -and $ui.status.archive.enabled) { 60 } else { 0 }
+    $footer = $viewHeight - $indicatorHeight - $archiveHeight - 5
     return @{
         top = $top
         height = $footer - $top
@@ -94,6 +102,7 @@ function Set-PanelFrame {
         inset = if ($narrow) { 12 } else { 22 }
         footer = $footer
         indicatorHeight = $indicatorHeight
+        archiveHeight = $archiveHeight
     }
 }
 
@@ -140,8 +149,8 @@ function Set-PanelActions {
     $paired = $on -or $startScreen -or [bool]$second
     $gap = 18
     $width = if ($paired -and -not $narrow) { [int][Math]::Floor(($controlWidth - $gap) / 2) } else { $controlWidth }
-    $height = if ($narrow) { 53 } else { [Math]::Min(96, [int]($frame.height * 0.29)) }
-    $extraY = $frame.footer - $frame.centerInset - $(if ($narrow) { 59 } else { 52 })
+    $height = if ($frame.archiveHeight) { 44 } elseif ($narrow) { 53 } else { [Math]::Min(96, [int]($frame.height * 0.29)) }
+    $extraY = $frame.footer - $frame.centerInset - $(if ($frame.archiveHeight) { 49 } elseif ($narrow) { 59 } else { 52 })
     $y = $extraY - 5 - $height
     if ($narrow) { $y -= $height + 7 }
     Set-PanelButton $primary $main $mainAction $true $width
@@ -238,6 +247,81 @@ function Set-PanelInstructions([int]$ActionY) {
     }
 }
 
+function Get-ArchiveDisplay($Archive, [switch]$Checking) {
+    $count = [int]$Archive.total
+    $done = [int]$Archive.confirmed
+    $divider = [char]0x00B7
+    $state = if ($Checking) { 'checking' } else { $Archive.state }
+    $mark, $text = switch ($state) {
+        'empty'       { 'pending', 'Nothing to sync' }
+        'pending'     {
+            $units = if ($count -eq 1) { 'service' } else { 'services' }
+            'pending', "Pending $divider $count $units"
+        }
+        'partial'     { 'pending', "Partly synced $divider $done of $count" }
+        'unconfirmed' { 'pending', 'Confirmation pending' }
+        'checking'    { 'checking', "Checking$([char]0x2026)" }
+        'syncing'     { 'checking', "Syncing $divider $done of $count" }
+        'synced'      { 'passed', 'Synced' }
+        default       { 'failed', 'Needs attention' }
+    }
+    $scope = [string]$Archive.scope
+    if ($state -eq 'partial' -and $Archive.service_date -and $count - $done -eq 1) {
+        $pending = @($Archive.details | Where-Object { $_.result -eq 'Pending' })
+        if ($pending.Count -eq 1 -and $pending[0].name -and $pending[0].name.StartsWith("$($Archive.service_date) ")) {
+            $scope = $pending[0].name.Substring($Archive.service_date.Length + 1) + ' pending'
+        }
+    }
+    $day = [DateTime]::MinValue
+    if ([DateTime]::TryParse($Archive.service_date, [ref]$day)) {
+        $date = $day.ToString('d MMM', [cultureinfo]::InvariantCulture)
+        $scope = if ($scope -match '^\d+ days$') { "$scope from $date" } else { "$date $scope" }
+    }
+    if (-not $scope) { $scope = 'Online archive' }
+    if ($state -eq 'unconfirmed' -and $done) { $scope += " ($done of $count)" }
+    $stamp = Format-ArchiveTime $Archive.last_synced
+    if ($state -eq 'checking' -and -not $Archive.target) { $stamp = 'Reading saved status...' }
+    elseif (-not $stamp) { $stamp = 'No confirmed sync yet' }
+    elseif ($state -ne 'synced') { $stamp = "Last synced $stamp" }
+    return @{ mark = $mark; text = $text; scope = $scope; stamp = $stamp }
+}
+
+function Set-ArchiveFooter([int]$X, [int]$Y, [int]$Width) {
+    $archive = $ui.status.archive
+    $checking = $ui.syncUncertain -or $ui.archiveRequest -or $ui.job.action -eq 'sync_archive'
+    $display = Get-ArchiveDisplay $archive -Checking:$checking
+    $line = if ($narrow) { 20 } else { 18 }
+    $buttonWidth = 112
+    $labelWidth = $Width - $buttonWidth - 8
+    $archiveState.Font = $form.Typeface('Segoe UI Semibold', 10)
+    $archiveScope.Font = $archiveTime.Font = $form.Typeface('Segoe UI', 9)
+    $archiveScope.ForeColor = $archiveTime.ForeColor = $palette.secondary
+    Set-BoothCheck $archiveState $display.mark $display.text -Dark:($palette.surface.GetBrightness() -lt 0.5)
+    $archiveState.AccessibleName = "Archive. $($display.text)"
+    $archiveScope.Text = $display.scope
+    $archiveTime.Text = $display.stamp
+    Set-BoothBounds $archiveState $X $Y $labelWidth $line
+    Set-BoothBounds $archiveScope $X ($Y + $line) $labelWidth $line
+    Set-BoothBounds $archiveTime $X ($Y + 2 * $line) $labelWidth $line
+    $description = "$($display.text). $($display.scope). $($display.stamp)."
+    if ($phase -eq 'running') { $description += ' Live backups run separately. Sync after shutdown.' }
+    $changed = $description -cne $archiveButton.AccessibleDescription
+    $archiveButton.Text = $archiveButton.AccessibleName = 'Sync archive'
+    $archiveButton.Tag = $archive.target
+    $archiveButton.Enabled = Test-ArchiveReady $archive.target
+    $archiveButton.AccessibleDescription = $description
+    $archiveButton.Font = $form.Typeface('Segoe UI Semibold', 10)
+    $archiveButton.BackColor = $archiveButton.SurfaceColor = $palette.surface
+    $archiveButton.ForeColor = $archiveButton.FlatAppearance.BorderColor = $palette.link
+    Set-BoothBounds $archiveButton ($X + $labelWidth + 4) ($Y + 5) $buttonWidth 44
+    if ($changed -and $archiveState.IsHandleCreated) {
+        $accessible = $archiveState.AccessibilityObject
+        if ($accessible.PSObject.Methods['RaiseAutomationNotification']) {
+            [void]$accessible.RaiseAutomationNotification('Other','MostRecent',"Archive. $description")
+        }
+    }
+}
+
 function Set-PanelFooter($Rows, [string]$Stamp = '') {
     if (-not $Rows.Count) { $Rows = @(@{ name = 'Host'; result = $phase }) }
     $items = @()
@@ -282,7 +366,29 @@ function Set-PanelFooter($Rows, [string]$Stamp = '') {
     }
     $rail = if ($narrow) { 110 } else { 142 }
     $width = $availableWidth - $rail
-    $y = $frame.footer
+    $archive = $ui.status.archive
+    $y = $frame.footer + $frame.archiveHeight
+    $indicatorWidth = $width
+    foreach ($control in $archiveButton,$archiveState,$archiveScope,$archiveTime) {
+        $control.Visible = [bool]$archive.enabled
+    }
+    if ($archive.enabled) {
+        if ($narrow) { Set-ArchiveFooter 16 $frame.footer $availableWidth }
+        else {
+            $archiveWidth = if ($width -lt 790) { 334 } else { 370 }
+            $indicatorWidth -= $archiveWidth
+            Set-ArchiveFooter (16 + $indicatorWidth) $y $archiveWidth
+        }
+        if ($running -and $archive.message -notlike 'Live backups run separately*') {
+            $Rows += @{ name = 'Archive'; result = 'Live backups run separately. Sync after shutdown.'; informational = $true }
+        }
+        if ($archive.message) {
+            $Rows += @{ name = 'Archive'; result = $archive.message; informational = $true; issue = ($archive.state -eq 'attention') }
+        }
+        foreach ($entry in $archive.details) {
+            $Rows += @{ name = $entry.name; result = $entry.result; informational = $true }
+        }
+    }
     $detailsToggle.Text = 'Details'
     $detailsToggle.AccessibleName = if ($form.DetailsOpen) { 'Details, expanded' } else { 'Details, collapsed' }
     $detailsToggle.Symbol = if ($form.DetailsOpen) { 'details-open' } else { 'details-closed' }
@@ -290,8 +396,8 @@ function Set-PanelFooter($Rows, [string]$Stamp = '') {
     $detailsToggle.ForeColor = $palette.link
     $detailsToggle.Font = $form.Typeface('Segoe UI Semibold', $(if ($narrow) { 10 } else { 13 }))
     $height = $frame.indicatorHeight
-    $cell = [int][Math]::Floor($width / $items.Count)
-    Set-BoothBounds $indicators 16 $Y $width $height
+    $cell = [int][Math]::Floor($indicatorWidth / $items.Count)
+    Set-BoothBounds $indicators 16 $Y $indicatorWidth $height
     Set-BoothBounds $detailsToggle (16 + $width) ($Y + 5) $rail 48
     for ($i = 0; $i -lt 3; $i++) {
         $key = $indicatorList[$i].key
@@ -309,9 +415,15 @@ function Set-PanelFooter($Rows, [string]$Stamp = '') {
         $value.Font = $form.Typeface('Segoe UI Semibold', $(if ($narrow) { 10 } else { 13 }))
         if ($cell -lt 145) {
             $key.TextAlign = $value.TextAlign = 'MiddleLeft'
-            $split = [int]($width * 0.42)
-            Set-BoothBounds $key 1 (3 + $i * 21) ($split - 2) 21
-            Set-BoothBounds $value $split (3 + $i * 21) ($width - $split) 21
+            $split = [int]($indicatorWidth * 0.42)
+            $line = if ($narrow) { 21 } else { 18 }
+            $offset = if ($narrow) { 3 } else { 0 }
+            if (-not $narrow) {
+                $key.Font = $form.Typeface('Segoe UI', 9)
+                $value.Font = $form.Typeface('Segoe UI Semibold', 9)
+            }
+            Set-BoothBounds $key 1 ($offset + $i * $line) ($split - 2) $line
+            Set-BoothBounds $value $split ($offset + $i * $line) ($indicatorWidth - $split) $line
         } else {
             $key.TextAlign = $value.TextAlign = 'TopLeft'
             $x = 8 + $i * $cell
@@ -332,8 +444,8 @@ function Set-ProgressCard {
     $width = $availableWidth - 2 * $x
 
     # Keep the meter and clock still when the current step wraps or Retry appears.
-    $stepHeight = if ($narrow) { 108 } else { 86 }
-    $noticeHeight = if ($narrow) { 80 } else { 56 }
+    $stepHeight = if ($frame.archiveHeight) { 78 } elseif ($narrow) { 108 } else { 86 }
+    $noticeHeight = if ($frame.archiveHeight) { 58 } elseif ($narrow) { 80 } else { 56 }
     $top = [int][Math]::Floor(($frame.height - $stepHeight - $noticeHeight - 90) / 2)
     $timeWidth = if ($narrow) { 110 } else { 136 }
     $operationTitle.Text = if ($starting) { 'Starting Harmoni' } else { 'Stopping Harmoni' }
