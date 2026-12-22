@@ -59,15 +59,15 @@ if ($plan.kind -ne 'parts' -or $plan.state -ne 'available' -or
     ($plan.files.part -join ',') -cne 'release,web,server,config,packages') { throw 'Mixed updates were not grouped correctly.' }
 $sameHost = New-TestBase @()
 $legacy = @{ version = 'v1.0.0'; host_hash = 'a' * 64 }
-if ((Get-HarmoniUpdate 'v2.0.0' $feed $installed.host_hash $installed).hash -cne $plan.hash -or
-    (Get-HarmoniUpdate 'v2.0.0' $feed $sameHost.host_hash $sameHost).kind -ne 'web' -or
-    (Get-HarmoniUpdate 'v2.0.0' $feed $legacy.host_hash $legacy).kind -ne 'host' -or
-    (Get-HarmoniUpdate $tag $feed $installed.host_hash $installed).state -ne 'current') {
+if ((Get-HarmoniUpdate @{version='v2.0.0'} $feed $installed).hash -cne $plan.hash -or
+    (Get-HarmoniUpdate @{version='v2.0.0'} $feed $sameHost).kind -ne 'web' -or
+    (Get-HarmoniUpdate @{version='v2.0.0'} $feed $legacy).kind -ne 'host' -or
+    (Get-HarmoniUpdate @{version=$tag} $feed $installed).state -ne 'current') {
     throw 'The updater chose the wrong path after a prior website-only release.'
 }
 $conflict = New-TestFeed
 $conflict.assets += New-TestAsset "GPBB-Harmoni-Web-$tag-$($installed.host_hash).zip"
-Assert-Rejected { Get-HarmoniUpdate 'v2.0.0' $conflict $installed.host_hash $installed }
+Assert-Rejected { Get-HarmoniUpdate @{version='v2.0.0'} $conflict $installed }
 $fromJson = Get-HarmoniPartPlan ($installed | ConvertTo-Json -Depth 4 | ConvertFrom-Json) ($feed | ConvertTo-Json -Depth 5 | ConvertFrom-Json)
 if ($fromJson.hash -cne $plan.hash) { throw 'Plan identity changed during JSON round trip.' }
 $republished = New-TestFeed

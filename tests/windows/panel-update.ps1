@@ -45,8 +45,13 @@ function Publish-Fixture([int]$Number) {
         Write-File "$tree/$name" "# fixed $name"
     }
     Write-File "$tree/$launcher/Controller.ps1" $(if ($Number -eq 4) { '# changed' } else { '# running' })
-    Write-File "$tree/$launcher/ControlPanel.ps1" "# panel $([Math]::Max(2,$Number))"
-    Write-File "$tree/help/index.html" "Help $([Math]::Max(2,$Number))"
+    # v2 switches websites, v3 changes only the palette, v4 also changes
+    # the controller and v5 combines a panel script change with new sites.
+    Write-File "$tree/$launcher/ControlPanel.ps1" "# panel $([Math]::Max(3,$Number))"
+    Write-File "$tree/help/index.html" "Help $([Math]::Max(3,$Number))"
+    $colour = if ($Number -lt 3) { '#294B73' } else { '#24634F' }
+    Write-File "$tree/shared/theme.css" ":root { --primary: $colour }"
+    Write-JsonFile "$tree/shared/theme.json" @{ day = @{ primary = $colour } }
     $build = @{}
     $site = if ($Number -gt 4) { $Number } else { [Math]::Min($Number,2) }
     foreach ($role in 'viewer','admin','verifier') {
@@ -101,12 +106,11 @@ try {
     $base = Publish-Fixture 1
     $web = [IO.Directory]::CreateDirectory("$av/web/$($base.version)-$($base.revision)").FullName
     $overlay = Publish-Fixture 2
-    $update = Request-HarmoniUpdate $base.version $base.host_hash $base
+    $update = Request-HarmoniUpdate $base $base
     $active = Install-WebUpdate $update (Join-Path $assets $update.filename) $base $web $booth @{}
     if ($active.web_hash -cne $overlay.web_hash) { throw 'Live website fingerprint mismatch.' }
     $target = Publish-Fixture 3
-    $plan = Request-HarmoniUpdate $active.version $base.host_hash $base
-    $plan.active_web_hash = $active.web_hash
+    $plan = Request-HarmoniUpdate $active $base
     $progress = @{}
     $batch = Save-HarmoniParts $plan $progress $av
     if (-not $progress.panelOnly -or [IO.Directory]::GetFiles($batch).Count -ne 2) { throw 'Expected only panel ZIP and release metadata.' }
@@ -124,14 +128,14 @@ try {
     try { [void]$zip.CreateEntry("$launcher/Controller.ps1") } finally { $zip.Dispose() }
     $panel.size = ([IO.FileInfo]$file).Length
     $panel.digest = 'sha256:' + (Get-FileHash $file).Hash.ToLowerInvariant()
-    $bad = Request-HarmoniUpdate $active.version $base.host_hash $base
-    $bad.active_web_hash = $active.web_hash
+    $bad = Request-HarmoniUpdate $active $base
     [void](Save-HarmoniParts $bad @{} $av)
     Assert-PanelBlocked $bad 'another component'
     $panel.size = $original.size
     $panel.digest = $original.digest
     $paths = @("$av/nginx/nginx.conf","$av/operator/controller.json","$av/operator/preferences.json","$web/a.json",
-        "$booth/$launcher/Controller.ps1","$booth/server/main.py","$booth/admin/dist/harmoni-build.json")
+        "$booth/$launcher/Controller.ps1","$booth/server/main.py","$booth/admin/dist/harmoni-build.json",
+        "$booth/$launcher/ControlPanel.ps1","$booth/help/index.html")
     $before = Get-FileHash -LiteralPath $paths
     $recording = [IO.File]::Open("$av/live.wav",'CreateNew','Write','None')
     try {
@@ -142,11 +146,15 @@ try {
     foreach ($prior in $before) {
         if ((Get-FileHash -LiteralPath $prior.Path).Hash -cne $prior.Hash) { throw "Live update changed $($prior.Path)." }
     }
+    if ((Read-JsonFile "$booth/shared/theme.json").day.primary -cne '#24634F' -or
+        [IO.File]::ReadAllText("$booth/shared/theme.css") -cne ':root { --primary: #24634F }') {
+        throw 'The live update did not install both panel and Help colours.'
+    }
     $now = Read-JsonFile "$booth/release.json"
     $stillActive = Get-ActiveWebRelease $now (Get-WebUpdateRoot $now $av)
     if ($now.version -cne $base.version -or $now.panel_version -cne $target.version -or $now.panel_revision -cne $target.revision -or
-        $stillActive.version -cne $active.version -or [IO.File]::ReadAllText("$booth/$launcher/ControlPanel.ps1") -cne '# panel 3' -or
-        (Request-HarmoniUpdate $stillActive.version $now.host_hash $now).state -ne 'current') { throw 'Incorrect installed versions.' }
+        $stillActive.version -cne $active.version -or $now.host_hash -cne $base.host_hash -or
+        (Request-HarmoniUpdate $stillActive $now).state -ne 'current') { throw 'Incorrect installed versions.' }
     $repairHash = (Read-JsonFile "$av/repair-source.json").archive_sha256
     $repair = Get-RepairArchivePath $repairHash
     if ((Get-FileHash $repair).Hash -ine $repairHash) { throw 'Damaged repair archive.' }
@@ -156,7 +164,7 @@ try {
             (Get-FileHash "$booth/$($entry.path)").Hash -ine $entry.sha256) { throw "Repair mismatch for $($entry.path)." }
     }
     [void](Publish-Fixture 4)
-    $mixed = Request-HarmoniUpdate $stillActive.version $now.host_hash $now
+    $mixed = Request-HarmoniUpdate $stillActive $now
     if ('windows' -notin $mixed.changed -or 'panel' -notin $mixed.changed) { throw 'Missed mixed update.' }
     Assert-PanelBlocked $mixed 'changes the host'
     if ((Read-JsonFile "$booth/release.json").panel_version -cne $target.version) { throw 'Forced mixed update installed.' }
@@ -176,7 +184,9 @@ function Get-HarmoniLatestRelease {
 }
 $cached = (Get-Command Save-HarmoniUpdate).ScriptBlock
 function Save-HarmoniUpdate($Asset, $Progress, $Destination) {
-    if ($Asset.part -notin 'release','web','panel') { throw 'Unexpected host component.' }
+    if ($Asset.kind -eq 'web') {
+        $Destination = [IO.Directory]::CreateDirectory((Join-Path $PSScriptRoot 'web-download')).FullName
+    } elseif ($Asset.part -notin 'release','web','panel') { throw 'Unexpected host component.' }
     $path = Join-Path $Destination $Asset.filename
     if (-not [IO.File]::Exists($path)) { [IO.File]::Copy((Join-Path $PSScriptRoot "Assets/$($Asset.filename)"),$path) }
     $local = $Asset.Clone()
@@ -185,15 +195,19 @@ function Save-HarmoniUpdate($Asset, $Progress, $Destination) {
 }
 '@
     Write-File $mock ($source + $offline)
-    foreach ($attempt in 1,2) {
-        $updates = @{path=$mock;root=$web;web=(Get-ActiveWebRelease $release $web);badge='available'}
+    function Wait-FixtureUpdate {
         Start-UpdateTask
         $timer = [Diagnostics.Stopwatch]::StartNew()
         while ($updates.worker -and $timer.Elapsed.TotalSeconds -lt 15) {
             Start-Sleep -Milliseconds 30
             Receive-UpdateTask
         }
-        if ($updates.worker -or $updates.error -or -not (Test-PanelOnlyUpdate) -or
+        if ($updates.worker -or $updates.error) { throw "Update failed or timed out. $($updates.error)" }
+    }
+    foreach ($attempt in 1,2) {
+        $updates = @{path=$mock;root=$web;web=(Get-ActiveWebRelease $release $web);badge='available'}
+        Wait-FixtureUpdate
+        if (-not (Test-PanelOnlyUpdate) -or
             $updates.web.version -cne $combined.version -or $updates.web.web_hash -cne $combined.web_hash) {
             throw "Website switch lost the panel update on attempt $attempt. $($updates.error)"
         }
@@ -201,10 +215,42 @@ function Save-HarmoniUpdate($Asset, $Progress, $Destination) {
     Install-FixturePanel $updates.info
     $latest = Read-JsonFile "$booth/release.json"
     if ($latest.panel_version -cne $combined.version -or $latest.version -cne $base.version -or
-        (Request-HarmoniUpdate $updates.web.version $latest.host_hash $latest).state -ne 'current') {
+        [IO.File]::ReadAllText("$booth/$launcher/ControlPanel.ps1") -cne '# panel 5' -or
+        (Request-HarmoniUpdate $updates.web $latest).state -ne 'current') {
         throw 'Panel and website updates did not converge after a restart.'
     }
-    Write-Output 'Panel-only download, live website and recording continuity, repair and mixed-update safeguards passed.'
+    # Reproduce a repaired PC with only the older bundled sites left. Keep
+    # the host, panel and running session intact throughout website recovery.
+    $release = $latest
+    $before = Get-FileHash -LiteralPath @("$booth/release.json","$booth/$launcher/ControlPanel.ps1","$av/operator/controller.json")
+    [IO.Directory]::Move($web, "$fixture/lost-sites")
+    [void][IO.Directory]::CreateDirectory($web)
+    $bundled = Get-ActiveWebRelease $release $web
+    $restore = Request-HarmoniUpdate $bundled $release
+    if ($restore.kind -ne 'web' -or $restore.version -cne $combined.version) { throw 'A current panel hid missing sites.' }
+    $missingZip = @{tag_name=$feed.tag_name;assets=@($feed.assets | Where-Object name -notlike 'GPBB-Harmoni-Web-*')}
+    $rejected = $false
+    try { [void](Get-HarmoniUpdate $bundled $missingZip $release) } catch { $rejected = $true }
+    if (-not $rejected) { throw 'Website repair must not fall back to setup or claim success.' }
+    foreach ($key in 'panel_revision','panel_web_hash') {
+        $wrong = Read-JsonFile "$booth/release.json"
+        $wrong.$key = '0' * $wrong.$key.Length
+        $rejected = $false
+        try { [void](Install-WebUpdate $restore (Join-Path $assets $restore.filename) $wrong $web $booth @{}) }
+        catch { $rejected = $_.Exception.Message -like '*installed Control Panel*' }
+        if (-not $rejected -or [IO.File]::Exists("$web/a.json")) { throw "Ignored incorrect $key." }
+    }
+    $updates = @{path=$mock;root=$web;web=$bundled;badge='available'}
+    Wait-FixtureUpdate
+    $restored = Get-ActiveWebRelease $release $web
+    if ($restored.incomplete -or $restored.web_hash -cne $combined.web_hash -or $updates.file -or
+        $updates.info.state -ne 'current' -or (Request-HarmoniUpdate $restored $release).state -ne 'current') {
+        throw 'Website recovery did not converge.'
+    }
+    foreach ($prior in $before) {
+        if ((Get-FileHash -LiteralPath $prior.Path).Hash -ine $prior.Hash) { throw "Website recovery changed $($prior.Path)." }
+    }
+    Write-Output 'Live theme updates, website recovery, recording continuity and mixed-update safeguards passed.'
 } finally {
     if ([IO.Path]::GetFullPath($fixture) -ceq "$temp\$leaf" -and [IO.Directory]::Exists($fixture)) {
         Remove-Item -LiteralPath $fixture -Recurse -Force

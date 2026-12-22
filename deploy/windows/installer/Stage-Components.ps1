@@ -173,14 +173,17 @@ function New-HarmoniComponentStage($Plan, [string]$Downloads, [string]$Cache, [s
             if ((Get-HarmoniPartsHostHash $parts) -cne $release.host_hash -or $parts.panel -cne $release.parts.panel) {
                 throw 'The update also changes files outside the Control Panel. Stop Harmoni before installing.'
             }
-            foreach ($name in 'ControlPanel.ps1','PanelLayout.ps1','Settings.ps1','DisplayForm.cs','UpdateView.ps1') {
-                if (-not $state.names.Contains("deploy/windows/launcher/$name")) { throw "Missing panel file $name." }
+            foreach ($name in 'deploy/windows/launcher/ControlPanel.ps1','deploy/windows/launcher/PanelLayout.ps1',
+                'deploy/windows/launcher/Settings.ps1','deploy/windows/launcher/DisplayForm.cs',
+                'deploy/windows/launcher/UpdateView.ps1','shared/theme.json','shared/theme.css') {
+                if (-not $state.names.Contains($name)) { throw "Missing panel file $name." }
             }
             # Retain the version and revision used for nginx and its active
             # sites. Only the panel identity advances.
             $installed = $Base | ConvertTo-Json -Depth 12 | ConvertFrom-Json
             $installed | Add-Member -Force -NotePropertyMembers @{
                 panel_version = $release.version; panel_revision = $release.revision
+                panel_web_hash = $release.web_hash
             }
             $installed.parts.panel = $release.parts.panel
             $manifest = Join-Path $state.package 'release.json'

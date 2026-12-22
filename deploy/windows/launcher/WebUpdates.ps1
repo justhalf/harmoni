@@ -8,6 +8,23 @@ function Get-WebUpdateRoot($HostRelease, [string]$DataRoot) {
     if ([IO.Directory]::Exists($root)) { return $root }
 }
 
+function Test-WebFiles([string]$Root, [string]$Slot, $Assets) {
+    foreach ($role in 'viewer','admin','verifier') {
+        foreach ($name in 'index.html','harmoni-build.json') {
+            if (-not [IO.File]::Exists("$Root/$Slot/$role/$name")) { return $false }
+        }
+    }
+    if (-not [IO.File]::Exists("$Root/$Slot/viewer/viewer-worker.js")) { return $false }
+    # Only check assets supplied by the live update. Other assets are served
+    # from Program Files and maintained by the Windows installer.
+    if ($Assets.Count -gt 1024) { return $false }
+    foreach ($name in $Assets) {
+        if ($name -isnot [string] -or $name -cnotmatch '\A(viewer|admin|verifier)/assets/[A-Za-z0-9][A-Za-z0-9._-]{0,119}\z' -or
+            -not [IO.File]::Exists("$Root/files/$name")) { return $false }
+    }
+    return $true
+}
+
 function Get-ActiveWebRelease($HostRelease, [string]$WebRoot) {
     if ($WebRoot) {
         # This order is also used by nginx. Readers never hold up a switch.
@@ -22,13 +39,33 @@ function Get-ActiveWebRelease($HostRelease, [string]$WebRoot) {
                 } finally { $stream.Dispose() }
                 if ($active.host_hash -ceq $HostRelease.host_hash -and
                     $active.version -cmatch '\Av?\d{1,8}\.\d{1,8}\.\d{1,8}\z' -and
-                    $active.revision -cmatch '\A[a-f0-9]{40}\z') { return $active }
+                    $active.revision -cmatch '\A[a-f0-9]{40}\z') {
+                    # Keep the version even if files disappeared. An older release
+                    # must never replace a newer site just because it needs repair.
+                    if (-not (Test-WebFiles $WebRoot $slot $active.assets)) {
+                        $active | Add-Member -Force -NotePropertyName incomplete -NotePropertyValue $true
+                    }
+                    return $active
+                }
                 break
             } catch [IO.FileNotFoundException] { continue }
             catch { break }
         }
     }
     return $HostRelease
+}
+
+# A panel restart leaves the bundled websites and host version intact.
+# The active sites may be older than the panel but identical in content.
+function Test-WebRecovery($Base, $Active, [string]$Tag) {
+    if (-not $Base.version -or -not (Test-NewerRelease $Base.version $Tag)) { return $false }
+    if ($Base.panel_version -ceq $Tag) {
+        return $Base.panel_web_hash -cmatch '\A[a-f0-9]{64}\z' -and $Base.panel_revision -cmatch '\A[a-f0-9]{40}\z' -and
+            ($Active.version -ceq $Tag -or (Test-NewerRelease $Active.version $Tag)) -and
+            ($Active.incomplete -or $Active.web_hash -cne $Base.panel_web_hash)
+    }
+    return $Active.incomplete -and $Active.version -ceq $Tag -and
+        (-not $Base.panel_version -or (Test-NewerRelease $Base.panel_version $Tag))
 }
 
 function Test-WebBuild($Actual, $Expected) {
@@ -124,8 +161,9 @@ function Install-WebUpdate($Update, [string]$File, $HostRelease, [string]$WebRoo
     $guard = [IO.File]::Open((Join-Path $WebRoot 'update.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
     try {
         $current = Get-ActiveWebRelease $HostRelease $WebRoot
-        if (-not (Test-NewerRelease $current.version $Update.version) -or
-            ($HostRelease.panel_version -and -not (Test-NewerRelease $HostRelease.panel_version $Update.version))) {
+        $recover = Test-WebRecovery $HostRelease $current $Update.version
+        if (-not $recover -and (-not (Test-NewerRelease $current.version $Update.version) -or
+            ($HostRelease.panel_version -and -not (Test-NewerRelease $HostRelease.panel_version $Update.version)))) {
             throw 'The website version changed. Check again.'
         }
         # Compare future panel releases with what is actually being served,
@@ -142,9 +180,18 @@ function Install-WebUpdate($Update, [string]$File, $HostRelease, [string]$WebRoo
         if ($Update.web_hash -and ($active.web_hash -cne $Update.web_hash -or $active.revision -cne $Update.revision)) {
             throw 'The websites do not match the selected Control Panel release.'
         }
+        if ($recover -and $HostRelease.panel_version -ceq $Update.version -and
+            ($active.web_hash -cne $HostRelease.panel_web_hash -or $active.revision -cne $HostRelease.panel_revision)) {
+            throw 'The websites do not match the installed Control Panel release.'
+        }
+        if ($recover -and $current.version -ceq $Update.version -and $HostRelease.panel_version -cne $Update.version -and
+            ($active.web_hash -cne $current.web_hash -or $active.revision -cne $current.revision)) {
+            throw 'The replacement websites do not match the active release.'
+        }
         $a = Join-Path $WebRoot 'a.json'
         $b = Join-Path $WebRoot 'b.json'
         $slot = if ([IO.File]::Exists($b) -or -not [IO.File]::Exists($a)) { 'a' } else { 'b' }
+        $assets = [Collections.Generic.List[string]]::new()
         foreach ($name in $package.files.Keys) {
             $bytes = $package.files[$name]
             if ($name -match '^([^/]+)/assets/') {
@@ -154,10 +201,14 @@ function Install-WebUpdate($Update, [string]$File, $HostRelease, [string]$WebRoo
                     if (-not [Linq.Enumerable]::SequenceEqual([IO.File]::ReadAllBytes($original), $bytes)) {
                         throw 'A bundled website asset has different content. The current sites are unchanged.'
                     }
-                } else { Write-WebFile $WebRoot "files/$name" $bytes -Immutable }
+                } else {
+                    Write-WebFile $WebRoot "files/$name" $bytes -Immutable
+                    $assets.Add($name)
+                }
             } else { Write-WebFile $WebRoot "$slot/$name" $bytes }
         }
         if ($Progress.cancelled) { throw 'Update cancelled.' }
+        $active.assets = $assets.ToArray()
         $marker = [Text.Encoding]::UTF8.GetBytes(($active | ConvertTo-Json -Compress))
         # A single atomic marker operation switches all three entry points.
         # When B is serving, A is fully prepared before B is unselected.

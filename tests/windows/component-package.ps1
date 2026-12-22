@@ -12,9 +12,10 @@ $layout = [ordered]@{
     ffmpeg = 'tools/ffmpeg.exe','tools/ffprobe.exe','licenses/FFmpeg-LICENSE.txt'
     windows = 'Install Harmoni.cmd','deploy/windows/launcher/Open-Harmoni.exe','deploy/windows/launcher/Controller.ps1',
         'deploy/windows/launcher/Updates.ps1','deploy/windows/launcher/SettingsStore.ps1','deploy/windows/launcher/PanelCommands.ps1','deploy/windows/installer/Install-Harmoni.ps1',
-        'deploy/windows/launcher/Common.ps1','deploy/windows/package/ControlPanelLauncher.cs','shared/theme.css','tools/WinSW.exe','licenses/winsw-LICENSE.txt'
+        'deploy/windows/launcher/Common.ps1','deploy/windows/package/ControlPanelLauncher.cs','shared/brand/assets/harmoni.ico','tools/WinSW.exe','licenses/winsw-LICENSE.txt'
     panel = 'deploy/windows/launcher/ControlPanel.ps1','deploy/windows/launcher/Settings.ps1','deploy/windows/launcher/DisplayForm.cs',
-        'deploy/windows/launcher/PanelLayout.ps1','deploy/windows/launcher/UpdateView.ps1','help/index.html','help/images/viewer-day.png'
+        'deploy/windows/launcher/PanelLayout.ps1','deploy/windows/launcher/UpdateView.ps1','help/index.html','help/images/viewer-day.png',
+        'shared/theme.css','shared/theme.json'
     web = 'admin/dist/index.html','client/dist/index.html','verifier/dist/index.html'
     metadata = 'deploy/windows/package/components.json'
 }
@@ -61,7 +62,8 @@ try {
     foreach ($bad in '../server/main.py','/nginx/nginx.exe','deployment','server/./main.py','tools/../server/main.py',
         'runtime/site-packages/CON.txt','runtime/site-packages/foo:bar','runtime/site-packages//a','server\main.py',
         'runtime/site-packages/bin/tool.exe','runtime/site-packages/module/__pycache__/mod.pyc',
-        'connector/token.txt','services/unknown.exe','operator/preferences.json','site-profile.json','shared/web-fields.css') {
+        'connector/token.txt','services/unknown.exe','operator/preferences.json','site-profile.json','shared/web-fields.css',
+        'shared/theme.json.ps1','shared/theme.css/extra','shared/theme.js') {
         Assert-Rejected { Get-HarmoniFilePart $bad }
     }
     Assert-Rejected { Get-HarmoniPartHashes ($files + $files[0]) }

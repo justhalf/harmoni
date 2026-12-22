@@ -26,6 +26,8 @@ The Control Panel checks stable GitHub Releases at startup and every five minute
 
 **Control Panel and websites together.** Harmoni applies the compatible website update first. You can restart the panel whenever you are ready. Declining Windows approval leaves the new websites active and the panel update available for another attempt.
 
+**Missing website files.** Choose **Updates → Check now**. Harmoni checks the active websites separately from the panel. If files are missing from a live website update, or a repair restored older bundled sites, Harmoni can download the matching website package again while hosting. An older website version with identical content needs no download. If the entire protected website folder is missing, stop hosting and run **Maintenance → Repair installation** to recreate it, then check for updates again.
+
 **Any release that changes the host.** Finish the session, wait for recording export and stop Harmoni. Choose **Close panel and install** and approve the Windows prompt. Keep the PC online while setup rechecks the selected release with GitHub. Reopen the panel, check the versions and test the sites. The Control Panel never stops a live session to install an update.
 
 The panel downloads a small release record and the components that changed. A host release installs together with its matching websites and panel. Setup rebuilds the offline repair package locally using verified files from the previous repair archive. Allow space for the temporary unpacked package, backups and the new repair archive.
@@ -38,14 +40,14 @@ The panel downloads a small release record and the components that changed. A ho
 | Python runtime | Update the embedded interpreter independently of the libraries. |
 | nginx or cloudflared | Update each tool independently while the dedicated services are stopped. Keep the connector token. |
 | FFmpeg | Replace the media tools after shutdown. |
-| Control Panel | Install the view and offline Help while hosting. Restart only the panel. |
-| Windows application | Stop Harmoni before changing the controller, installer, settings storage or shared files. |
+| Control Panel | Install the view, shared theme colours and offline Help while hosting. Restart only the panel. |
+| Windows application | Stop Harmoni before changing the controller, installer, settings storage or installer artwork. |
 
 If verification fails, setup keeps the previous version or restores the files it replaced. If panel setup closes unexpectedly, reopen the Control Panel and accept the prompt to restore its previous files. Hosting can continue during panel recovery. For an interrupted host update, follow the repair prompt before hosting. A missing or damaged repair archive requires the full installer.
 
 ## Publish a stable release
 
-The Control Panel has its own small ZIP. The panel view, settings and update dialogs, display helpers and offline Help belong there. Keep command dispatch, storage, controller logic and update installation in the Windows component. A new view must work with its matching host interface. Changes to that interface belong in the same release as the affected controller code.
+The Control Panel has its own small ZIP. The panel view, settings and update dialogs, display helpers, `shared/theme.json`, `shared/theme.css` and offline Help belong there. If a palette change also changes the compiled website styles, Harmoni updates both views while hosting. Keep command dispatch, storage, controller logic and update installation in the Windows component. A new view must work with its matching host interface. Changes to that interface belong in the same release as the affected controller code.
 
 The panel fingerprint is independent of the host fingerprint used for website compatibility. For a live panel restart, the updater verifies that only this component changed and the target websites match the active content, including any previous website update. The elevated installer checks the archive against the panel file list and the full set of release fingerprints before replacing files. A booth that skipped a host change still needs to shut down.
 
