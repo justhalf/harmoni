@@ -33,7 +33,6 @@ function Write-HealthLog($Event) { if ($Event.Contains($token)) { throw 'Leaked 
 function Wait-Checked($Probe) {
     $response = $null
     do { Start-Sleep -Milliseconds 25; $response = Receive-BoothArchiveCheck $Probe } until ($response)
-    if (-not $response.ok -and $response.error) { Write-Host ("Synthetic check. " + $response.error) }
     return $response.ok
 }
 function Assert-Declined([scriptblock]$Action) {

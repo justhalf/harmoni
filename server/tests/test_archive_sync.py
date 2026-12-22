@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 from uuid import uuid4
@@ -196,3 +197,46 @@ def test_only_anonymous_viewer_can_check_readiness(monkeypatch: pytest.MonkeyPat
     assert client.post(url).status_code == 405
     monkeypatch.setattr(main.app.state, "hosting_draining", True)
     assert client.get(url).json() == {"status": "OFFLINE"}
+
+
+def test_d1_down_during_shutdown_recovers_without_worker(booth: ServiceStore, tmp_path: Path,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    attempted = threading.Event()
+
+    def offline(*args: Any, **kwargs: Any) -> None:
+        attempted.set()
+        raise httpx.ConnectTimeout("offline")
+
+    monkeypatch.setattr(archive_sync, "check_live_run", lambda *_: True)
+    monkeypatch.setattr(httpx, "post", offline)
+    live = LiveArchive(tmp_path, PROFILE, "current")
+    booth.journal = live.journal
+    live.marker.touch()
+    live.start()
+    try:
+        assert attempted.wait(5)
+        sid = start(booth, "KU1")
+        booth.append_passage(sid, "Perkara ini", "This matter")
+        end(booth, sid, close=True)
+        live.finish(1)
+    finally:
+        live.stop()
+    status = execute("status", PROFILE, tmp_path)
+    assert status["state"] == "pending" and not status["confirmed"]
+    db = install_d1(monkeypatch)
+    assert execute("sync", request(tmp_path), tmp_path)["state"] == "synced"
+    assert db.execute("SELECT mode FROM authority").fetchone()[0] == "ARCHIVE"
+
+
+def test_recover_interruption_after_a_confirmed_day(booth: ServiceStore, tmp_path: Path,
+                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    install_d1(monkeypatch)
+    end(booth, start(booth, "KU1"), close=True)
+    assert execute("sync", request(tmp_path), tmp_path)["state"] == "synced"
+    sid = start(booth, "KU1", day="2026-12-27")
+    booth.append_passage(sid, "Aku", "I")
+    booth.journal = LiveArchive(tmp_path, PROFILE, "next").journal
+    booth.reconcile_interrupted("next")
+    entry, = booth.journal.pending()
+    service = json.loads(entry["payload"])["service"]
+    assert service["sid"] == sid and service["held"] and service["interrupted"]
