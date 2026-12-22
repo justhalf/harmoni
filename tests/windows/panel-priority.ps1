@@ -151,6 +151,18 @@ if ($unknown.text -cne 'Confirmation pending' -or $unknown.scope -ne 'KU1 and KU
     throw 'An unknown receipt invented coverage or a verified time lost the Singapore date.'
 }
 Write-Output 'Stopped archive requests, lost replies, live priority and confirmed Singapore time passed.'
+if (@(Get-ArchivePages @{}).Count -or @(Get-ArchivePages @{ enabled = $true; details = @() }).Count) {
+    throw 'Empty or disabled archives must not add a page.'
+}
+$entries = @(foreach ($result in 'Synced','Pending','Needs attention','Confirmation pending') {
+    @{ name = '2026-12-20 Christmas & Thanksgiving'; result = $result }
+})
+$pages = @(Get-ArchivePages @{ enabled = $true; details = $entries })
+if ($pages.Count -ne 2 -or $pages[0].items.Count -ne 3 -or $pages[1].items.Count -ne 1 -or
+    $pages[0].items[1].name -cne 'Christmas & Thanksgiving' -or $pages[0].items[2].result -ne 'Needs attention' -or
+    $pages[1].items[0].result -ne 'Confirmation pending' -or $pages[1].id -eq $pages[0].id) {
+    throw 'Named services, duplicate names or extra entries were lost.'
+}
 if ($DispatcherOnly) { return }
 
 # Construct the real controls without running startup, timers, or the message
@@ -214,8 +226,16 @@ function Assert-DetailsPage {
     foreach ($child in $summary.Controls) {
         if (Test-VisibleInPanel $child) { Assert-FitsParent $child }
     }
-    foreach ($control in $detailPrev, $detailPage, $detailNext) {
-        if (Test-VisibleInPanel $control) { Assert-FitsParent $control }
+    if (Test-VisibleInPanel $archiveStrip) {
+        $shown = @($archiveStrip.Controls | Where-Object { Test-VisibleInPanel $_ })
+        foreach ($control in $shown) {
+            Assert-FitsParent $control
+            foreach ($other in $shown) {
+                if ($control -ne $other -and $control.Bounds.IntersectsWith([Drawing.Rectangle]::Inflate($other.Bounds,-1,-1))) {
+                    throw "Archive overlap between $($control.Text) and $($other.Text)."
+                }
+            }
+        }
     }
 }
 $panelReference = @{}
@@ -267,15 +287,15 @@ function Assert-DetailsLayout {
         throw "Details did not show current information after refresh during $($ui.status.phase)."
     }
     Assert-DetailsPage
-    if ((Test-VisibleInPanel $detailNext) -and $detailNext.Enabled) {
-        Invoke-DetailsClick $detailNext
+    if ((Test-VisibleInPanel $detailPager.next) -and $detailPager.next.Enabled) {
+        Invoke-DetailsClick $detailPager.next
         Show-Status
         if ($ui.detailsPage -ne 1 -or (Test-VisibleInPanel $summaryRows[0].value) -or
-            -not (Test-VisibleInPanel $detailPrev) -or -not $detailPrev.Enabled) {
+            -not (Test-VisibleInPanel $detailPager.prev) -or -not $detailPager.prev.Enabled) {
             throw 'Details did not retain its second page on refresh.'
         }
         Assert-DetailsPage
-        Invoke-DetailsClick $detailPrev
+        Invoke-DetailsClick $detailPager.prev
         if ($ui.detailsPage -ne 0 -or -not (Test-VisibleInPanel $summaryRows[0].value)) {
             throw 'Could not return to the first page of Details.'
         }
@@ -538,7 +558,7 @@ try {
             $syncBounds = $archiveButton.Bounds
             Assert-DetailsLayout
             if ($archiveButton.Text -ne 'Sync archive' -or $archiveScope.Text -ne '20 Dec KU2 pending' -or
-                $archiveTime.Text -notlike 'Last synced*SGT' -or $summaryRows[2].key.Text -ne '2026-12-20 KU2' -or
+                $archiveTime.Text -notlike 'Last synced*SGT' -or $archiveCells[1].value.AccessibleName -ne 'KU2. Pending' -or
                 $archiveState.Bounds.IntersectsWith($indicators.Bounds) -or $archiveButton.Bounds.IntersectsWith($detailsToggle.Bounds)) {
                 throw 'The archive obscured the other checks or lost an outstanding service.'
             }
@@ -573,6 +593,95 @@ try {
     Show-Status
     if ((Test-VisibleInPanel $archiveButton) -or (Test-VisibleInPanel $archiveState) -or
         (Test-VisibleInPanel $archiveScope) -or (Test-VisibleInPanel $archiveTime)) { throw 'Disabled archive is visible.' }
+    # Archive navigation is local to the strip. Exercise the real controls
+    # with enough room for all six setup checks, including the stacked view.
+    $oldSetup = $ui.setup
+    $ui.setup = @{ complete = $true; canStart = $true; rows = @(foreach ($n in 1..6) {
+        @{ name = "Setup $n"; result = 'Ready'; check = 'passed' }
+    }) }
+    $twoDays = $archiveFixture.Clone()
+    $twoDays.state = 'partial'
+    $twoDays.scope = '2 days'
+    $twoDays.service_date = '2026-12-13'
+    $twoDays.total = 4
+    $twoDays.confirmed = 3
+    $twoDays.details = @(
+        @{ name = '2026-12-13 KU1'; result = 'Synced' }
+        @{ name = '2026-12-13 KU2'; result = 'Synced' }
+        @{ name = '2026-12-13 Handoff'; result = 'Confirmation pending' }
+    ) + $archiveFixture.details
+    $sent.Clear()
+    foreach ($size in @(@(1040,96),@(350,96),@(750,120),@(1040,192))) {
+        $width,$dpi = $size
+        $form.FitDisplay($dpi,[Drawing.Rectangle]::new(0,0,2600,2200),[Drawing.Point]::Empty)
+        $form.ClientSize = [Drawing.Size]::new(($width * $dpi / 96),(590 * $dpi / 96))
+        $form.PerformLayout()
+        foreach ($appearance in 'Day','Night') {
+            $ui.status.archive = $twoDays
+            Show-Status
+            Invoke-DetailsClick $detailsToggle
+            Assert-DetailsPage
+            $open = $form.Bounds
+            if (-not (Test-VisibleInPanel $archiveStrip) -or (Test-VisibleInPanel $detailPager.next) -or
+                $archiveTitle.Text -notlike 'Archive*13 Dec 2026' -or $archiveCells[1].value.AccessibleName -ne 'KU2. Synced' -or
+                $archiveCells[2].value.AccessibleName -ne 'Handoff. Confirmation pending' -or
+                $archivePager.prev.Enabled -or -not $archivePager.next.Enabled -or $archivePager.label.Text -ne '1 / 2' -or
+                [Math]::Abs($summary.Right - $detailsToggle.Right) -gt 1 -or $archiveStrip.Width -ne $summary.Width -or
+                $archivePager.label.AccessibleName -notlike 'Archive*13 Dec 2026*page 1 of 2' -or
+                ($width -eq 1040 -and $form.DetailsHeight -ne 176)) {
+                throw "Wrong archive strip or setup grid at $width, $dpi DPI, $appearance."
+            }
+            $fixed = @{}
+            foreach ($control in @($archiveButton,$detailsToggle,$archiveStrip,$archivePager.next,$archivePager.prev) +
+                @($summaryRows[0..5] | ForEach-Object { $_.key; $_.dot; $_.value })) {
+                $fixed[$control] = $control.Bounds
+            }
+            Invoke-DetailsClick $archivePager.next
+            Show-Status
+            Assert-DetailsPage
+            foreach ($control in $fixed.Keys) {
+                Assert-StableBounds $control $fixed[$control]
+                if (-not (Test-VisibleInPanel $control)) { throw 'Paging hid a fixed control.' }
+            }
+            if ($archiveTitle.Text -notlike '*20 Dec 2026' -or $archiveCells[1].value.AccessibleName -ne 'KU2. Pending' -or
+                $archivePager.next.Enabled -or -not $archivePager.prev.Enabled -or $archivePager.label.Text -ne '2 / 2' -or
+                $archiveState.Text -notlike '*3 of 4' -or $archiveButton.Tag -ne 'known' -or $form.Bounds -ne $open -or $sent.Count) {
+                throw 'Archive navigation lost the selected date, moved the window or affected sync.'
+            }
+            Invoke-DetailsClick $archivePager.prev
+            if ($archiveTitle.Text -notlike '*13 Dec 2026') { throw 'The earlier date is not reachable.' }
+            Invoke-DetailsClick $archivePager.next
+            $ui.status.archive = $archiveFixture
+            Show-Status
+            if ($archiveTitle.Text -notlike '*20 Dec 2026' -or (Test-VisibleInPanel $archivePager.next) -or
+                (Test-VisibleInPanel $archivePager.prev) -or (Test-VisibleInPanel $archivePager.label)) {
+                throw 'A single archive date retained pagination.'
+            }
+            $ui.status.archive = $twoDays
+            Show-Status
+            if ($archiveTitle.Text -notlike '*20 Dec 2026') { throw 'Polling changed the selected archive date.' }
+            Invoke-DetailsClick $detailsToggle
+            $ui.status.archive = $null
+            Show-Status
+            Invoke-DetailsClick $detailsToggle
+            if ((Test-VisibleInPanel $archiveStrip) -or (Test-VisibleInPanel $archivePager.next) -or
+                ($width -eq 1040 -and $form.DetailsHeight -ne 132)) { throw 'Disabled archive reserved space.' }
+            Invoke-DetailsClick $detailsToggle
+        }
+    }
+    $form.FitDisplay(96,[Drawing.Rectangle]::new(0,0,1366,720),[Drawing.Point]::Empty)
+    $form.ClientSize = [Drawing.Size]::new(1024,560)
+    $form.PerformLayout()
+    $ui.status.archive = $twoDays
+    Show-Status
+    Invoke-DetailsClick $detailsToggle
+    Assert-DetailsPage
+    if (-not (Test-VisibleInPanel $archiveStrip) -or (Test-VisibleInPanel $detailPager.next) -or
+        -not (Test-VisibleInPanel $summaryRows[5].value)) { throw 'The standard booth hid setup checks.' }
+    Invoke-DetailsClick $detailsToggle
+    $ui.status.archive = $null
+    $ui.setup = $oldSetup
+    Write-Output 'Independent archive paging, status refresh and hidden strip checks passed.'
     $appearance = 'Day'
     $route = @{ local = 'ready'; public = 'ready'; local_checked_at = [DateTimeOffset]::UtcNow; public_checked_at = [DateTimeOffset]::UtcNow.AddMinutes(-4) }
     if ((Get-RouteDisplay $route 'Local').check -ne 'passed' -or (Get-RouteDisplay $route 'Public').check -ne 'pending' -or

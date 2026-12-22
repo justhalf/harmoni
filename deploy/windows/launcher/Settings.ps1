@@ -134,7 +134,7 @@ function Get-BoothSetup {
         @{ name = 'Windows components'; result = 'Installed for this AV account'; action = 'guide'; label = 'Setup guide' }
         @{ name = 'GPBB tunnel'; action = 'tunnel'; issue = -not $checks.tunnel
            label = if ($checks.tunnel) { 'Manage tunnel' } else { 'Configure tunnel' }
-           result = if ($checks.tunnel) { 'Token saved. Check public routes when hosting.' } else { 'Connector token required for public access' } }
+           result = if ($checks.tunnel) { 'Token saved. Test links when hosting.' } else { 'Connector token required for public access' } }
         @{ name = 'Access and Soniox key'; action = 'access'; label = 'Set access'; issue = -not $checks.key
            result = if (-not $checks.access) { 'Save access for this Windows profile' }
                     elseif (-not $checks.regionValid) { 'Choose a valid Soniox region' }

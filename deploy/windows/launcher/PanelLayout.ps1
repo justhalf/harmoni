@@ -78,6 +78,7 @@ function Set-PanelHeader($Title, $Phase, $Palette, [int]$Width) {
 
 function Switch-PanelDetails {
     $ui.detailsPage = 0
+    $ui.archivePage = $null
     $request = if ($form.DetailsOpen) { 0 } else { $ui.detailsRequest }
     $form.SetDetailsHeight($request)
     Show-Status
@@ -325,6 +326,140 @@ function Set-ArchiveFooter([int]$X, [int]$Y, [int]$Width) {
     }
 }
 
+# The controller supplies display names in receipt order, prefixed with the
+# service date. Keep duplicates and custom service names. A normal day fits
+# KU1, KU2 and the handoff. Extra services continue on the same date.
+function Get-ArchivePages($Archive) {
+    if (-not $Archive.enabled) { return }
+    $days = [ordered]@{}
+    foreach ($entry in $Archive.details) {
+        $name = [string]$entry.name
+        $date = ''
+        if ($name -match '^([0-9]{4}-[0-9]{2}-[0-9]{2}) (.+)$') {
+            $date = $Matches[1]
+            $name = $Matches[2]
+        }
+        if (-not $days.Contains($date)) { $days[$date] = [Collections.Generic.List[object]]::new() }
+        $days[$date].Add(@{ name = $name; result = $entry.result })
+    }
+    foreach ($date in $days.Keys) {
+        $items = $days[$date]
+        $day = [DateTime]::MinValue
+        $culture = [cultureinfo]::InvariantCulture
+        $title = 'Archive'
+        if ([DateTime]::TryParseExact($date, 'yyyy-MM-dd', $culture, 'None', [ref]$day)) {
+            $title += " $([char]0x00B7) " + $day.ToString('d MMM yyyy', $culture)
+        } elseif ($date) { $title += " $date" }
+        for ($i = 0; $i -lt $items.Count; $i += 3) {
+            @{ id = "$date/$i"; title = $title; items = $items.GetRange($i, [Math]::Min(3, $items.Count - $i)) }
+        }
+    }
+}
+
+function New-PanelPager($Parent, $Subject) {
+    $prev = [Harmoni.ActionButton]::new()
+    $next = [Harmoni.ActionButton]::new()
+    $label = [Windows.Forms.Label]::new()
+    $label.TextAlign = 'MiddleCenter'
+    $prev.Text = [char]0x2039
+    $next.Text = [char]0x203A
+    $prev.AccessibleName = "Previous $Subject"
+    $next.AccessibleName = "Next $Subject"
+    $Parent.Controls.AddRange(@($prev,$label,$next))
+    return @{ prev = $prev; next = $next; label = $label }
+}
+
+function Set-PanelPager($Pager, [int]$Index, [int]$Count, [int]$Right, [int]$Top, [int]$Size, [string]$Scope = 'Checks') {
+    $prev, $label, $next = $Pager.prev, $Pager.label, $Pager.next
+    # Disabling a focused arrow otherwise lets WinForms move focus to a
+    # different action. Never take focus from elsewhere during a refresh.
+    $focused = $prev.Focused -or $next.Focused
+    if ($focused -and $Count -le 1) { [void]$detailsToggle.Focus() }
+    $prev.Visible = $label.Visible = $next.Visible = $Count -gt 1
+    if ($Count -le 1) { return }
+    $label.Text = if ($Count -gt 9) { "$($Index + 1)/$Count" } else { "$($Index + 1) / $Count" }
+    $label.AccessibleName = "$Scope, page $($Index + 1) of $Count"
+    $prev.AccessibleDescription = $next.AccessibleDescription = $label.AccessibleName
+    $label.Font = $form.Typeface('Segoe UI Semibold', $(if ($Count -gt 9) { 9 } else { 10 }))
+    $label.ForeColor = $palette.text
+    if ($Index -gt 0) { $prev.Enabled = $true }
+    if ($Index -lt $Count - 1) { $next.Enabled = $true }
+    if ($Index -eq 0) {
+        if ($prev.Focused) { [void]$next.Focus() }
+        $prev.Enabled = $false
+    } elseif ($Index -eq $Count - 1) {
+        if ($next.Focused) { [void]$prev.Focus() }
+        $next.Enabled = $false
+    }
+    foreach ($button in $prev,$next) {
+        $button.ScaleFactor = $boothScale
+        $button.Font = $form.Typeface('Segoe UI Semibold', 14)
+        $button.BackColor = $palette.field
+        $button.ForeColor = $button.FlatAppearance.BorderColor = $palette.link
+    }
+    Set-BoothBounds $prev ($Right - 110) $Top $Size $Size
+    Set-BoothBounds $label ($Right - 110 + $Size) $Top (110 - 2 * $Size) $Size
+    Set-BoothBounds $next ($Right - $Size) $Top $Size $Size
+}
+
+function Set-ArchiveStrip($Pages, [int]$Width, [int]$Top, [int]$Height) {
+    $archiveStrip.Visible = $Height -gt 0
+    if (-not $Height) { return }
+    # Track the date itself, not its old index, as confirmed days drop out.
+    $index = [Math]::Max(0, [array]::IndexOf([array]$Pages.id, $ui.archivePage))
+    $page = $Pages[$index]
+    $ui.archivePage = $page.id
+    $archiveStrip.BackColor = if ([Windows.Forms.SystemInformation]::HighContrast) { $palette.field }
+        elseif ($palette.field.GetBrightness() -lt 0.5) { $palette.surface }
+        else { [Drawing.ColorTranslator]::FromHtml('#EDF4FA') }
+    Set-BoothBounds $archiveStrip 0 $Top $Width $Height
+    $archiveTitle.Text = $page.title
+    $archiveTitle.ForeColor = $palette.link
+    $archiveTitle.Font = $form.Typeface('Segoe UI Semibold', 10)
+    $right = $Width - 10
+    $inline = $Height -eq 44
+    $heading = if ($inline) { 44 } else { 38 }
+    Set-PanelPager $archivePager $index $Pages.Count $right (($heading - 32) / 2) 32 $page.title
+    if ($Pages.Count -gt 1) {
+        $archivePager.prev.Tag = if ($index -gt 0) { $Pages[$index - 1].id }
+        $archivePager.next.Tag = if ($index + 1 -lt $Pages.Count) { $Pages[$index + 1].id }
+        $right -= 116
+    }
+    $left = if ($inline) { 210 } else { 10 }
+    Set-BoothBounds $archiveTitle 10 0 $(if ($inline) { 196 } else { $right - 10 }) $heading
+    $stack = $Width -lt 650
+    $y = if ($inline) { 0 } else { $heading }
+    $h = if ($stack) { 22 } else { 44 }
+    if (-not $inline) { $right = $Width - 10 }
+    # Give the last entry extra room for the handoff confirmation.
+    $cell = [int][Math]::Floor(($right - $left - 70) / $page.items.Count)
+    for ($i = 0; $i -lt $archiveCells.Count; $i++) {
+        $key, $value = $archiveCells[$i].key, $archiveCells[$i].value
+        $key.Visible = $value.Visible = $i -lt $page.items.Count
+        if ($i -ge $page.items.Count) { continue }
+        $item = $page.items[$i]
+        $key.Text = $item.name
+        $key.ForeColor = $palette.text
+        $key.Font = $value.Font = $archiveTitle.Font
+        $mark, $ink = switch ($item.result) {
+            'Synced'          { 0x25CF, $palette.live }
+            'Needs attention' { 0x2717, $palette.fault }
+            default           { 0x25CB, $palette.caution }
+        }
+        $value.Text = "$([char]$mark)  $($item.result)"
+        $value.ForeColor = $ink
+        $value.AccessibleName = "$($item.name). $($item.result)"
+        $end = if ($stack -or $i -eq $page.items.Count - 1) { $right } else { $left + $cell }
+        $labelWidth = if ($stack) { $end - $left - 182 }
+            elseif ($item.name -in 'KU1','KU2') { 42 }
+            elseif ($item.name -eq 'Handoff') { 74 }
+            else { [Math]::Max(64, [int](($end - $left) * 0.46)) }
+        Set-BoothBounds $key $left $y $labelWidth $h
+        Set-BoothBounds $value ($left + $labelWidth) $y ($end - $left - $labelWidth - 3) $h
+        if ($stack) { $y += $h } else { $left = $end }
+    }
+}
+
 function Set-PanelFooter($Rows, [string]$Stamp = '') {
     if (-not $Rows.Count) { $Rows = @(@{ name = 'Host'; result = $phase }) }
     $items = @()
@@ -388,9 +523,6 @@ function Set-PanelFooter($Rows, [string]$Stamp = '') {
         if ($archive.message) {
             $Rows += @{ name = 'Archive'; result = $archive.message; informational = $true; issue = ($archive.state -eq 'attention') }
         }
-        foreach ($entry in $archive.details) {
-            $Rows += @{ name = $entry.name; result = $entry.result; informational = $true }
-        }
     }
     $detailsToggle.Text = 'Details'
     $detailsToggle.AccessibleName = if ($form.DetailsOpen) { 'Details, expanded' } else { 'Details, collapsed' }
@@ -434,7 +566,7 @@ function Set-PanelFooter($Rows, [string]$Stamp = '') {
             Set-BoothBounds $value $x 28 ($cell - 10) ($height - 28)
         }
     }
-    Set-PanelSummary $Rows $palette 16 ($Y + $height + 2) $width $Stamp
+    Set-PanelSummary $Rows $palette 16 ($Y + $height + 2) $availableWidth $Stamp
 }
 
 function Set-ProgressCard {

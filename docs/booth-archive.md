@@ -20,11 +20,13 @@ Commission the [private D1 intake](../cloudflare/README.md) separately. Only use
 
 If D1 is unavailable at shutdown, follow the local recording and shutdown checks as usual. Later, open the Control Panel and leave the server off. Reopening reads saved information locally. Check the service date, scope and Singapore time beside **Sync archive**.
 
+Open **Details** to see each service and the day handoff in the archive strip. Use the arrows to browse dates with unfinished work, oldest first. **Sync archive** covers all outstanding work across those dates.
+
 | Status | What to do |
 | --- | --- |
 | Nothing to sync | No enrolled work awaits transfer. |
 | Synced | D1 confirmed the current records and any required day handoff. No action is needed. |
-| Pending or Partly synced | When D1 is available, choose **Sync archive** once. Details lists the remaining services. |
+| Pending or Partly synced | When D1 is available, choose **Sync archive** once. |
 | Confirmation pending | Choose **Sync archive** to check the receipt before sending missing work. |
 | Checking or Syncing | Wait for the result. **Start server** remains available if the next service needs to start. |
 | Needs attention | Check Details and the saved settings. Preserve the local database and receipts for the maintainer. |
