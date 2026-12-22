@@ -20,10 +20,16 @@ if (-not $ownsPanel) {
 $initialized = $false
 try {
     if ([IO.File]::Exists((Join-Path $MachineRoot 'component-update.json'))) {
+        $pending = Read-JsonFile (Join-Path $MachineRoot 'component-update.json')
+        $action = 'Repair'
         $notice = 'An update is in progress or was interrupted. If setup is still open, wait for it to finish. Otherwise choose Yes to restore the previous files and repair Harmoni.'
+        if ($pending.panel_only -eq $true -and $pending.id -cmatch '\A[a-f0-9]{32}\z') {
+            $action = "RestorePanel -UpdateId $($pending.id) -PanelPid $PID"
+            $notice = 'A Control Panel update was interrupted. Restore the previous panel now? Hosting and recording can continue.'
+        }
         if ([Windows.Forms.MessageBox]::Show($notice, 'GPBB Harmoni update', 'YesNo', 'Warning') -eq 'Yes') {
             $repair = Join-Path $InstallRoot 'deploy/windows/installer/Install-Harmoni.ps1'
-            Start-Process -FilePath $PowerShellPath -WindowStyle Hidden -ArgumentList ('-NoProfile -STA -ExecutionPolicy RemoteSigned -File "{0}" -InstallAction Repair' -f $repair)
+            Start-Process -FilePath $PowerShellPath -WindowStyle Hidden -ArgumentList ('-NoProfile -STA -ExecutionPolicy RemoteSigned -File "{0}" -InstallAction {1}' -f $repair, $action)
         }
         return
     }

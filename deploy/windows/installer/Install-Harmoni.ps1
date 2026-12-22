@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Install', 'Repair', 'Uninstall', 'Enroll', 'Update')][string]$InstallAction = 'Install',
+    [ValidateSet('Install', 'Repair', 'Uninstall', 'Enroll', 'Update', 'RestorePanel')][string]$InstallAction = 'Install',
     [string]$UpdateId,
     [string]$UpdateHash,
     [int]$PanelPid,
@@ -18,6 +18,14 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($PanelOnly -and $InstallAction -ne 'Update') {
     throw 'Only a Control Panel update can run while Harmoni is hosting.'
+}
+$restorePanel = $InstallAction -eq 'RestorePanel'
+$updateMode = $InstallAction -eq 'Update' -or $restorePanel
+if ($restorePanel) {
+    if ($UpdateId -cnotmatch '\A[a-f0-9]{32}\z' -or $Bundled -or $WizardPipe -or $VerifyPackage) {
+        throw 'Reopen the installed Control Panel to restore the interrupted update.'
+    }
+    $PanelOnly = $true
 }
 if ($InstallAction -eq 'Update' -and ($UpdateId -cnotmatch '\A[a-f0-9]{32}\z' -or
     $UpdateHash -cnotmatch '\A[a-f0-9]{64}\z' -or $UpdateId -cne $UpdateHash.Substring(0,32) -or $Bundled -or $WizardPipe -or $VerifyPackage)) {
@@ -732,7 +740,7 @@ try {
         $package -ine $registeredProgram) {
         throw 'Open the Control Panel from the current Harmoni installation.'
     }
-    if ($InstallAction -eq 'Update' -and ($package -ine $registeredProgram -or -not (Get-ProgramLocation -RegisteredOnly))) {
+    if ($updateMode -and ($package -ine $registeredProgram -or -not (Get-ProgramLocation -RegisteredOnly))) {
         throw 'Run the update from the current installation.'
     }
     if (-not $Elevated) {
@@ -741,8 +749,8 @@ try {
         $desktop = [Environment]::GetFolderPath('DesktopDirectory')
         $programs = [Environment]::GetFolderPath('Programs')
         if (-not $PanelOnly -and (-not $desktop -or -not $programs)) { throw 'Sign in to the AV user''s desktop before running setup.' }
-        if ($InstallAction -eq 'Update') {
-            # The AV user already chose to install in Updates.
+        if ($updateMode) {
+            # The AV user already chose to install or restore the panel.
             if ($PanelPid -gt 0) {
                 $panelProcess = Get-Process -Id $PanelPid -ErrorAction SilentlyContinue
                 if ($panelProcess) {
@@ -761,10 +769,11 @@ try {
             $installer, $InstallAction, $Sid.Value, $PID, $identity.started
         $arguments += ' -Destination "{0}"' -f $program
         if ($InstallAction -eq 'Update') { $arguments += " -UpdateId $UpdateId -UpdateHash $UpdateHash" }
-        if ($PanelOnly) { $arguments += ' -PanelOnly' }
+        if ($restorePanel) { $arguments += " -UpdateId $UpdateId" }
+        elseif ($PanelOnly) { $arguments += ' -PanelOnly' }
         if ($Bundled) { $arguments += ' -Bundled' }
         if ($WizardPipe) { $arguments = "-NonInteractive $arguments -WizardPipe $WizardPipe" }
-        $lockUpgrade = $InstallAction -in 'Install','Update' -or [IO.File]::Exists((Join-Path $MachineRoot 'component-update.json'))
+        $lockUpgrade = $updateMode -or $InstallAction -eq 'Install' -or [IO.File]::Exists((Join-Path $MachineRoot 'component-update.json'))
         if ($lockUpgrade) { . (Join-Path $PSScriptRoot 'Prepare-Upgrade.ps1') }
         do {
             try {
@@ -784,6 +793,7 @@ try {
                 if (-not (Confirm-SetupStep 'Authorization or setup failed' $_.Exception.Message "Retry $InstallAction" 'Close setup')) { exit 1 }
             }
         } while ($true)
+        if ($restorePanel) { return }
         if ($InstallAction -eq 'Update') {
             # Only the AV account may clean its download folder.
             $download = Join-Path $OperatorRoot "Updates/$UpdateId"
@@ -869,7 +879,7 @@ try {
     $previousProgram = [Microsoft.Win32.Registry]::GetValue($locationKey, 'PreviousLocation', $null)
     if ($previousProgram) {
         $previousProgram = Resolve-ProgramFolder $previousProgram
-        if ($program -ine $registeredProgram -or $InstallAction -in 'Uninstall', 'Enroll', 'Update') {
+        if ($program -ine $registeredProgram -or $InstallAction -in 'Uninstall', 'Enroll', 'Update', 'RestorePanel') {
             throw 'Finish the interrupted installation in its current folder before changing it.'
         }
     }
@@ -882,12 +892,19 @@ try {
     if (-not $PanelOnly) { Assert-Stopped }
 
     $pendingUpdate = Join-Path $MachineRoot 'component-update.json'
-    if ($InstallAction -eq 'Update' -or [IO.File]::Exists($pendingUpdate)) {
+    if ($updateMode -or [IO.File]::Exists($pendingUpdate)) {
         . (Join-Path $PSScriptRoot '../launcher/ComponentLayout.ps1')
         . (Join-Path $PSScriptRoot 'Apply-Components.ps1')
         Initialize-ProgramFolder $registeredProgram
+        if ($restorePanel) {
+            Assert-ProgramAccess ([IO.DirectoryInfo]::new($MachineRoot))
+            Set-SetupStep 'Restoring the previous Control Panel...'
+            Undo-HarmoniChanges $registeredProgram $MachineRoot -PanelId $UpdateId
+            Remove-HarmoniWorkFolder $MachineRoot $UpdateId
+            exit 0
+        }
         if ([IO.File]::Exists($pendingUpdate)) {
-            if ($PanelOnly) { throw 'An earlier update needs recovery. Stop Harmoni and run Repair installation first.' }
+            if ($PanelOnly) { throw 'An earlier update needs recovery. Reopen the Control Panel first.' }
             Set-SetupStep 'Restoring files from the interrupted update...'
             $previousId = (Read-JsonFile $pendingUpdate).id
             Undo-HarmoniChanges $registeredProgram $MachineRoot

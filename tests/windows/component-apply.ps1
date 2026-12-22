@@ -132,8 +132,42 @@ try {
     Write-JsonFile "$av/component-update.json" @{id=$id;program=$booth;files=@(@{
         path='server/main.py';existed=$true;sha256=(Get-FileHash -LiteralPath $undoFile).Hash
     })}
+    # A panel recovery request must not restore a host transaction, even
+    # with the right ID or an incorrectly labeled file list.
+    Assert-Failure { Undo-HarmoniChanges $booth $av -PanelId $id } 'not the selected'
+    $record = Read-JsonFile "$av/component-update.json"
+    $record | Add-Member -NotePropertyName panel_only -NotePropertyValue $true
+    Write-JsonFile "$av/component-update.json" $record
+    Assert-Failure { Undo-HarmoniChanges $booth $av -PanelId $id } 'change the host'
+    if ([IO.File]::ReadAllText("$booth/server/main.py") -ne 'updated server') { throw 'Panel recovery changed the host.' }
     Undo-HarmoniChanges $booth $av
     if ([IO.File]::ReadAllText("$booth/server/main.py") -ne 'recovered') { throw 'Interrupted update could not be restored.' }
+    $script:live = $true
+    $panelFile = 'deploy/windows/launcher/ControlPanel.ps1'
+    Write-TestFile "$booth/$panelFile" 'previous panel'
+    $previous = Get-Record $booth $panelFile
+    $programEntry = @{ path=$panelFile; source=$undoFile }
+    $transactionId = [guid]::NewGuid().ToString('N')
+    Assert-Failure {
+        Install-HarmoniChanges $booth $av $transactionId @($programEntry) -PanelOnly -Validate {
+            $record = Read-JsonFile "$av/component-update.json"
+            if (-not $record.panel_only -or $record.id -ne $transactionId) { throw 'Panel recovery marker missing.' }
+            throw 'simulated panel validation failure'
+        }
+    } 'simulated panel validation failure'
+    if ((Get-Record $booth $panelFile).sha256 -ne $previous.sha256) { throw 'Panel rollback failed.' }
+    # Simulate power to the host staying on while only the setup process dies.
+    $panelId = [guid]::NewGuid().ToString('N')
+    Write-TestFile "$av/update-$panelId/undo/0" 'previous panel'
+    Write-TestFile "$booth/$panelFile" 'partially updated panel'
+    Write-JsonFile "$av/component-update.json" @{id=$panelId;program=$booth;panel_only=$true;files=@(@{
+        path=$panelFile;existed=$true;sha256=$previous.sha256
+    })}
+    Assert-Failure { Undo-HarmoniChanges $booth $av -PanelId $transactionId } 'not the selected'
+    Undo-HarmoniChanges $booth $av -PanelId $panelId
+    if ((Get-Record $booth $panelFile).sha256 -ne $previous.sha256 -or [IO.File]::Exists("$av/component-update.json")) {
+        throw 'Live panel recovery did not restore access.'
+    }
     Assert-Failure { Get-HarmoniChangeTarget @{machine=$true;path='connector/token.txt'} $booth $av } 'cannot change'
     Assert-Failure { Get-HarmoniChangeTarget @{path='server/../bad.py'} $booth $av } 'unsafe'
     Write-Output 'Component update, profile preservation, skipped binaries, validation, rollback and interruption recovery passed.'

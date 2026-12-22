@@ -41,7 +41,7 @@ The panel downloads a small release record and the components that changed. A ho
 | Control Panel | Install the view and offline Help while hosting. Restart only the panel. |
 | Windows application | Stop Harmoni before changing the controller, installer, settings storage or shared files. |
 
-If verification fails, setup keeps the previous version or restores the files it replaced. If the PC loses power during replacement, reopen the panel and follow the repair prompt before hosting. A missing or damaged repair archive requires the full installer.
+If verification fails, setup keeps the previous version or restores the files it replaced. If panel setup closes unexpectedly, reopen the Control Panel and accept the prompt to restore its previous files. Hosting can continue during panel recovery. For an interrupted host update, follow the repair prompt before hosting. A missing or damaged repair archive requires the full installer.
 
 ## Publish a stable release
 

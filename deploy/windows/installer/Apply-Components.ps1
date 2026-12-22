@@ -48,11 +48,27 @@ function Set-HarmoniProgramFile([string]$Target, [string]$Source, [string]$Id) {
     }
 }
 
-function Undo-HarmoniChanges([string]$ProgramPath, [string]$DataPath) {
+function Assert-HarmoniPanelChanges($Entries) {
+    foreach ($entry in $Entries) {
+        if ($entry.machine -and $entry.path -ceq 'repair-source.json') { continue }
+        if (-not $entry.machine -and ($entry.path -cin 'harmoni-install.json','release.json' -or
+            (Test-HarmoniPanelFile $entry.path))) { continue }
+        throw 'The panel update attempted to change the host.'
+    }
+}
+
+function Undo-HarmoniChanges([string]$ProgramPath, [string]$DataPath, [string]$PanelId) {
     $marker = Join-Path $DataPath 'component-update.json'
     $undo = Read-JsonFile $marker
     if (-not $undo -or $undo.id -cnotmatch '\A[0-9a-f]{32}\z' -or $undo.program -ine $ProgramPath -or -not $undo.files.Count) {
         throw 'The interrupted update record could not be verified. Contact the Harmoni maintainer.'
+    }
+    if ($PSBoundParameters.ContainsKey('PanelId')) {
+        if ($undo.panel_only -isnot [bool] -or -not $undo.panel_only -or $undo.id -cne $PanelId) {
+            throw 'The pending update is not the selected Control Panel update.'
+        }
+        # Check the whole protected record before restoring even one file.
+        Assert-HarmoniPanelChanges $undo.files
     }
     $dir = Join-Path $DataPath "update-$($undo.id)/undo"
     if (-not [IO.Directory]::Exists($dir)) { throw 'The recovery folder is unavailable. Run the full Windows installer.' }
@@ -74,11 +90,12 @@ function Undo-HarmoniChanges([string]$ProgramPath, [string]$DataPath) {
     [IO.File]::Delete($marker)
 }
 
-function Install-HarmoniChanges([string]$ProgramPath, [string]$DataPath, [string]$Id, $Changes, [scriptblock]$Validate) {
+function Install-HarmoniChanges([string]$ProgramPath, [string]$DataPath, [string]$Id, $Changes, [scriptblock]$Validate, [switch]$PanelOnly) {
     $marker = Join-Path $DataPath 'component-update.json'
     if ($Id -cnotmatch '\A[0-9a-f]{32}\z' -or [IO.File]::Exists($marker) -or -not $Changes.Count) {
         throw 'An earlier update still needs recovery.'
     }
+    if ($PanelOnly) { Assert-HarmoniPanelChanges $Changes }
     $dir = [IO.Directory]::CreateDirectory((Join-Path $DataPath "update-$Id/undo")).FullName
     $i = 0
     $backup = @(foreach ($entry in $Changes) {
@@ -93,7 +110,7 @@ function Install-HarmoniChanges([string]$ProgramPath, [string]$DataPath, [string
         $i++
         @{ path = $entry.path; machine = [bool]$entry.machine; existed = $existed; sha256 = $sha }
     })
-    Write-JsonFile $marker @{ id = $Id; program = $ProgramPath; files = $backup }
+    Write-JsonFile $marker @{ id = $Id; program = $ProgramPath; panel_only = [bool]$PanelOnly; files = $backup }
     try {
         foreach ($entry in $Changes) {
             $target = Get-HarmoniChangeTarget $entry $ProgramPath $DataPath
@@ -104,7 +121,10 @@ function Install-HarmoniChanges([string]$ProgramPath, [string]$DataPath, [string
     } catch {
         $reason = $_.Exception.Message
         try { Undo-HarmoniChanges $ProgramPath $DataPath }
-        catch { throw 'Recovery was interrupted. Keep Harmoni stopped and run Repair installation before hosting.' }
+        catch {
+            if ($PanelOnly) { throw 'Reopen the Control Panel to restore its previous files. Hosting can continue.' }
+            throw 'Recovery was interrupted. Keep Harmoni stopped and run Repair installation before hosting.'
+        }
         throw "The previous files were restored. $reason"
     }
 }
@@ -290,13 +310,7 @@ function Invoke-HarmoniComponentUpgrade([string]$ProgramPath, [string]$DataPath,
 
         if ($PanelOnly) {
             Set-SetupStep 'Updating the Control Panel...'
-            foreach ($entry in $entries) {
-                if ($entry.machine -and $entry.path -ceq 'repair-source.json') { continue }
-                if (-not $entry.machine -and ($entry.path -cin 'harmoni-install.json','release.json' -or
-                    (Test-HarmoniPanelFile $entry.path))) { continue }
-                throw 'The panel update attempted to change the host.'
-            }
-            Install-HarmoniChanges $ProgramPath $DataPath $id $entries {
+            Install-HarmoniChanges $ProgramPath $DataPath $id $entries -PanelOnly -Validate {
                 foreach ($file in $staged.files) {
                     if ($file.path -cne 'release.json' -and -not (Test-HarmoniPanelFile $file.path)) { continue }
                     $target = Join-Path $ProgramPath $file.path

@@ -62,7 +62,7 @@ At 200% Windows scaling, start with a **1024 × 560** client area and **Details*
 1. During a recorded test KU, keep Admin and Viewer open. Note the controller and server process IDs, session ID and versions. With a verified panel-only update ready, check that shutdown is recommended and **Install and restart panel** is enabled. Cancel Windows approval once and verify the previous panel still works. Retry and approve.
 2. Verify that one panel reopens at the correct KU step. Only the panel version should advance. Check that the same processes and session continue, both tabs receive new captions without refreshing, and another check does not offer the same update. Play back speech spanning the restart to check for gaps.
 3. Repeat with a website update already active. Verify the site versions stay in place. Then update both the websites and panel together. Check that open tabs stay connected and that the panel restart remains available after declining approval and reopening the panel.
-4. Try a release that also changes the controller. Installation must wait for shutdown. On a disposable booth, interrupt an update during replacement and check that repair restores a working installation and retains settings.
+4. Try a release that also changes the controller. Installation must wait for shutdown. On a disposable booth, interrupt panel setup during replacement. Reopen the panel, restore its previous files, and verify hosting continued without a controller restart. Check that a host repair still requires shutdown and retains settings.
 
 ## Admin tab handover
 
