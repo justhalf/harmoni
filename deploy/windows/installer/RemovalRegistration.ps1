@@ -45,7 +45,7 @@ function Assert-RecoveryPayload([string]$Root, $Record) {
     }
 }
 
-function Register-HarmoniRemoval([string]$ProgramPath, [string]$AccountSid) {
+function Register-HarmoniRemoval([string]$ProgramPath) {
     $inventory = Read-JsonFile (Join-Path $ProgramPath 'harmoni-install.json')
     if ($inventory.install_location -ine $ProgramPath -or -not $inventory.files.Count) { throw 'Repair the installation inventory first.' }
     $id = $inventory.installation_id
@@ -75,7 +75,7 @@ function Register-HarmoniRemoval([string]$ProgramPath, [string]$AccountSid) {
         @{ path = $relative; sha256 = $hash }
     }
     $record = @{
-        installation_id = $id; install_location = $ProgramPath; operator_sid = $AccountSid
+        installation_id = $id; install_location = $ProgramPath
         files = @($inventory.files); hashes = @($hashes)
         version = (Read-JsonFile (Join-Path $ProgramPath 'release.json')).version
     }

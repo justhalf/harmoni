@@ -300,8 +300,8 @@ function Save-BoothConnectorToken([string]$Token, [scriptblock]$OnApproved) {
         $pipe = [IO.Pipes.NamedPipeServerStream]::new("GpbbHarmoniEnroll-$key", 'Out', 1, 'Byte', 'Asynchronous', 4096, 4096, $security)
         $installer = Join-Path $InstallRoot 'deploy/windows/installer/Install-Harmoni.ps1'
         $current = Current-ProcessIdentity
-        $arguments = '-NoProfile -STA -ExecutionPolicy RemoteSigned -File "{0}" -Elevated -InstallAction Enroll -OperatorSid {1} -OperatorPid {2} -Started {3} -EnrollmentPipe {4}' -f
-            $installer, $Sid.Value, $PID, $current.started, $key
+        $arguments = '-NoProfile -STA -ExecutionPolicy RemoteSigned -File "{0}" -Elevated -InstallAction Enroll -OperatorPid {1} -Started {2} -EnrollmentPipe {3}' -f
+            $installer, $PID, $current.started, $key
         $waiting = $pipe.BeginWaitForConnection($null, $null)
         $helper = Start-Process -FilePath $PowerShellPath -Verb RunAs -WindowStyle Hidden -ArgumentList $arguments -PassThru
         [void]$helper.Handle

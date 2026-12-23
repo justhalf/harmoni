@@ -171,6 +171,37 @@ function Show-HarmoniUninstallWizard {
     function Show-RemovalWarning([string]$Text) {
         [void][Windows.Forms.MessageBox]::Show($dialog, $Text, $dialog.Text, 'OK', 'Warning')
     }
+    function Invoke-RemovalRestart {
+        # Restart rights can differ from permission to uninstall. Try the operator
+        # first, then request approval for only Windows' own restart command.
+        $system = [Environment]::SystemDirectory
+        $restart = [Diagnostics.ProcessStartInfo]::new((Join-Path $system 'shutdown.exe'), '/r /t 0')
+        $restart.WorkingDirectory = $system
+        $restart.WindowStyle = 'Hidden'
+        $restart.UseShellExecute = $true
+        foreach ($verb in 'open','runas') {
+            $restart.Verb = $verb
+            try {
+                $process = [Diagnostics.Process]::Start($restart)
+                try {
+                    $process.WaitForExit()
+                    $code = $process.ExitCode
+                } finally { $process.Dispose() }
+            } catch {
+                $cause = $_.Exception.GetBaseException()
+                if ($cause -isnot [ComponentModel.Win32Exception]) { break }
+                $code = $cause.NativeErrorCode
+            }
+            if ($code -eq 0) { $dialog.Close(); return }
+            if ($code -eq 1223) {
+                Show-RemovalWarning 'Restart was cancelled. Choose Restart now to try again, or Restart later.'
+                return
+            }
+            # Access denied, elevation required, or shutdown privilege missing.
+            if ($code -notin 5,740,1314) { break }
+        }
+        Show-RemovalWarning 'Windows could not restart. Choose Restart later and ask an administrator to restart this computer.'
+    }
 
     try {
         $dialog.SuspendLayout()
@@ -290,13 +321,9 @@ function Show-HarmoniUninstallWizard {
             if ($view.busy) { return }
             if ($view.page -in 'success','removed') { $dialog.Close(); return }
             if ($view.page -eq 'pending') {
-                $question = 'Restart Windows now? Save your work first. Other applications will close.'
+                $question = 'Restart Windows now? Save your work first. Other applications will close. Windows may ask for administrator approval.'
                 if ([Windows.Forms.MessageBox]::Show($dialog,$question,$dialog.Text,'YesNo','Warning','Button2') -eq 'Yes') {
-                    try {
-                        $reboot = Start-Process -FilePath (Join-Path ([Environment]::SystemDirectory) 'shutdown.exe') -ArgumentList '/r /t 0' -WindowStyle Hidden -PassThru -Wait -ErrorAction Stop
-                        if ($reboot.ExitCode) { throw 'Restart unavailable' }
-                        $dialog.Close()
-                    } catch { Show-RemovalWarning 'Windows could not restart. Choose Restart later and restart from the Start menu.' }
+                    Invoke-RemovalRestart
                 }
                 return
             }

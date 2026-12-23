@@ -24,8 +24,8 @@ Fresh installations include a separate uninstaller that stays available during r
 | Wizard result | What to do |
 | --- | --- |
 | **Unable to continue** | Resolve the blocker, then choose **Check again**. Use **Back** to change the destination before removal starts. |
-| **Uninstall incomplete** | Read **View details**, resolve the problem and choose **Retry**. To resume after closing the wizard, sign in to the same Windows account and choose **Installed apps → GPBB Harmoni → Uninstall**. Keep the saved files and drives available for verification. |
-| **Restart required** | Save your work. Choose **Restart now** and confirm, or **Restart later**. After Windows restarts, reopen removal through **Installed apps** and choose **Retry** to verify completion before reinstalling. |
+| **Uninstall incomplete** | Read **View details**, resolve the problem and choose **Retry**. To resume after closing the wizard, use a desktop with access to the booth files and choose **Installed apps → GPBB Harmoni → Uninstall**. Keep the saved files and drives available for verification. |
+| **Restart required** | Save your work. Choose **Restart now** and confirm, or **Restart later**. Windows may ask for administrator approval if your account lacks restart permission. After Windows restarts, reopen removal through **Installed apps** and choose **Retry** to verify completion before reinstalling. |
 | **Uninstalled with leftovers** | An empty folder or another harmless item remains. Choose **Finish**, or close the program holding the folder and choose **Retry cleanup** while the wizard is open. An empty folder alone needs no restart. |
 | **Uninstalled successfully** | Check the reported recording locations and history file, then choose **Finish**. |
 

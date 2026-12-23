@@ -7,6 +7,15 @@ Add-Type -Path "$repo/deploy/windows/launcher/DisplayForm.cs" -ReferencedAssembl
 $source = [IO.File]::ReadAllText("$repo/deploy/windows/installer/Uninstall-Wizard.ps1")
 $source = $source.Replace('[void]$dialog.ShowDialog()', '& $inspect')
 if (-not $source.Contains('& $inspect')) { throw 'Uninstall dialog could not be isolated.' }
+# Make the command inert as well as replacing process creation. Fail closed if
+# the restart path or confirmation dialog changes.
+$source = $source.Replace('shutdown.exe', 'fixture-no-restart.invalid')
+$source = $source.Replace('[Diagnostics.Process]::Start($restart)', '(Invoke-TestRestart $restart)')
+$source = $source.Replace('[Windows.Forms.MessageBox]::Show($dialog,$question,$dialog.Text,''YesNo'',''Warning'',''Button2'')', '$fixture.answer')
+$source = $source.Replace('[void][Windows.Forms.MessageBox]::Show($dialog, $Text, $dialog.Text, ''OK'', ''Warning'')', '$fixture.warning = $Text')
+foreach ($mock in 'fixture-no-restart.invalid','(Invoke-TestRestart $restart)','$fixture.answer','$fixture.warning = $Text') {
+    if (-not $source.Contains($mock)) { throw "Missing restart isolation: $mock" }
+}
 . ([scriptblock]::Create($source))
 $ico = "$repo/shared/brand/assets/harmoni.ico"
 $sample = @{
@@ -70,6 +79,46 @@ $inspect = {
 }
 $completion = Show-HarmoniUninstallWizard -Review $sample -Worker $fake -IconPath $ico
 if ($completion.outcome -ne 'removed') { throw 'The wizard lost its outcome.' }
+function Invoke-TestRestart($Command) {
+    $fixture.verbs += $Command.Verb
+    if ($Command.FileName -ne (Join-Path ([Environment]::SystemDirectory) 'fixture-no-restart.invalid') -or
+        $Command.Arguments -ne '/r /t 0' -or -not $Command.UseShellExecute) {
+        $fixture.invalid = $true
+    }
+    $code = $fixture.codes[$fixture.verbs.Count - 1]
+    if ($code -eq 1223) { throw [ComponentModel.Win32Exception]::new(1223) }
+    $fakeProcess = [pscustomobject]@{ ExitCode = $code }
+    Add-Member -InputObject $fakeProcess -MemberType ScriptMethod -Name WaitForExit -Value {}
+    Add-Member -InputObject $fakeProcess -MemberType ScriptMethod -Name Dispose -Value {}
+    return $fakeProcess
+}
+$fixture.reply = 'pending'
+$inspect = {
+    [void]$dialog.Handle
+    Invoke-TestClick $next
+    if ($view.page -ne 'pending') { throw 'Restart test requires pending removal.' }
+    Invoke-TestClick $next
+    if ($fixture.invalid -or ($fixture.verbs -join ',') -ne $case.verbs -or
+        $fixture.warning -notmatch $case.warning -or $dialog.IsDisposed -ne [bool]$case.closed) {
+        throw "Unexpected restart behavior for $($case.name): $($fixture.verbs), $($fixture.warning)"
+    }
+}
+foreach ($case in @(
+    @{ name = 'declined'; answer = 'No'; codes = @(); verbs = ''; warning = '^$' }
+    @{ name = 'operator'; codes = @(0); verbs = 'open'; warning = '^$'; closed = $true }
+    @{ name = 'approved'; codes = @(1314,0); verbs = 'open,runas'; warning = '^$'; closed = $true }
+    @{ name = 'cancelled'; codes = @(1314,1223); verbs = 'open,runas'; warning = 'cancelled' }
+    @{ name = 'blocked'; codes = @(5,5); verbs = 'open,runas'; warning = 'administrator' }
+    @{ name = 'other failure'; codes = @(87); verbs = 'open'; warning = 'could not restart' }
+)) {
+    $fixture.answer = if ($case.answer) { $case.answer } else { 'Yes' }
+    $fixture.codes = $case.codes
+    $fixture.verbs = @()
+    $fixture.warning = ''
+    $fixture.invalid = $false
+    $completion = Show-HarmoniUninstallWizard -Review $sample -Worker $fake -IconPath $ico
+    if ($completion.outcome -ne 'pending') { throw 'Restart must not mark removal verified.' }
+}
 $sample.resume = $true
 $sample.move = 'F:\Previous choice'
 $fixture.reply = 'success'
@@ -82,4 +131,4 @@ $inspect = {
 }
 $completion = Show-HarmoniUninstallWizard -Review $sample -Worker $fake -IconPath $ico
 if ($completion.outcome -ne 'success') { throw 'Resumed removal did not finish.' }
-Write-Output 'Uninstall review, paths, status, outcomes, retry and DPI checks passed.'
+Write-Output 'Uninstall review, paths, status, outcomes, restart, retry and DPI checks passed.'

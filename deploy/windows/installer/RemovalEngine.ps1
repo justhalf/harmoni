@@ -198,9 +198,58 @@ namespace Harmoni {
         public static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint pid);
         [DllImport("kernel32.dll", SetLastError=true)]
         public static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint pid);
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetShellWindow();
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
     }
 }
 '@
+}
+
+function Get-RemovalDesktopSid {
+    Initialize-RemovalPipeCheck
+    [uint32]$shellId = 0
+    $window = [Harmoni.PipeOwner]::GetShellWindow()
+    if ($window -ne [IntPtr]::Zero -and [Harmoni.PipeOwner]::GetWindowThreadProcessId($window,[ref]$shellId)) {
+        $shell = Get-CimInstance Win32_Process -Filter "ProcessId=$shellId"
+        if ($shell.SessionId -eq [Diagnostics.Process]::GetCurrentProcess().SessionId) {
+            $owner = $shell | Invoke-CimMethod -MethodName GetOwnerSid
+            if ($owner.ReturnValue -eq 0 -and $owner.Sid) { return $owner.Sid }
+        }
+    }
+    throw 'Open Uninstall from the Windows desktop where you use Harmoni.'
+}
+
+function Open-RemovalOnDesktop([string]$Worker) {
+    # Installed apps can start a machine-wide uninstall as the approving
+    # administrator. Ask the desktop's Explorer to run just the verified UI.
+    # Shell.Application created in this process would inherit the wrong token.
+    try {
+        $windows = [Activator]::CreateInstance([Type]::GetTypeFromCLSID([Guid]'9BA05972-F6A8-11CF-A442-00A0C90A8F39'))
+        $location = $null
+        $root = $null
+        [int]$hwnd = 0
+        $desktop = $windows.FindWindowSW([ref]$location, [ref]$root, 8, [ref]$hwnd, 1)
+        $argsText = '-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "{0}" -DesktopLaunch' -f $Worker
+        $desktop.Document.Application.ShellExecute($PowerShellPath, $argsText, $PSHOME, 'open', 0)
+    } catch {
+        throw 'Windows could not open the removal wizard on your desktop. Open the verified Harmoni setup file normally and choose Uninstall.'
+    }
+}
+
+function Assert-RemovalRequester([uint32]$ServerId, [int]$RequestId, [string]$Started) {
+    if ($ServerId -ne $RequestId -or -not (Test-ProcessIdentity @{ id = $RequestId; started = $Started })) {
+        throw 'The requesting removal window changed. Open Uninstall again.'
+    }
+    $caller = Get-CimInstance Win32_Process -Filter "ProcessId=$ServerId"
+    if ($caller.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId -or $caller.ExecutablePath -ine $PowerShellPath) {
+        throw 'The requesting Windows session could not be verified.'
+    }
+    $owner = $caller | Invoke-CimMethod -MethodName GetOwnerSid
+    if ($owner.ReturnValue -ne 0 -or $owner.Sid -cne (Get-RemovalDesktopSid)) {
+        throw 'Open Uninstall from the Windows desktop where you use Harmoni.'
+    }
 }
 
 function Connect-RemovalAdministrator($Context, $Report) {
@@ -208,13 +257,15 @@ function Connect-RemovalAdministrator($Context, $Report) {
     $name = 'HarmoniRemoval-' + [Guid]::NewGuid().ToString('N')
     $acl = [IO.Pipes.PipeSecurity]::new()
     $acl.SetAccessRuleProtection($true, $false)
+    $acl.AddAccessRule([IO.Pipes.PipeAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-5-2'), 'FullControl', 'Deny'))
     foreach ($account in $Sid, [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')) {
         $acl.AddAccessRule([IO.Pipes.PipeAccessRule]::new($account, 'FullControl', 'Allow'))
     }
     $pipe = [IO.Pipes.NamedPipeServerStream]::new($name,'InOut',1,'Byte','Asynchronous',4096,4096,$acl)
     $Context.pipe = $pipe
     $wait = $pipe.BeginWaitForConnection($null,$null)
-    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "{0}" -AdminChannel {1}' -f $Context.worker, $name
+    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "{0}" -AdminChannel {1} -RequestId {2} -Started {3}' -f
+        $Context.worker, $name, $PID, (Current-ProcessIdentity).started
     try {
         $admin = Start-Process -FilePath $PowerShellPath -ArgumentList $arguments -WorkingDirectory $PSHOME -WindowStyle Hidden -Verb RunAs -PassThru
     } catch { throw 'Windows administrator approval is required. Retry and approve the prompt to continue.' }
@@ -232,7 +283,7 @@ function Connect-RemovalAdministrator($Context, $Report) {
     $Context.stream = New-RemovalStream $pipe
 }
 
-function Start-RemovalAdministrator([string]$Channel, $Record, $Root) {
+function Start-RemovalAdministrator([string]$Channel, $Record, $Root, [int]$RequestId, [string]$Started) {
     $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Administrator approval required.' }
     Initialize-RemovalPipeCheck
@@ -241,8 +292,7 @@ function Start-RemovalAdministrator([string]$Channel, $Record, $Root) {
         $pipe.Connect(10000)
         [uint32]$serverId = 0
         if (-not [Harmoni.PipeOwner]::GetNamedPipeServerProcessId($pipe.SafePipeHandle,[ref]$serverId)) { throw 'The operator could not be verified.' }
-        $owner = Get-CimInstance Win32_Process -Filter "ProcessId=$serverId" | Invoke-CimMethod -MethodName GetOwnerSid
-        if ($owner.ReturnValue -ne 0 -or $owner.Sid -cne $Record.operator_sid) { throw 'Use the original Harmoni account.' }
+        Assert-RemovalRequester $serverId $RequestId $Started
         Invoke-RemovalAdministrator (New-RemovalStream $pipe) $Record $Root
     } finally { $pipe.Dispose() }
 }

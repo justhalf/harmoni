@@ -2,7 +2,9 @@
 
 Open `shared/component-fixtures.html` from a repository checkout to compare loading, reading, editing, retry and completion states in System, Day and Night appearance.
 
-Keep the current booth inventory and recovery credentials in the private GPBB profile. The [sanitized example](../deploy/windows/site-profile.example.json) documents the profile shape. Record the installed revision, Windows account and architecture, capture device/channel map, recording volume, FFmpeg, nginx ownership and routes, Cloudflare tunnel/DNS ownership, Access rules and rollback copy.
+Keep the current booth inventory and recovery credentials in the private GPBB profile. The [sanitized example](../deploy/windows/site-profile.example.json) documents the profile shape. Record the installed revision, Windows architecture, capture device/channel map, recording volume, FFmpeg, nginx ownership and routes, Cloudflare tunnel/DNS ownership, Access rules and rollback copy.
+
+Setup uses the live Windows session to grant booth permissions. Harmoni saves no operator account ID in its installation or removal inventory. Windows retains its own access rules. The removal wizard uses the current desktop for file access and shortcuts, even when a different administrator approves the machine changes. Recovery checks a preservation receipt in the booth data folder against a protected digest for this installation.
 
 | Surface | Public hostname | Local example | WebSocket |
 | --- | --- | --- | --- |

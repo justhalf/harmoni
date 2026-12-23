@@ -16,7 +16,7 @@ $PrivateSettings = Join-Path $OperatorRoot 'preferences.json'
 $program = Join-Path $fixture 'Program'
 $root = Join-Path $fixture 'Recovery'
 $marker = Join-Path $program 'harmoni-install.json'
-$receipt = Join-Path $fixture 'user\receipt.json'
+$receipt = Join-Path $OperatorRoot "removal-$id.json"
 $record = @{ installation_id = $id; install_location = $program; files = @('tools/ffmpeg.exe','server/main.py') }
 $fake = @{ InstallLocation = $program; InstallationId = $id }
 function Get-RemovalValue($Key,$Name) { $fake[$Name] }
@@ -45,6 +45,37 @@ try {
     if ((Get-RemovalCommand $record) -cne ('"{0}\deploy\windows\launcher\Open-Harmoni.exe" -Uninstall' -f $program) -or
         (Get-RemovalCommand $record -Resume) -notlike "*Recovery\$id\deploy\windows\installer\Uninstall-Harmoni.ps1*") {
         throw 'Registration does not point to the correct removal path.'
+    }
+
+    # UAC may use a different account from the desktop. Authenticate the
+    # current pipe peer, never the account that installed this copy.
+    & {
+        $started = (Current-ProcessIdentity).started
+        $desktopSid = 'S-1-5-21-101-202-303-1001'
+        $peer = @{ SessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId; ExecutablePath = $PowerShellPath }
+        $owner = @{ ReturnValue = 0; Sid = $desktopSid }
+        function Get-CimInstance { $peer }
+        function Invoke-CimMethod { $owner }
+        function Get-RemovalDesktopSid { $desktopSid }
+        Assert-RemovalRequester $PID $PID $started
+        foreach ($case in 'pid','reused','session','executable','account') {
+            $server = $PID
+            $ticks = $started
+            if ($case -eq 'pid') { $server++ }
+            if ($case -eq 'reused') { $ticks = '1' }
+            if ($case -eq 'session') { $peer.SessionId++ }
+            if ($case -eq 'executable') { $peer.ExecutablePath = 'other.exe' }
+            if ($case -eq 'account') { $owner.Sid = 'S-1-5-18' }
+            $rejected = $false
+            try { Assert-RemovalRequester $server $PID $ticks } catch { $rejected = $true }
+            if (-not $rejected) { throw "Accepted a changed pipe peer ($case)." }
+            $peer.SessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
+            $peer.ExecutablePath = $PowerShellPath
+        }
+    }
+    if ((Get-Command Register-HarmoniRemoval).Definition -match 'operator_sid|AccountSid' -or
+        (Get-Content -Raw "$windows/installer/Uninstall-Harmoni.ps1") -match 'operator_sid|LocalApplicationData') {
+        throw 'Removal must be bound to the installation, not the installer account or its profile.'
     }
 
     # The AV account runs the packaged helper. Substitute only the interpreter

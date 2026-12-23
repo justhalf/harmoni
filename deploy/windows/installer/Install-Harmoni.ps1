@@ -6,7 +6,6 @@ param(
     [int]$PanelPid,
     [switch]$PanelOnly,
     [switch]$Elevated,
-    [string]$OperatorSid,
     [int]$OperatorPid,
     [string]$Started,
     [string]$EnrollmentPipe,
@@ -537,7 +536,7 @@ function Initialize-WebFolder($Release) {
         if (-not $stored.AreAccessRulesProtected -or
             $stored.GetOwner($sidType).Value -notin @('S-1-5-18', 'S-1-5-32-544') -or
             $OperatorSid -notin $stored.GetAccessRules($true, $false, $sidType).IdentityReference.Value) {
-            throw 'The Windows website folder has different permissions. Use the original AV account or ask a maintainer to check its access.'
+            throw 'The Windows website folder has different permissions. Ask a maintainer to check access for this booth account.'
         }
     }
     return $folder.FullName
@@ -792,8 +791,8 @@ try {
             $question += "`r`n`r`nWindows may ask for administrator approval."
             if (-not (Confirm-SetupStep 'GPBB Harmoni Setup' $question "$InstallAction GPBB Harmoni" 'Cancel')) { return }
         }
-        $arguments = '-NoProfile -STA -ExecutionPolicy Bypass -File "{0}" -Elevated -InstallAction {1} -OperatorSid {2} -OperatorPid {3} -Started {4}' -f
-            $installer, $InstallAction, $Sid.Value, $PID, $identity.started
+        $arguments = '-NoProfile -STA -ExecutionPolicy Bypass -File "{0}" -Elevated -InstallAction {1} -OperatorPid {2} -Started {3}' -f
+            $installer, $InstallAction, $PID, $identity.started
         $arguments += ' -Destination "{0}"' -f $program
         if ($InstallAction -eq 'Update') { $arguments += " -UpdateId $UpdateId -UpdateHash $UpdateHash" }
         if ($restorePanel) { $arguments += " -UpdateId $UpdateId" }
@@ -884,8 +883,15 @@ try {
     if (-not (Is-Administrator) -or -not (Test-ProcessIdentity @{ id = $OperatorPid; started = $Started })) {
         throw 'Setup could not verify the AV process that requested elevation.'
     }
-    $owner = Get-CimInstance Win32_Process -Filter "ProcessId=$OperatorPid" | Invoke-CimMethod -MethodName GetOwnerSid
-    if ($owner.Sid -cne $OperatorSid -or $owner.ReturnValue -ne 0) { throw 'The requesting Windows sign-in changed.' }
+    # Resolve the live caller only for Windows permissions. No account identifier
+    # is passed on the command line or saved as part of the installation.
+    $caller = Get-CimInstance Win32_Process -Filter "ProcessId=$OperatorPid"
+    if ($caller.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId) { throw 'The requesting Windows session changed.' }
+    $owner = $caller | Invoke-CimMethod -MethodName GetOwnerSid
+    if ($owner.ReturnValue -ne 0 -or -not $owner.Sid -or -not (Test-ProcessIdentity @{ id = $OperatorPid; started = $Started })) {
+        throw 'The requesting Windows sign-in changed.'
+    }
+    $OperatorSid = $owner.Sid
     $setupMutex = [Threading.Mutex]::new($false, 'Global\GpbbHarmoniWindowsSetup')
     try { $ownsSetup = $setupMutex.WaitOne(0) }
     catch [Threading.AbandonedMutexException] { $ownsSetup = $true }
@@ -933,7 +939,7 @@ try {
             . (Join-Path $PSScriptRoot '../launcher/Updates.ps1')
             . (Join-Path $PSScriptRoot 'Stage-Components.ps1')
             Invoke-HarmoniComponentUpgrade $program $MachineRoot $UpdateId $UpdateHash -PanelOnly:$PanelOnly
-            Register-HarmoniRemoval $program $OperatorSid
+            Register-HarmoniRemoval $program
             exit 0
         }
     }
@@ -1043,7 +1049,7 @@ try {
     Remove-RetiredArchiveFiles
     if (-not $installedSetup) { Save-RepairSource $repairReference }
     Set-SetupStep 'Registering Harmoni in Windows Installed apps...'
-    Register-HarmoniRemoval $program $OperatorSid
+    Register-HarmoniRemoval $program
     Clear-ProgramLocation
     exit 0
 } catch {
