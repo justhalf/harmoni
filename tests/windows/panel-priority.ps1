@@ -464,7 +464,9 @@ try {
             throw 'A stopped controller blocked first-run setup.'
         }
     }
-    if ($archiveMenu.Text -ne 'Set up online archive' -or $stoppedItems.Count -ne 8 -or ($stoppedItems | Where-Object { -not $_.Enabled })) {
+    $uninstallMenu = @($stoppedItems | Where-Object { $_.Text -eq 'Uninstall Harmoni' })
+    if ($archiveMenu.Text -ne 'Set up online archive' -or $stoppedItems.Count -ne 9 -or
+        $uninstallMenu.Count -ne 1 -or ($stoppedItems | Where-Object { -not $_.Enabled })) {
         throw 'Stopped maintenance actions failed to unlock.'
     }
     Assert-DetailsLayout
@@ -485,7 +487,7 @@ try {
             Assert-StatusOnlyRetry
             if ($ui.reconcile.payload.command_id -cne $id) { throw 'Retry lost the original stop receipt.' }
         }
-        if ((Get-PanelAction) -ne 'reconcile' -or $primary.Enabled -or $tunnelMenu.Enabled -or
+        if ((Get-PanelAction) -ne 'reconcile' -or $primary.Enabled -or $tunnelMenu.Enabled -or $uninstallMenu[0].Enabled -or
             -not (Test-VisibleInPanel $heading) -or $heading.Text -ne $expected) {
             throw 'A real pending command must still block duplicate actions.'
         }
