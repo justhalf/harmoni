@@ -32,11 +32,12 @@ function Set-RemovalPending($Record, [switch]$Cancel) {
     $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($RemovalProductKey, $true)
     try {
         if ($Cancel) {
-            Set-RemovalRegistration $Record
             $key.DeleteValue('RemovalPending', $false)
         } else {
             $key.SetValue('RemovalPending', $Record.installation_id)
-            Set-RemovalRegistration $Record -Resume
+            if ((Get-RemovalValue $RemovalAppsKey 'UninstallString') -cne (Get-RemovalCommand $Record)) {
+                Set-RemovalRegistration $Record
+            }
         }
         $key.Flush()
     } finally { $key.Dispose() }
@@ -60,7 +61,7 @@ function Clear-RemovalRegistration($Record) {
         $key.SetValue('InstallLocation', $Record.install_location)
         $key.SetValue('InstallationId', $Record.installation_id)
         $key.SetValue('RemovalPending', $Record.installation_id)
-        Set-RemovalRegistration $Record -Resume
+        Set-RemovalRegistration $Record
         throw
     } finally { $key.Dispose() }
 }

@@ -21,15 +21,14 @@ function New-RemovalDesktopLink([string]$Root) {
     @{ path = 'Uninstall.lnk'; sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash }
 }
 
-function Get-RemovalCommand($Record, [switch]$Resume) {
-    if ($Resume) {
-        $scriptFile = Join-Path (Get-RemovalRoot $Record.installation_id) 'deploy/windows/installer/Uninstall-Harmoni.ps1'
-        return '"{0}" -NoProfile -STA -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "{1}"' -f $PowerShellPath, $scriptFile
-    }
-    return '"{0}" -Uninstall' -f (Join-Path $Record.install_location 'deploy/windows/launcher/Open-Harmoni.exe')
+function Get-RemovalCommand($Record) {
+    # One durable command before and after a restart. Programs and Features
+    # can mistake the short-lived control panel launcher for a failed uninstall.
+    $scriptFile = Join-Path (Get-RemovalRoot $Record.installation_id) 'deploy/windows/installer/Uninstall-Harmoni.ps1'
+    return '"{0}" -NoProfile -STA -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "{1}"' -f $PowerShellPath, $scriptFile
 }
 
-function Set-RemovalRegistration($Record, [switch]$Resume) {
+function Set-RemovalRegistration($Record) {
     $apps = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey($RemovalAppsKey)
     try {
         $apps.SetValue('DisplayName', 'GPBB Harmoni')
@@ -40,7 +39,7 @@ function Set-RemovalRegistration($Record, [switch]$Resume) {
         $apps.SetValue('InstallationId', $Record.installation_id)
         $apps.SetValue('NoModify', 1)
         $apps.SetValue('NoRepair', 1)
-        $apps.SetValue('UninstallString', (Get-RemovalCommand $Record -Resume:$Resume))
+        $apps.SetValue('UninstallString', (Get-RemovalCommand $Record))
         $apps.Flush()
     } finally { $apps.Dispose() }
 }

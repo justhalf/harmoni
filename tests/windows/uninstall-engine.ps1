@@ -55,8 +55,8 @@ try {
     if ([Harmoni.PipeOwner]::GetShellWindow() -ne [IntPtr]::Zero -and -not (Get-RemovalDesktopSid)) {
         throw 'Could not identify the current desktop.'
     }
-    if ((Get-RemovalCommand $record) -cne ('"{0}\deploy\windows\launcher\Open-Harmoni.exe" -Uninstall' -f $program) -or
-        (Get-RemovalCommand $record -Resume) -notlike "*Recovery\$id\deploy\windows\installer\Uninstall-Harmoni.ps1*") {
+    $expectedCommand = '"{0}" -NoProfile -STA -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "{1}\deploy\windows\installer\Uninstall-Harmoni.ps1"' -f $PowerShellPath, (Get-RemovalRoot $id)
+    if ((Get-RemovalCommand $record) -cne $expectedCommand) {
         throw 'Registration does not point to the correct removal path.'
     }
 
@@ -122,6 +122,7 @@ try {
     # The original files and inventory disappear before the resumed step.
     [IO.File]::Delete($marker)
     [IO.Directory]::Delete($program,$false)
+    if ((Get-RemovalCommand $record) -cne $expectedCommand) { throw 'The recovery command changed after deleting the program.' }
     if (-not (@(Invoke-Fixture ('B' * 64))[-1].failure) -or $fake.removes -ne 1) { throw 'Changed receipt was accepted.' }
     $fixtureResult.errors = @()
     $second = @(Invoke-Fixture $answer)

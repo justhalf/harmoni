@@ -85,7 +85,9 @@ function Show-HarmoniUninstallWizard {
             $heading.Text = 'Uninstall GPBB Harmoni?'
             $next.Text = '&Uninstall'
             $summary.Text = 'This removes Harmoni, both Windows services, local sign-ins, saved settings and the local database. Your Cloudflare and Soniox accounts stay unchanged.'
-            $notice.Text = if ($Review.recordings) { "$($Review.recordings) recording files found." } else { 'No recordings found.' }
+            $notice.Text = if ($Review.recordings -eq 1) { '1 recording found.' }
+                           elseif ($Review.recordings) { "$($Review.recordings) recordings found." }
+                           else { 'No recordings found.' }
             if ($Review.history) { $notice.Text += ' Service history will be exported.' }
             else { $notice.Text += ' No local database to export.' }
             if ($Review.unsent -gt 0) {
