@@ -43,7 +43,7 @@ def _write_manifest(path: Path, metadata: dict) -> None:
     temporary.replace(path)
 
 
-def _manifests() -> list[tuple[Path, dict]]:
+def _manifests(service_ids: set[str]) -> list[tuple[Path, dict]]:
     records = []
     for path in recording_root().glob("*/*.pcm.json"):
         try:
@@ -51,7 +51,8 @@ def _manifests() -> list[tuple[Path, dict]]:
                 entry = json.load(source)
             if not isinstance(entry, dict):
                 raise ValueError("Invalid recording manifest.")
-            records.append((path, entry))
+            if isinstance(entry.get("service_id"), str) and entry["service_id"] in service_ids:
+                records.append((path, entry))
         except (OSError, ValueError):
             logger.warning("Could not read a recording manifest.")
     return records
@@ -88,13 +89,9 @@ def _source_frames(path: Path, entry: dict) -> int:
     return frames
 
 
-def recording_status(service_ids: set[str] | None = None) -> list[dict]:
+def recording_status(service_ids: set[str]) -> list[dict]:
     records = []
-    for manifest, entry in _manifests():
-        if not isinstance(entry.get("service_id"), str) or (
-            service_ids is not None and entry["service_id"] not in service_ids
-        ):
-            continue
+    for manifest, entry in _manifests(service_ids):
         record = {key: entry.get(key) for key in ("segment_id", "service_id", "state", "artifact", "error", "frames", "started_at")}
         if record["state"] == "ready" and not _has_export(manifest, entry):
             record.update(state="failed", error="Playable export is missing or incomplete.")
@@ -154,13 +151,13 @@ class AudioRecording:
     file: BinaryIO | None
     last_flush: float
     segment_id: str
-    service_id: str | None
+    service_id: str
     started_at: float
     frames: int = 0
 
     @classmethod
     def open(
-        cls, session_name: str, sample_rate: int, channels: int, service_id: str | None = None
+        cls, session_name: str, sample_rate: int, channels: int, service_id: str
     ) -> "AudioRecording":
         now = datetime.now(timezone(timedelta(hours=8)))
         name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", session_name).strip(" .")[:80] or "service"
@@ -169,24 +166,22 @@ class AudioRecording:
         segment_id = uuid4().hex
         path = directory / f"recording-{name}-{now:%H-%M-%S}-{segment_id}.pcm"
         recording = cls(path, sample_rate, channels, path.open("xb"), time.monotonic(), segment_id, service_id, now.timestamp())
-        if service_id:
-            try:
-                recording._manifest("recording")
-            except Exception:
-                if recording.file is not None:
-                    recording.file.close()
-                raise
+        try:
+            recording._manifest("recording")
+        except Exception:
+            if recording.file is not None:
+                recording.file.close()
+            raise
         return recording
 
     def _manifest(self, state: str, *, artifact: Path | None = None, error: str | None = None) -> None:
-        if self.service_id:
-            _write_manifest(self.path.with_suffix(".pcm.json"), {
-                "segment_id": self.segment_id, "service_id": self.service_id,
-                "sample_rate": self.sample_rate, "channels": self.channels,
-                "frames": self.frames, "started_at": self.started_at,
-                "state": state, "artifact": artifact.name if artifact else None, "error": error,
-                **({"artifact_bytes": artifact.stat().st_size} if artifact else {}),
-            })
+        _write_manifest(self.path.with_suffix(".pcm.json"), {
+            "segment_id": self.segment_id, "service_id": self.service_id,
+            "sample_rate": self.sample_rate, "channels": self.channels,
+            "frames": self.frames, "started_at": self.started_at,
+            "state": state, "artifact": artifact.name if artifact else None, "error": error,
+            **({"artifact_bytes": artifact.stat().st_size} if artifact else {}),
+        })
 
     def write(self, data: bytes) -> None:
         if self.file is None or self.file.write(data) != len(data):
@@ -204,8 +199,7 @@ class AudioRecording:
             raise OSError("The PCM writer is already closed.")
         try:
             self.file.flush()
-            if self.service_id:
-                os.fsync(self.file.fileno())
+            os.fsync(self.file.fileno())
         finally:
             self.file.close()
             self.file = None
@@ -278,13 +272,8 @@ class AudioRecording:
             temporary.unlink(missing_ok=True)
 
 
-def recover_recordings(service_id: str | set[str] | None = None, *, recheck_ready: bool = False) -> None:
-    selected = {service_id} if isinstance(service_id, str) else service_id
-    for manifest, entry in _manifests():
-        if not isinstance(entry.get("service_id"), str) or (
-            selected is not None and entry["service_id"] not in selected
-        ):
-            continue
+def recover_recordings(service_ids: set[str], *, recheck_ready: bool = False) -> None:
+    for manifest, entry in _manifests(service_ids):
         state = entry.get("state")
         if state == "ready" and (not recheck_ready or _has_export(manifest, entry)):
             continue
@@ -317,8 +306,7 @@ class ClipSegment:
 
 
 def _clip_segments(service_id: str, ranges: list[dict]) -> tuple[list[ClipSegment], bool]:
-    sources = {entry.get("segment_id"): (path.with_suffix(""), entry) for path, entry in _manifests()
-               if entry.get("service_id") == service_id}
+    sources = {entry.get("segment_id"): (path.with_suffix(""), entry) for path, entry in _manifests({service_id})}
     bounds: dict[str, tuple[int, int]] = {}
     partial = False
     for interval in ranges:

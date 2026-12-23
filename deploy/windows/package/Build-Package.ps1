@@ -38,48 +38,17 @@ function Receive-Component([string]$Name, [string]$Filename) {
     return $destination
 }
 try {
-    & powershell.exe -NoProfile -NonInteractive -File (Join-Path $repository 'tests/windows/controller-recovery.ps1')
-    Check-Exit 'Windows controller recovery checks failed.'
-    & powershell.exe -NoProfile -NonInteractive -File (Join-Path $repository 'tests/windows/controller-shutdown.ps1')
-    Check-Exit 'Windows controller shutdown checks failed.'
-    & powershell.exe -NoProfile -NonInteractive -File (Join-Path $repository 'tests/windows/panel-priority.ps1')
-    Check-Exit 'Windows panel command priority checks failed.'
-    foreach ($test in 'booth-guards','booth-journey') {
+    # Run each suite in a fresh Windows PowerShell session, including the WinForms fixtures.
+    foreach ($test in @(
+        'controller-recovery','controller-shutdown','panel-priority','booth-guards','booth-journey',
+        'setup-readiness','booth-settings','audio-monitor','runtime-stop','installer-services',
+        'installer-wizard','upgrade-controller','controller-lifetime','uninstall-engine',
+        'uninstall-cleanup','uninstall-view','updates','web-package','component-package',
+        'component-plan','component-stage','component-apply','panel-update','web-updates','tunnel-ports'
+    )) {
         & powershell.exe -NoProfile -NonInteractive -STA -File (Join-Path $repository "tests/windows/$test.ps1")
         Check-Exit "Windows $test checks failed."
     }
-    & powershell.exe -NoProfile -NonInteractive -File (Join-Path $repository 'tests/windows/setup-readiness.ps1')
-    Check-Exit 'Windows booth setup readiness checks failed.'
-    & powershell.exe -NoProfile -NonInteractive -STA -File (Join-Path $repository 'tests/windows/booth-settings.ps1')
-    Check-Exit 'Windows booth settings checks failed.'
-    & powershell.exe -NoProfile -NonInteractive -STA -File (Join-Path $repository 'tests/windows/audio-monitor.ps1')
-    Check-Exit 'Windows audio monitor checks failed.'
-    & powershell.exe -NoProfile -NonInteractive -File (Join-Path $repository 'tests/windows/runtime-stop.ps1')
-    Check-Exit 'Windows runtime shutdown checks failed.'
-    & powershell.exe -NoProfile -NonInteractive -File (Join-Path $repository 'tests/windows/installer-services.ps1')
-    Check-Exit 'Windows service installation and repair checks failed.'
-    & powershell.exe -NoProfile -NonInteractive -STA -File (Join-Path $repository 'tests/windows/installer-wizard.ps1')
-    Check-Exit 'Windows setup wizard checks failed.'
-    & powershell.exe -NoProfile -NonInteractive -File (Join-Path $repository 'tests/windows/upgrade-controller.ps1')
-    Check-Exit 'Windows controller upgrade checks failed.'
-    & powershell.exe -NoProfile -NonInteractive -File (Join-Path $repository 'tests/windows/controller-lifetime.ps1')
-    Check-Exit 'Windows controller lifetime checks failed.'
-    foreach ($test in 'uninstall-engine','uninstall-cleanup','uninstall-view') {
-        & powershell.exe -NoProfile -NonInteractive -STA -File (Join-Path $repository "tests/windows/$test.ps1")
-        Check-Exit "Windows $test checks failed."
-    }
-    & powershell.exe -NoProfile -NonInteractive -STA -File (Join-Path $repository 'tests/windows/updates.ps1')
-    Check-Exit 'Windows update checks failed.'
-    & powershell.exe -NoProfile -NonInteractive -File (Join-Path $repository 'tests/windows/web-package.ps1')
-    Check-Exit 'Windows website package checks failed.'
-    foreach ($test in 'component-package','component-plan','component-stage','component-apply','panel-update') {
-        & powershell.exe -NoProfile -NonInteractive -STA -File (Join-Path $repository "tests/windows/$test.ps1")
-        Check-Exit "Windows $test checks failed."
-    }
-    & powershell.exe -NoProfile -NonInteractive -File (Join-Path $repository 'tests/windows/web-updates.ps1')
-    Check-Exit 'Windows live website update checks failed.'
-    & powershell.exe -NoProfile -NonInteractive -File (Join-Path $repository 'tests/windows/tunnel-ports.ps1')
-    Check-Exit 'Windows tunnel port checks failed.'
     foreach ($path in @('shared', 'deploy', 'audio_samples')) {
         # Web-only shared styles and TypeScript are compiled into the three
         # website bundles. Do not turn their changes into Windows updates.
@@ -89,7 +58,8 @@ try {
                 Copy-Item -LiteralPath (Join-Path $repository "shared/$item") -Destination $shared -Recurse
             }
         } else {
-            Copy-Item -LiteralPath (Join-Path $repository $path) -Destination $package -Recurse -Exclude '__pycache__','*.pyc','*.pyo'
+            # The controller runs runtime.py from server, alongside main.py.
+            Copy-Item -LiteralPath (Join-Path $repository $path) -Destination $package -Recurse -Exclude '__pycache__','*.pyc','*.pyo','runtime.py'
         }
     }
     $server = Join-Path $package 'server'
@@ -109,8 +79,10 @@ try {
     foreach ($frontend in @('client', 'admin', 'verifier')) {
         Push-Location (Join-Path $repository $frontend)
         try {
-            & npm.cmd ci --legacy-peer-deps
+            & npm.cmd ci
             Check-Exit "Unable to install the $frontend frontend dependencies."
+            & npm.cmd run lint
+            Check-Exit "The $frontend lint checks failed."
             & npm.cmd test
             Check-Exit "The $frontend test suite failed."
             & npm.cmd run build
@@ -186,9 +158,7 @@ try {
     }
     Expand-Archive -LiteralPath (Receive-Component 'ffmpeg' 'ffmpeg.zip') -DestinationPath $assets
     $ffmpeg = Join-Path $assets ("ffmpeg-" + $versioned.ffmpeg.version + '-essentials_build')
-    foreach ($binary in @('ffmpeg.exe', 'ffprobe.exe')) {
-        Copy-Item -LiteralPath (Join-Path $ffmpeg "bin/$binary") -Destination $tools
-    }
+    Copy-Item -LiteralPath (Join-Path $ffmpeg 'bin/ffmpeg.exe') -Destination $tools
     Copy-Item -LiteralPath (Join-Path $ffmpeg 'LICENSE') -Destination (Join-Path $licenses 'FFmpeg-LICENSE.txt')
 
     $testEnv = Join-Path $staging 'test-env'

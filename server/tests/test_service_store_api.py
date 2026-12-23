@@ -12,9 +12,11 @@ from service_store import DomainError, SINGAPORE, ServiceStore
 
 @pytest.fixture
 def store(tmp_path):
-    return ServiceStore(
+    store = ServiceStore(
         tmp_path / "harmoni.sqlite3", invitation_keys={"test": b"x" * 32}, invitation_key_id="test",
     )
+    store.booth_passphrase("audiénce")
+    return store
 
 
 def start(store, name="KU1", sequence=None, day=None):
@@ -39,7 +41,7 @@ def invite(store, service_id, name="Maya"):
 def test_audience_resolution_tracks_live_joins_and_final_service(store):
     first = start(store)
     first_id = first["service_id"]
-    both, first_only, second_only, late = (store.issue_reader() for _ in range(4))
+    both, first_only, second_only, late = (store.issue_reader(passphrase="audiénce") for _ in range(4))
     assert store.resolve_reader(both)["service"]["service_id"] == first_id
     store.resolve_reader(first_only)
     first = end(store, first)
@@ -70,7 +72,7 @@ def test_audience_resolution_tracks_live_joins_and_final_service(store):
 def test_interrupted_service_keeps_private_review_but_closes_reader_access(store: ServiceStore) -> None:
     first = start(store)
     sid = first["service_id"]
-    reader = store.issue_reader()
+    reader = store.issue_reader(passphrase="audiénce")
     store.resolve_reader(reader)
     token, _ = store.accept_invitation(invite(store, sid)["verification_code"])
     passage = store.append_passage(sid, "Damai", "Peace")
@@ -110,7 +112,7 @@ def test_late_ku1_keeps_the_current_booth_waiting_for_ku2(store, monkeypatch, fi
     late = datetime(2026, 12, 13, 22, 11, tzinfo=SINGAPORE)
     assert store.close_due_days(now=late) == []
     assert store.status("run")["service_day"]["closed_at"] is None
-    assert store.resolve_reader(store.issue_reader())["phase"] == "waiting"
+    assert store.resolve_reader(store.issue_reader(passphrase="audiénce"))["phase"] == "waiting"
     if finish == "KU2":
         second = end(store, start(store, "KU2", first["sequence"]))
         closed, = store.close_due_days(now=late)
@@ -131,7 +133,7 @@ def test_standby_restart_keeps_ku1_and_cutoff_advances_current_run(store, monkey
     standby = store.status("restarted")
     assert standby["service"]["service_id"] == first["service_id"]
     assert store.prepare_service("KU2", run_id="restarted")["service_id"] == prepared["service_id"]
-    assert store.resolve_reader(store.issue_reader())["phase"] == "waiting"
+    assert store.resolve_reader(store.issue_reader(passphrase="audiénce"))["phase"] == "waiting"
     closed, = store.close_due_days(now=datetime(2026, 12, 13, 22, 0, tzinfo=SINGAPORE))
     assert closed["run_id"] == "restarted"
     assert closed["final_service_id"] == first["service_id"]
@@ -193,7 +195,7 @@ def test_four_flag_buckets_are_private_and_publication_and_disposition_are_atomi
     passage_id = store.append_passage(service_id, "Filipina", "the Philippines")["passage_id"]
     before = store.snapshot(service_id)["cursor"]
     for selection in (None, "id", "en", "both"):
-        reader = store.issue_reader()
+        reader = store.issue_reader(passphrase="audiénce")
         store.resolve_reader(reader)
         flag = store.report_flag(reader, service_id, passage_id, 1, "report", selection)
         assert flag == store.report_flag(reader, service_id, passage_id, 1, "another", "id")
@@ -239,7 +241,7 @@ def test_skipping_ku2_races_start_and_cutoff_waits_for_end(store):
 
 def test_routes_use_scoped_secure_cookie_and_refuse_cross_origin_flags(store):
     app = FastAPI()
-    app.include_router(make_service_router(store, lambda: None, lambda: "audiénce", lambda: "run"))
+    app.include_router(make_service_router(store, lambda: None, lambda: "run"))
     client = TestClient(app, base_url="https://harmoni.test")
     resolver = "/api/viewer/resolve"
     assert client.post(resolver, json={}, headers={"Origin": "https://unrelated.test"}).status_code == 403
@@ -262,6 +264,6 @@ def test_routes_use_scoped_secure_cookie_and_refuse_cross_origin_flags(store):
     }).status_code == 422
     assert client.get(f"/api/verifier/services/{service_id}/flags").status_code == 401
     assert "flag" not in client.get(snapshot).text
-    store.revoke_readers()
+    store.set_booth_passphrase("B")
     assert client.get(snapshot).status_code == 401
-    assert client.post(resolver, json={"passphrase": "audiénce"}).json()["phase"] == "live"
+    assert client.post(resolver, json={"passphrase": "B"}).json()["phase"] == "live"

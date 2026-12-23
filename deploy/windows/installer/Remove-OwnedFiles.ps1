@@ -170,7 +170,7 @@ function Resolve-HarmoniPendingRemoval($State) {
 
 # Exact product files and generated names only. Neither a directory's presence
 # nor its name authorizes recursive deletion of personal files.
-function Test-HarmoniDataEntry([string]$Relative, [bool]$Directory, $State) {
+function Test-HarmoniDataEntry([string]$Relative, [bool]$Directory) {
     $web = 'web/[a-z0-9._-]{1,48}-[a-f0-9]{40}'
     $probe = 'operator/local-probe-[a-f0-9]{32}'
     if ($Directory) {
@@ -234,7 +234,7 @@ function Invoke-HarmoniRemovalPass($State, [string]$Folder, [string]$Relative, [
             } elseif ($key -match '^(update|repair)-[0-9a-f]{32}(/|$)') {
                 $owned = Test-HarmoniStageEntry $key $directory $State
             } else {
-                $owned = Test-HarmoniDataEntry $key $directory $State
+                $owned = Test-HarmoniDataEntry $key $directory
             }
             if ($ProgramFiles -and $Pass -eq 'Inspect' -and -not $directory) {
                 if (-not $owned -and $entry.Extension -in '.exe','.dll','.pyd','.ps1','.cmd','.bat') {

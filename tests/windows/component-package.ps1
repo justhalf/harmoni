@@ -2,14 +2,14 @@
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '../../deploy/windows/package/Component-Package.ps1')
 $layout = [ordered]@{
-    server = 'server/main.py','server/runtime.py','deploy/windows/launcher/runtime.py','deploy/windows/launcher/audio_setup.py'
+    server = 'server/main.py','server/runtime.py','deploy/windows/launcher/audio_setup.py'
     config = 'deploy/windows/site-profile.example.json','help/site-profile.example.json','deploy/windows/nginx/Render-Config.ps1'
     packages = 'server/requirements.txt','deploy/windows/package/requirements-win-x64.txt',
         'wheel-manifest.json','runtime/site-packages/sample/__init__.py','runtime/site-packages/sample.dist-info/RECORD'
     python = 'runtime/python.exe','runtime/python313.zip','runtime/subfolder/library.dll'
     nginx = 'nginx/nginx.exe','nginx/mime.types','licenses/nginx/LICENSE'
     cloudflared = 'tools/cloudflared.exe','licenses/cloudflared-LICENSE.txt'
-    ffmpeg = 'tools/ffmpeg.exe','tools/ffprobe.exe','licenses/FFmpeg-LICENSE.txt'
+    ffmpeg = 'tools/ffmpeg.exe','licenses/FFmpeg-LICENSE.txt'
     windows = 'Install Harmoni.cmd','deploy/windows/launcher/Open-Harmoni.exe','deploy/windows/launcher/Controller.ps1',
         'deploy/windows/launcher/Updates.ps1','deploy/windows/launcher/SettingsStore.ps1','deploy/windows/launcher/PanelCommands.ps1','deploy/windows/installer/Install-Harmoni.ps1',
         'deploy/windows/launcher/Common.ps1','deploy/windows/package/ControlPanelLauncher.cs','shared/brand/assets/harmoni.ico','tools/WinSW.exe','licenses/winsw-LICENSE.txt'

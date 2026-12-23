@@ -105,7 +105,7 @@ function ClipPlayer({ serviceId, passage, onEdit, onFlag, allowFlag }: {
             if (next.signal.aborted) return;
             const url = URL.createObjectURL(data);
             objectUrl.current = url;
-            const partial = (response.headers.get('X-Clip-State') ?? response.headers.get('X-Harmoni-Clip-State')) === 'partial';
+            const partial = response.headers.get('X-Clip-State') === 'partial';
             setClip({ state: partial ? 'partial' : 'ready', url, context,
                 variableContext: response.headers.get('X-Clip-Context-Available') !== 'false' && response.headers.get('X-Clip-Reason') !== 'size_limit',
                 explanation: partial ? clipExplanation(response.headers) : '' });

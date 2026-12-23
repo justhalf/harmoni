@@ -18,7 +18,7 @@ import time
 from typing import Any
 from uuid import uuid4
 
-from audience_access import AudiencePassphraseUnreadable, read_passphrase
+from audience_access import valid_passphrase
 
 
 Record = dict[str, Any]
@@ -112,17 +112,11 @@ class ArchiveJournal:
         sid, day = service["service_id"], service["day"]
         db.execute("INSERT INTO d1_heads(site,day,sid,name) VALUES (?,?,?,?)", (self.site, day, sid, service["name"]))
         row = db.execute("SELECT passphrase FROM booth_audience_access WHERE singleton=1").fetchone()
-        try:
-            phrase = read_passphrase(row[0]) if row else ""
-        except AudiencePassphraseUnreadable:
-            phrase = ""
-        self._access(db, day, sid, phrase)
+        self._access(db, day, sid, row[0] if row else "")
         self._assignments(db, day, sid)
 
     def _access(self, db: sqlite3.Connection, day: str, sid: str, phrase: str) -> None:
-        # Preserve live compatibility with older booth phrases. A missing or short
-        # phrase must never provide usable archive access, or block other services.
-        valid = 8 <= len(phrase) <= 128
+        valid = valid_passphrase(phrase)
         salt = tag = ""
         if valid:
             salt = secrets.token_hex(16)

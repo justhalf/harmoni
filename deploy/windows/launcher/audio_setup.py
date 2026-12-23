@@ -131,23 +131,16 @@ async def check_key(key: str, region: str) -> None:
 
 
 def main(action: str) -> None:
-    if action in ("get-passphrase", "set-passphrase", "replace-unreadable-passphrase"):
-        from audience_access import AudiencePassphraseUnreadable
-        from service_store import DomainError, ServiceStore
+    if action in ("get-passphrase", "set-passphrase"):
+        from service_store import ServiceStore
 
         store = ServiceStore(Path(os.environ["HARMONI_DATA_DIR"]) / "harmoni.sqlite3")
+        if action == "set-passphrase":
+            store.set_booth_passphrase(read_request()["value"])
         try:
-            if action != "get-passphrase":
-                store.set_booth_passphrase(
-                    read_request()["value"], replace_unreadable=action == "replace-unreadable-passphrase"
-                )
             emit({"state": "ready", "passphrase": store.booth_passphrase()})
-        except AudiencePassphraseUnreadable:
-            emit({"state": "unreadable"})
-        except DomainError as error:
-            if error.status != 409:
-                raise
-            emit({"state": "changed"})
+        except ValueError:
+            emit({"state": "invalid"})
         return
     if action == "qr":
         import qrcode

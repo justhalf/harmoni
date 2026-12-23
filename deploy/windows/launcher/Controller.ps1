@@ -568,10 +568,6 @@ try {
             if (-not $values.ADMIN_PASSWORD -or -not $values.SONIOX_API_KEY -or -not $values.HARMONI_JWT_SECRET) {
                 throw 'Open Maintenance and save the booth access settings for this Windows profile before starting.'
             }
-            if (-not $LocalOnly) { Write-ControllerStep 'Checking the audience passphrase...' }
-            if (-not $LocalOnly -and (Invoke-BoothAudiencePassphrase 'get-passphrase').state -ne 'ready') {
-                throw 'Open Maintenance > Audience passphrase and save a replacement before starting.'
-            }
             if (-not $env:HARMONI_INVITATION_KEYS) {
                 $values.HARMONI_INVITATION_KEY = Read-ProfilePrivateValue $preferences.invitation_key
                 if (-not $values.HARMONI_INVITATION_KEY) {

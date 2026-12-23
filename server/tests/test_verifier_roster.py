@@ -1,11 +1,9 @@
-import sqlite3
-
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 import pytest
 
 from service_api import make_service_router
-from service_store import SCHEMA, DomainError, ServiceStore, _digest, _now
+from service_store import DomainError, ServiceStore
 
 
 @pytest.fixture
@@ -20,7 +18,7 @@ def admin(roster_store):
             raise HTTPException(status_code=401)
 
     app = FastAPI()
-    app.include_router(make_service_router(roster_store, verify, lambda: None, lambda: "run",
+    app.include_router(make_service_router(roster_store, verify, lambda: "run",
                                            verifier_base_url="https://verifier.test/"))
     return TestClient(app, headers={"Authorization": "Bearer test-admin"}, base_url="https://admin.test")
 
@@ -38,26 +36,17 @@ def test_roster_distinguishes_creation_and_reuse(admin):
     assert admin.post(roster_url, json={"name": "\u3000"}).status_code == 422
 
 
-def test_roster_upgrade_keeps_legacy_names_and_attribution(tmp_path):
-    database = tmp_path / "old.sqlite3"
-    with sqlite3.connect(database) as db:
-        db.executescript(SCHEMA)
-        db.executemany("INSERT INTO verifiers(verifier_id,name) VALUES (?,?)",
-                       [("composed", "José"), ("decomposed", "Jose\u0301")])
-        db.execute("INSERT INTO service_days(day) VALUES ('2026-12-13')")
-        db.execute("INSERT INTO booth_runs(run_id,day) VALUES ('run','2026-12-13')")
-        db.execute("""INSERT INTO services(service_id,day,run_id,name,state,edition_id,created_at)
-                      VALUES ('ku1','2026-12-13','run','KU1','ended','edition',0)""")
-        db.execute("INSERT INTO assignments VALUES ('past','ku1','decomposed',1,2)")
-    store = ServiceStore(database)
-    assert {row["verifier_id"] for row in store.verifiers() if row["name_conflict"]} == {"composed", "decomposed"}
-    assert store.verifier_usage("decomposed")["can_archive"]
-    store.update_verifier("decomposed", 0, name="José N.")
-    assert not any(row["name_conflict"] for row in ServiceStore(database).verifiers())
-    assert store.add_verifier("Jose\u0301")["verifier_id"] == "composed"
+def test_roster_reopen_preserves_normalized_names_and_attribution(roster_store):
+    person = roster_store.add_verifier("José")["verifier_id"]
+    service = roster_store.prepare_service("KU1", run_id="run")["service_id"]
+    invitation = roster_store.invite(service, person)
+    token, grant = roster_store.accept_invitation(invitation["verification_code"])
+    store = ServiceStore(roster_store.path)
+    assert store.add_verifier("Jose\u0301")["verifier_id"] == person
+    assert store.verifier_assignment(token, service)["assignment_id"] == grant["assignment_id"]
+    assert store.verifier_assignment(token, service)["verifier_id"] == person
     with store.connection() as db:
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
-        assert db.execute("SELECT verifier_id FROM assignments WHERE assignment_id='past'").fetchone()[0] == "decomposed"
 
 
 def test_withdrawn_row_can_be_dismissed_and_deleted(admin, roster_store):
@@ -219,35 +208,3 @@ def test_legacy_invites_cannot_cross_scope_and_new_grants_cover_existing_service
     assert roster_store.verifier_assignment(legacy_token, ku1)["service_id"] == ku1
     with pytest.raises(DomainError):
         roster_store.verifier_assignment(legacy_token, ku2)
-
-
-def test_scope_upgrade_preserves_earlier_assignment_and_its_device(tmp_path):
-    database = tmp_path / "previous.sqlite3"
-    schema = SCHEMA.replace("expires_at REAL, revoked_at", "expires_at REAL NOT NULL, revoked_at")
-    deadline = _now() + 60
-    for table_id in ("assignment_id", "invitation_id"):
-        prefix = f"{table_id} TEXT PRIMARY KEY, service_id TEXT"
-        schema = schema.replace(prefix + " REFERENCES", prefix + " NOT NULL REFERENCES")
-    with sqlite3.connect(database) as db:
-        db.executescript(schema)
-        db.execute("INSERT INTO verifiers(verifier_id,name) VALUES ('v','Maya')")
-        db.execute("INSERT INTO service_days(day) VALUES ('2026-12-13')")
-        db.execute("INSERT INTO booth_runs(run_id,day) VALUES ('run','2026-12-13')")
-        db.execute("""INSERT INTO services(service_id,day,run_id,name,state,edition_id,created_at)
-                      VALUES ('ku1','2026-12-13','run','KU1','ended','edition',0)""")
-        db.execute("INSERT INTO assignments VALUES ('past','ku1','v',1,NULL)")
-        db.execute("INSERT INTO verifier_sessions VALUES (?,'past','session',1,?,NULL)", (_digest("old"), deadline))
-        db.execute("INSERT INTO verifier_sessions VALUES (?,'past','expired',1,2,NULL)", (_digest("expired"),))
-        db.execute("INSERT INTO invitations VALUES ('invite','ku1','v','digest',2,1,NULL)")
-    store = ServiceStore(database, invitation_keys={"test": b"i" * 32}, invitation_key_id="test")
-    assert store.verifier_assignment("old", "ku1")["expires_at"] == deadline
-    with pytest.raises(DomainError):
-        store.verifier_assignment("expired", "ku1")
-    code = store.invite(None, "v")["verification_code"]
-    token, _ = store.accept_invitation(code)
-    assert ServiceStore(database).verifier_assignment(token)["expires_at"] is None
-    with store.connection() as db:
-        assert not db.execute("PRAGMA foreign_key_check").fetchall()
-        assert db.execute("SELECT service_id FROM assignments WHERE assignment_id='past'").fetchone()[0] == "ku1"
-        assert db.execute("SELECT service_id FROM invitations WHERE invitation_id='invite'").fetchone()[0] == "ku1"
-        assert db.execute("SELECT assignment_id FROM verifier_sessions WHERE session_id='session'").fetchone()[0] == "past"

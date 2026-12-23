@@ -1,9 +1,11 @@
 """Unit tests for main.py — FastAPI endpoint behavior."""
 import pytest
 import pytest_asyncio
+from pathlib import Path
 from unittest.mock import patch, AsyncMock
 import asyncio
 import os
+import subprocess
 import sys
 
 # Ensure ADMIN_PASSWORD is set before importing main
@@ -15,6 +17,28 @@ from fastapi.testclient import TestClient
 from httpx import AsyncClient, ASGITransport
 from starlette.websockets import WebSocketDisconnect
 from main import app, session_state, manager
+
+
+def test_dotenv_cannot_enable_live_archive(tmp_path):
+    # Inject a fake dotenv reader so this test never opens local settings.
+    code = """
+import os
+import sys
+import dotenv
+
+def fake_settings():
+    os.environ['HARMONI_D1_PROFILE'] = '{"source":"dotenv"}'
+
+dotenv.load_dotenv = fake_settings
+sys.path.insert(0, sys.argv[1])
+import main
+
+assert main.archive_profile is None
+assert "HARMONI_D1_PROFILE" not in os.environ
+"""
+    env = {**os.environ, "HARMONI_DATA_DIR": str(tmp_path), "HARMONI_LOCAL_TOKEN": "controller-fixture"}
+    subprocess.run([sys.executable, "-I", "-B", "-c", code, str(Path(__file__).resolve().parents[1])],
+                   env=env, check=True, timeout=30)
 
 
 @pytest.fixture(autouse=True)
@@ -250,59 +274,49 @@ class TestSessionToggle:
     """Tests for starting/stopping the Soniox translation session task."""
 
     @pytest.mark.asyncio
-    async def test_toggle_on_starts_task(self, client, admin_token):
-        """Toggling Soniox on should set soniox_activated and return 'started'."""
-        # Mock the audio queue and soniox task so we don't actually start them
-        app.state.audio_queue_a = asyncio.Queue(maxsize=100)
-        app.state.soniox_task = None
+    async def test_session_is_bound_to_a_confirmed_service(self, isolated_booth, client, admin_token, monkeypatch):
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        monkeypatch.setattr(app.state, "hosting_draining", False, raising=False)
+        monkeypatch.setattr(app.state, "audio_queue_a", asyncio.Queue(), raising=False)
+        monkeypatch.setattr(app.state, "soniox_task", None, raising=False)
+        status = (await client.get("/api/admin/service-status", headers=headers)).json()
+        service = (await client.post("/api/admin/services", headers=headers, json={"name": "KU1"})).json()
+        start = {"active": True, "service_id": service["service_id"], "run_id": status["run_id"],
+                 "expected_sequence": status["sequence"], "action_id": "start"}
+        route = "/api/admin/session/toggle"
 
-        with patch("main.soniox_translation_task", new_callable=AsyncMock):
-            res = await client.post(
-                "/api/admin/session/toggle",
-                headers={"Authorization": f"Bearer {admin_token}"},
-                json={"active": True, "session_name": "KU1"}
-            )
-            await app.state.soniox_task
-        assert res.status_code == 200
-        assert res.json()["status"] == "started"
-        assert session_state.soniox_activated is True
-        assert session_state.current_session_name == "KU1"
-        assert session_state.caption_status().caption_state == "starting"
-        assert session_state.caption_status().session_started_at is not None
+        async def provider(*args):
+            await asyncio.Event().wait()
 
-    @pytest.mark.asyncio
-    async def test_toggle_off_stops_task(self, client, admin_token):
-        """Toggling Soniox off should cancel the task and return 'stopped'."""
-        task = asyncio.create_task(asyncio.Event().wait())
-        app.state.soniox_task = task
-        session_state.soniox_activated = True
-        session_state.session_start_ts = 123.0
+        with patch("main.soniox_translation_task", new=provider):
+            response = await client.post(route, headers=headers, json=start)
+            assert response.status_code == 200
+            assert response.json()["status"] == "started"
+            assert session_state.current_service_id == service["service_id"]
+            assert session_state.current_session_name == "KU1"
+            assert session_state.caption_status().caption_state == "starting"
+            started_at = session_state.session_start_ts
+            task = app.state.soniox_task
 
-        res = await client.post(
-            "/api/admin/session/toggle",
-            headers={"Authorization": f"Bearer {admin_token}"},
-            json={"active": False}
-        )
-        assert res.status_code == 200
-        assert res.json()["status"] == "stopped"
-        assert session_state.soniox_activated is False
-        assert task.cancelled()
-        assert session_state.caption_status().caption_state == "ended"
-        assert session_state.caption_status().session_started_at == 123.0
+            end = {**start, "active": False, "expected_sequence": response.json()["sequence"], "action_id": "end"}
+            stopped = await client.post(route, headers=headers, json=end)
+            assert stopped.json()["status"] == "stopped"
+            assert task.cancelled()
+            assert session_state.caption_status().caption_state == "ended"
+            assert session_state.caption_status().session_started_at == started_at
+            assert (await client.post(route, headers=headers, json=start)).json()["status"] == "no_change"
+            assert not session_state.soniox_activated
 
     @pytest.mark.asyncio
-    async def test_toggle_no_change(self, client, admin_token):
-        """Toggling to the current state should return 'no_change'."""
-        app.state.soniox_task = None
-        session_state.soniox_activated = False
+    @pytest.mark.parametrize("command", [{"active": True, "session_name": "KU1"}, {"active": False}])
+    async def test_missing_service_cannot_control_capture(self, client, admin_token, command):
+        with patch("main.soniox_translation_task") as provider:
+            response = await client.post("/api/admin/session/toggle",
+                                         headers={"Authorization": f"Bearer {admin_token}"}, json=command)
+        assert response.status_code == 422
+        provider.assert_not_called()
+        assert not session_state.soniox_activated
 
-        res = await client.post(
-            "/api/admin/session/toggle",
-            headers={"Authorization": f"Bearer {admin_token}"},
-            json={"active": False}
-        )
-        assert res.status_code == 200
-        assert res.json()["status"] == "no_change"
 
 # ============================================================
 # POST /api/admin/audio-device (requires admin auth)

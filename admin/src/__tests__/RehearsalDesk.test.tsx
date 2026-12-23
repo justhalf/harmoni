@@ -56,7 +56,6 @@ describe('Private rehearsal', () => {
         vi.stubGlobal('WebSocket', TestSocket);
         vi.stubGlobal('fetch', mockFetch);
         mockFetch.mockImplementation(async (url: string) => {
-            if (url === '/api/admin/service-status') return { ok: false, status: 404 };
             if (url.startsWith('/api/admin/samples/')) return { ok: false, status: 404 };
 
             const responses: Record<string, object> = {
@@ -67,7 +66,11 @@ describe('Private rehearsal', () => {
                     audio_files: ['Reading.wav', 'Sermon.mp3'],
                     active_device_index: 'default',
                 },
-                '/health': { audio_live: true, soniox_activated: production, soniox_connected: production, caption_state: production ? 'live' : 'standby' },
+                '/api/admin/service-status': {
+                    run_id: 'run', sequence: 1,
+                    service: production ? { service_id: 'ku1', name: 'KU1', state: 'live' } : null,
+                    captions: { caption_state: production ? 'live' : 'standby' },
+                },
             };
             if (!(url in responses)) throw new Error(`Unexpected request ${url}`);
             return { ok: true, json: async () => responses[url] };
@@ -100,9 +103,15 @@ describe('Private rehearsal', () => {
         return { preview, start };
     };
 
+    const returnToLive = async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'More' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Live service' }));
+        expect(await screen.findByText('public-passphrase')).toBeVisible();
+    };
+
     it('uses refreshed admin access and keeps rehearsal captions out of the live preview and archive', async () => {
         const live = await login();
-        act(() => {
+        await act(async () => {
             live.open();
             live.deliver(streamStatus('live'));
             live.deliver({ tokens: [{ text: 'Public broadcast', is_final: true, translation_status: 'translation' }] });
@@ -150,8 +159,7 @@ describe('Private rehearsal', () => {
         });
         expect(within(preview).getByRole('status')).toHaveTextContent('Rehearsal ended');
         expect(workspace).toHaveAttribute('data-in-session', 'false');
-        fireEvent.click(screen.getByRole('button', { name: 'More' }));
-        fireEvent.click(screen.getByRole('button', { name: 'Live service' }));
+        await returnToLive();
         expect(rehearsal.close).toHaveBeenCalled();
         expect(live.close).not.toHaveBeenCalled();
         expect(screen.getByText('Public broadcast')).toBeVisible();
@@ -178,8 +186,7 @@ describe('Private rehearsal', () => {
         const active = TestSocket.connections[4];
         act(() => active.open());
         expect(active.send).toHaveBeenCalledWith(JSON.stringify({ access_token: 'admin-renewed', source: { type: 'mixer' } }));
-        fireEvent.click(screen.getByRole('button', { name: 'More' }));
-        fireEvent.click(screen.getByRole('button', { name: 'Live service' }));
+        await returnToLive();
         expect(active.close).toHaveBeenCalledOnce();
         expect(TestSocket.connections).toHaveLength(5);
     });
@@ -225,8 +232,7 @@ describe('Private rehearsal', () => {
             access_token: 'admin-first', source: { type: 'file', sample_id: 'Sermon.mp3' }, meter_only: true,
         }));
 
-        fireEvent.click(screen.getByRole('button', { name: 'More' }));
-        fireEvent.click(screen.getByRole('button', { name: 'Live service' }));
+        await returnToLive();
         expect(selected.close).toHaveBeenCalledOnce();
         expect(mockFetch.mock.calls.some(([url]) => url === '/api/admin/session/toggle' || url === '/api/admin/audio-device')).toBe(false);
     });
@@ -270,7 +276,7 @@ describe('Private rehearsal', () => {
 
         const start = screen.getByRole('button', { name: 'Start rehearsal' });
         expect(start).toBeDisabled();
-        expect(screen.getByText('Current service is live. End the live session before starting a rehearsal.')).toBeVisible();
+        expect(screen.getByText('KU1 is live. End the live session before starting a rehearsal.')).toBeVisible();
         expect(TestSocket.connections).toHaveLength(1);
     });
 });

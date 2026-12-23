@@ -1,6 +1,6 @@
 """Durable booth state, named verifier access and live review."""
 
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -15,14 +15,13 @@ import unicodedata
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from archive_journal import ArchiveJournal
-from audience_access import AudiencePassphraseUnreadable, default_passphrase, protect_passphrase, read_passphrase
+from audience_access import default_passphrase, valid_passphrase
 
 
 Record = dict[str, Any]
 Language = Literal["id", "en", "both"] | None
 SINGAPORE = timezone(timedelta(hours=8))
 INVITATION_SECONDS = 200 * 3600
-LEGACY_INVITATION_SECONDS = 20 * 60
 INVITATION_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 OPEN_INVITATION = "accepted_at IS NULL AND withdrawn_at IS NULL AND expired_at IS NULL AND closed_at IS NULL"
 INVALID_INVITATION = "Invitation expired, already used, or unavailable. Ask AV for a fresh code."
@@ -33,7 +32,7 @@ FLAG_ACTION_LIMIT = 80
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS booth_audience_access (
-    singleton INTEGER PRIMARY KEY CHECK (singleton=1), passphrase BLOB NOT NULL
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1), passphrase TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS booth_runs (
     run_id TEXT PRIMARY KEY, day TEXT NOT NULL, sequence INTEGER NOT NULL DEFAULT 0
@@ -94,8 +93,11 @@ CREATE TABLE IF NOT EXISTS archive_grants (
     PRIMARY KEY(reader_id, service_id)
 );
 CREATE TABLE IF NOT EXISTS verifiers (
-    verifier_id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE
+    verifier_id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL,
+    archived_at REAL, version INTEGER NOT NULL DEFAULT 0, name_conflict INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS verifier_name_lookup ON verifiers(name_key);
+CREATE UNIQUE INDEX IF NOT EXISTS verifier_unique_name ON verifiers(name_key) WHERE name_conflict=0;
 CREATE TABLE IF NOT EXISTS verifier_list_dismissals (
     service_id TEXT NOT NULL REFERENCES services(service_id),
     verifier_id TEXT NOT NULL REFERENCES verifiers(verifier_id) ON DELETE CASCADE,
@@ -107,7 +109,9 @@ CREATE TABLE IF NOT EXISTS verifier_roster_audit (
 CREATE TABLE IF NOT EXISTS invitations (
     invitation_id TEXT PRIMARY KEY, service_id TEXT REFERENCES services(service_id),
     verifier_id TEXT NOT NULL REFERENCES verifiers(verifier_id), digest TEXT NOT NULL UNIQUE,
-    expires_at REAL NOT NULL, accepted_at REAL, withdrawn_at REAL
+    expires_at REAL NOT NULL, accepted_at REAL, withdrawn_at REAL,
+    created_at REAL NOT NULL, purpose TEXT NOT NULL, assignment_id TEXT, key_id TEXT, nonce TEXT,
+    version INTEGER NOT NULL DEFAULT 0, replacement_id TEXT, closed_at REAL, expired_at REAL
 );
 CREATE TABLE IF NOT EXISTS verifier_invitation_audit (
     audit_id INTEGER PRIMARY KEY, service_id TEXT NOT NULL, verifier_id TEXT NOT NULL,
@@ -213,113 +217,10 @@ class ServiceStore:
         with self.connection() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
-            self._migrate_roster(db)
-            self._migrate_verifier_access(db)
         with self.transaction() as db:
-            self._migrate_invitations(db, revoked_keys)
+            self._reconcile_invitations(db, revoked_keys)
 
-    @staticmethod
-    def _migrate_roster(db: sqlite3.Connection) -> None:
-        if "name_key" in {row["name"] for row in db.execute("PRAGMA table_info(verifiers)")}:
-            return
-        db.execute("PRAGMA foreign_keys=OFF")
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            if "name_key" not in {row["name"] for row in db.execute("PRAGMA table_info(verifiers)")}:
-                rows = [(row["verifier_id"], row["name"], verifier_name_key(row["name"]))
-                        for row in db.execute("SELECT verifier_id,name FROM verifiers")]
-                db.execute("""CREATE TABLE verifiers_with_name_key (
-                    verifier_id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL,
-                    archived_at REAL, version INTEGER NOT NULL DEFAULT 0, name_conflict INTEGER NOT NULL DEFAULT 0
-                )""")
-                db.executemany("INSERT INTO verifiers_with_name_key(verifier_id,name,name_key) VALUES (?,?,?)", rows)
-                db.execute("""UPDATE verifiers_with_name_key SET name_conflict=1 WHERE name_key IN (
-                    SELECT name_key FROM verifiers_with_name_key GROUP BY name_key HAVING count(*)>1
-                )""")
-                db.execute("DROP TABLE verifiers")
-                db.execute("ALTER TABLE verifiers_with_name_key RENAME TO verifiers")
-                db.execute("CREATE INDEX verifier_name_lookup ON verifiers(name_key)")
-                db.execute("CREATE UNIQUE INDEX verifier_unique_name ON verifiers(name_key) WHERE name_conflict=0")
-                if db.execute("PRAGMA foreign_key_check").fetchone():
-                    raise sqlite3.IntegrityError("Verifier migration found invalid references.")
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        finally:
-            db.execute("PRAGMA foreign_keys=ON")
-
-    @staticmethod
-    def _migrate_verifier_access(db: sqlite3.Connection) -> None:
-        """Allow roster grants and persistent sign-ins without changing existing scopes or deadlines."""
-        def required_changes() -> list[tuple[str, str, str]]:
-            return [
-                (name, field, kind) for name, field, kind in (
-                    ("assignments", "service_id", "TEXT"),
-                    ("invitations", "service_id", "TEXT"),
-                    ("verifier_sessions", "expires_at", "REAL"),
-                )
-                if any(col["name"] == field and col["notnull"]
-                       for col in db.execute(f"PRAGMA table_info({name})"))
-            ]
-        if not required_changes():
-            return
-        db.execute("PRAGMA foreign_keys=OFF")
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            for name, field, kind in required_changes():
-                # Keep all prior columns (including invitation key rotation data),
-                # indexes, triggers and foreign keys while relaxing one constraint.
-                ddl = db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (name,)).fetchone()[0]
-                extras = db.execute(
-                    "SELECT sql FROM sqlite_schema WHERE tbl_name=? AND type IN ('index','trigger') AND sql IS NOT NULL",
-                    (name,),
-                ).fetchall()
-                columns = ddl[ddl.index("("):]
-                updated = columns.replace(f"{field} {kind} NOT NULL", f"{field} {kind}", 1)
-                if updated == columns:
-                    raise sqlite3.IntegrityError("Unrecognized verifier table definition.")
-                db.execute(f"CREATE TABLE scoped_{name} {updated}")
-                db.execute(f"INSERT INTO scoped_{name} SELECT * FROM {name}")
-                db.execute(f"DROP TABLE {name}")
-                db.execute(f"ALTER TABLE scoped_{name} RENAME TO {name}")
-                for (query,) in extras:
-                    db.execute(query)
-            if db.execute("PRAGMA foreign_key_check").fetchone():
-                raise sqlite3.IntegrityError("Verifier access migration found invalid references.")
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        finally:
-            db.execute("PRAGMA foreign_keys=ON")
-
-    def _migrate_invitations(self, db: sqlite3.Connection, revoked_keys: set[str]) -> None:
-        columns = {row["name"] for row in db.execute("PRAGMA table_info(invitations)")}
-        additions = {
-            "created_at": "REAL", "purpose": "TEXT", "assignment_id": "TEXT",
-            "key_id": "TEXT", "nonce": "TEXT", "version": "INTEGER NOT NULL DEFAULT 0",
-            "replacement_id": "TEXT", "closed_at": "REAL", "expired_at": "REAL",
-        }
-        for name, definition in additions.items():
-            if name not in columns:
-                db.execute(f"ALTER TABLE invitations ADD COLUMN {name} {definition}")
-        # A legacy device code was issued after its assignment was accepted.
-        # Sibling first-access codes from before acceptance cannot sign in a new device.
-        db.execute(
-            """UPDATE invitations SET created_at=expires_at-?, assignment_id=(
-                   SELECT a.assignment_id FROM assignments a
-                   WHERE a.service_id IS invitations.service_id AND a.verifier_id=invitations.verifier_id
-                   AND a.accepted_at<=invitations.expires_at-?
-                   AND (a.revoked_at IS NULL OR a.revoked_at>invitations.expires_at-?)
-                   ORDER BY a.accepted_at DESC LIMIT 1
-               ) WHERE purpose IS NULL""",
-            (LEGACY_INVITATION_SECONDS,) * 3,
-        )
-        db.execute(
-            """UPDATE invitations SET purpose=CASE WHEN assignment_id IS NULL
-               THEN 'first_access' ELSE 'device_sign_in' END WHERE purpose IS NULL""",
-        )
+    def _reconcile_invitations(self, db: sqlite3.Connection, revoked_keys: set[str]) -> None:
         now = _now()
         self._expire_invitations(db, now)
         self._revoke_compromised_invitation_keys(db, revoked_keys, now)
@@ -785,20 +686,12 @@ class ServiceStore:
                 return active["reader_id"]
         raise DomainError(401, "Enter the audience passphrase.")
 
-    def issue_reader(
-        self, identity: str | None = None, *, passphrase: str | None = None,
-        get_passphrase: Callable[[], str | None] | None = None,
-    ) -> str:
-        # Retain attendance for a browser after it proves the current passphrase again.
+    def issue_reader(self, identity: str | None = None, *, passphrase: str) -> str:
+        # Re-entry with the current code keeps this browser's attendance.
         with self.transaction() as db:
-            if get_passphrase is not None or passphrase is not None:
-                if get_passphrase is None:
-                    row = db.execute("SELECT passphrase FROM booth_audience_access WHERE singleton=1").fetchone()
-                    expected = read_passphrase(row[0]) if row else None
-                else:
-                    expected = get_passphrase()
-                if not expected or passphrase is None or not hmac.compare_digest(passphrase.encode(), expected.encode()):
-                    raise DomainError(401, "The audience passphrase is incorrect.")
+            row = db.execute("SELECT passphrase FROM booth_audience_access WHERE singleton=1").fetchone()
+            if not row or not valid_passphrase(passphrase) or passphrase != row[0]:
+                raise DomainError(401, "The audience passphrase is incorrect.")
             now = _now()
             existing = db.execute(
                 "SELECT * FROM readers WHERE credential_digest=?", (_digest(identity),),
@@ -819,46 +712,34 @@ class ServiceStore:
             return token
 
     def booth_passphrase(self, initial: str | None = None) -> str:
-        """Migrate a configured phrase or create the booth default once, including concurrent starts."""
+        """Seed the booth once, including concurrent starts."""
         if os.name != "nt":
             # SQLite creates its rollback/WAL files with the database's permissions.
             self.path.chmod(0o600)
         with self.transaction() as db:
             row = db.execute("SELECT passphrase FROM booth_audience_access WHERE singleton=1").fetchone()
             if row:
-                return read_passphrase(row[0])
+                if not valid_passphrase(row[0]):
+                    raise ValueError("Set a new audience passphrase in booth settings.")
+                return row[0]
             phrase = (initial or "").strip() or default_passphrase()
-            db.execute("INSERT INTO booth_audience_access VALUES (1, ?)", (protect_passphrase(phrase),))
+            if not valid_passphrase(phrase):
+                raise ValueError("Enter an audience passphrase of up to 128 characters.")
+            db.execute("INSERT INTO booth_audience_access VALUES (1, ?)", (phrase,))
             return phrase
 
-    def set_booth_passphrase(self, new_passphrase: str, *, replace_unreadable: bool = False) -> None:
+    def set_booth_passphrase(self, new_passphrase: str) -> None:
         phrase = new_passphrase.strip()
-        if not phrase or len(phrase) > 128:
+        if not valid_passphrase(phrase):
             raise ValueError("Enter an audience passphrase of up to 128 characters.")
         with self.transaction() as db:
             row = db.execute("SELECT passphrase FROM booth_audience_access WHERE singleton=1").fetchone()
-            try:
-                current = read_passphrase(row[0]) if row else None
-            except AudiencePassphraseUnreadable:
-                if not replace_unreadable:
-                    raise
-            else:
-                if replace_unreadable:
-                    raise DomainError(409, "Audience access changed. Reopen booth settings before trying again.")
-                if current == phrase:
-                    return
-            db.execute("INSERT OR REPLACE INTO booth_audience_access VALUES (1, ?)", (protect_passphrase(phrase),))
+            if row and row[0] == phrase:
+                return
+            db.execute("INSERT OR REPLACE INTO booth_audience_access VALUES (1, ?)", (phrase,))
             if self.journal is not None:
                 self.journal.rotate(db, phrase)
-            self._revoke_readers(db)
-
-    @staticmethod
-    def _revoke_readers(db: sqlite3.Connection) -> None:
-        db.execute("UPDATE readers SET revoked_at=? WHERE revoked_at IS NULL", (_now(),))
-
-    def revoke_readers(self) -> None:
-        with self.transaction() as db:
-            self._revoke_readers(db)
+            db.execute("UPDATE readers SET revoked_at=? WHERE revoked_at IS NULL", (_now(),))
 
     def authorize_reader(
         self, identity: str | None, service_id: str, connection: sqlite3.Connection | None = None,
@@ -963,28 +844,6 @@ class ServiceStore:
             raise DomainError(422, "Enter a verifier name of up to 100 characters.")
         return name, key
 
-    def _register_roster_name(
-        self, db: sqlite3.Connection, verifier_id: str, name: str, *,
-        allow_conflicts: bool = True, version: int = 0,
-    ) -> Record:
-        existing = db.execute("SELECT * FROM verifiers WHERE verifier_id=?", (verifier_id,)).fetchone()
-        if existing is not None and existing["version"] >= version:
-            return self._roster_view(existing)
-        name, key = self._verifier_name(name)
-        clash = db.execute("SELECT 1 FROM verifiers WHERE name_key=? AND verifier_id<>?", (key, verifier_id)).fetchone()
-        if clash and not allow_conflicts:
-            raise DomainError(409, "This name is already on the roster. Use a distinguishable name.")
-        if clash:
-            db.execute("UPDATE verifiers SET name_conflict=1 WHERE name_key=?", (key,))
-        row = db.execute("""INSERT INTO verifiers(verifier_id,name,name_key,version,name_conflict) VALUES (?,?,?,?,?)
-            ON CONFLICT(verifier_id) DO UPDATE SET name=excluded.name,name_key=excluded.name_key,
-            version=excluded.version,name_conflict=excluded.name_conflict RETURNING *""",
-            (verifier_id, name, key, version, int(bool(clash))),
-        ).fetchone()
-        if existing is not None and existing["name_key"] != key:
-            self._refresh_name_conflict(db, existing["name_key"])
-        return self._roster_view(row)
-
     def add_verifier(self, name: str) -> Record:
         name, key = self._verifier_name(name)
         with self.transaction() as db:
@@ -993,9 +852,10 @@ class ServiceStore:
                 raise DomainError(409, "Several existing verifiers match this name. Choose Manage on each row and give each verifier a distinct name.")
             if matches:
                 return {**self._roster_view(matches[0]), "created": False}
-            record = self._register_roster_name(db, str(uuid4()), name, allow_conflicts=False)
-            self._audit_roster(db, record["verifier_id"], "added")
-            return {**record, "created": True}
+            row = db.execute("INSERT INTO verifiers(verifier_id,name,name_key) VALUES (?,?,?) RETURNING *",
+                             (str(uuid4()), name, key)).fetchone()
+            self._audit_roster(db, row["verifier_id"], "added")
+            return {**self._roster_view(row), "created": True}
 
     def verifiers(self) -> list[Record]:
         with self.connection() as db:
@@ -1078,10 +938,16 @@ class ServiceStore:
             row = self._roster_row(db, verifier_id)
             self._require_roster_version(row, expected_version)
             if name is not None:
-                record = self._register_roster_name(db, verifier_id, name, allow_conflicts=False,
-                                                    version=row["version"] + 1)
+                name, key = self._verifier_name(name)
+                if db.execute("SELECT 1 FROM verifiers WHERE name_key=? AND verifier_id<>?",
+                              (key, verifier_id)).fetchone():
+                    raise DomainError(409, "This name is already on the roster. Use a distinguishable name.")
+                updated = db.execute("""UPDATE verifiers SET name=?,name_key=?,version=version+1,name_conflict=0
+                                        WHERE verifier_id=? RETURNING *""", (name, key, verifier_id)).fetchone()
+                if row["name_conflict"]:
+                    self._refresh_name_conflict(db, row["name_key"])
                 self._audit_roster(db, verifier_id, "renamed")
-                return record
+                return self._roster_view(updated)
             if archived == (row["archived_at"] is not None):
                 return self._roster_view(row)
             if archived:

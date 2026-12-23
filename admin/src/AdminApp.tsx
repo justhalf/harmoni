@@ -32,7 +32,7 @@ interface HostInput {
     channels?: number;
     sample_rate?: number;
     last_frame_at?: number | null;
-    signal?: string | boolean | null;
+    signal?: 'moving' | 'quiet' | 'unavailable';
 }
 interface HostStatus {
     run_id: string;
@@ -58,17 +58,13 @@ interface HostStatus {
     active_clients?: number;
     waiting_clients?: number;
     active_admins?: number;
-    audio_live?: boolean;
-    admission?: boolean | string;
     storage_pending?: boolean;
 }
-interface Health extends BroadcastEvent { audio_live?: boolean }
 interface SessionCommand {
     active: boolean;
-    service_id?: string;
-    run_id?: string;
-    expected_sequence?: number;
-    session_name?: string;
+    service_id: string;
+    run_id: string;
+    expected_sequence: number;
     action_id: string;
     expected_input?: number | string | null;
     allow_end_rehearsal?: boolean;
@@ -79,13 +75,18 @@ interface StartReview {
     source: string;
     input: number | string;
     rehearsal: boolean;
-    runId?: string;
+    runId: string;
 }
 type Desk = 'live' | 'rehearsal' | 'verifiers';
 type ConfirmationState = StartReview | { kind: 'end'; command: SessionCommand; name: string } | { kind: 'passphrase'; value: string } | { kind: 'device'; value: string; name: string };
 
-const isStatus = (value: unknown): value is HostStatus => typeof value === 'object' && value !== null
-    && 'run_id' in value && typeof value.run_id === 'string' && 'sequence' in value && typeof value.sequence === 'number';
+function isStatus(value: Partial<HostStatus> | null): value is HostStatus {
+    if (typeof value?.run_id !== 'string' || !value.run_id.trim()) return false;
+    const { sequence, service } = value;
+    if (typeof sequence !== 'number' || !Number.isSafeInteger(sequence) || sequence < 0) return false;
+    return service === null || (typeof service?.service_id === 'string' && service.service_id.trim() !== ''
+        && ['prepared', 'live', 'ending', 'ended', 'interrupted'].includes(service.state));
+}
 const singaporeDay = new Intl.DateTimeFormat('sv-SE', { timeZone: SINGAPORE });
 const serviceDate = new Intl.DateTimeFormat('en-SG', { timeZone: SINGAPORE, day: 'numeric', month: 'short', year: 'numeric' });
 const serviceWeekday = new Intl.DateTimeFormat('en-SG', { timeZone: SINGAPORE, weekday: 'short' });
@@ -201,11 +202,8 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
     const contentHeading = useRef<HTMLDivElement>(null);
     const [confirmation, setConfirmation] = useState<ConfirmationState | null>(null);
     const [status, setStatus] = useState<HostStatus | null>(null);
-    const [health, setHealth] = useState<Health>({});
     const [reachable, setReachable] = useState<boolean | null>(null);
     const pollNumber = useRef(0);
-    const [confirmed, setConfirmed] = useState(false);
-    const [services, setServices] = useState<Service[]>([]);
     const [serviceChoice, setServiceChoice] = useState<{ day: string; name: string }>();
     const [customName, setCustomName] = useState('');
     const [commandPending, setCommandPending] = useState(false);
@@ -242,10 +240,7 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
         applyToken('');
         pollNumber.current++;
         setStatus(null);
-        setHealth({});
         setReachable(null);
-        setConfirmed(false);
-        setServices([]);
         setServiceChoice(undefined);
         setCustomName('');
         setDesk(initialDesk());
@@ -340,33 +335,20 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
         const requestNumber = ++pollNumber.current;
         try {
             const response = await requestAdmin('/api/admin/service-status');
-            if (!response.ok && response.status !== 404) throw new Error();
-            const body: unknown = response.ok ? await response.json() : null;
-            if (isStatus(body)) {
-                if (requestNumber !== pollNumber.current) return null;
-                setStatus(previous => previous?.run_id === body.run_id && previous.sequence > body.sequence ? previous : body);
-                if (body.services) setServices(body.services);
-                if (body.input && 'index' in body.input) setInput(body.input.index ?? 'default');
-                if (body.input?.channels) setChannels(body.input.channels);
-                setReachable(true);
-                setConfirmed(true);
-                return body;
-            }
-            const legacyResponse = await request('/health');
-            if (!legacyResponse.ok) throw new Error();
-            const legacy: Health = await legacyResponse.json();
+            if (!response.ok) throw new Error();
+            const body: Partial<HostStatus> | null = await response.json();
+            if (!isStatus(body)) throw new Error();
             if (requestNumber !== pollNumber.current) return null;
-            setHealth(legacy);
-            if (legacy.audio_device_index !== undefined) setInput(legacy.audio_device_index ?? 'default');
-            if (legacy.audio_device_channels) setChannels(legacy.audio_device_channels);
+            setStatus(previous => previous?.run_id === body.run_id && previous.sequence > body.sequence ? previous : body);
+            if (body.input && 'index' in body.input) setInput(body.input.index ?? 'default');
+            if (body.input?.channels) setChannels(body.input.channels);
             setReachable(true);
-            setConfirmed(true);
-            return null;
+            return body;
         } catch {
             if (requestNumber === pollNumber.current) setReachable(false);
             return null;
         }
-    }, [requestAdmin, request]);
+    }, [requestAdmin]);
 
     const loadDevices = useCallback(async () => {
         setDevicesPending(true);
@@ -473,14 +455,14 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
         };
     }, [signedIn, desk, sample, requestAdmin]);
 
-    const captionState = status?.captions?.caption_state ?? health.caption_state ?? (health.soniox_activated ? health.soniox_connected ? 'live' : 'starting' : 'standby');
-    const active = status ? Boolean(status.service?.state === 'live' || status.service?.state === 'ending' || status.captions?.soniox_activated) : Boolean(health.soniox_activated);
+    const captionState = status?.captions?.caption_state ?? 'standby';
+    const active = status?.service?.state === 'live' || status?.service?.state === 'ending';
     const activeName = status?.service?.name ?? 'Current service';
     // The booth prepares a service on its current Singapore date. A live
     // service keeps its original date even if it crosses midnight.
     const boothDay = singaporeDay.format(status?.observed_at ? status.observed_at * 1000 : Date.now());
     const serviceDay = active && status?.service?.day ? status.service.day : boothDay;
-    const latestServices = services.length ? services : status?.services ?? NO_SERVICE;
+    const latestServices = status?.services ?? NO_SERVICE;
     const serviceDateValue = new Date(`${serviceDay}T00:00:00+08:00`);
     // Suggest KU2 once KU1 finishes today, while respecting a manual choice
     // across status polls until the service starts or the booth day changes.
@@ -499,8 +481,8 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
         const seconds = age(stamp);
         return !reachable ? 'Unavailable' : seconds === null ? 'Waiting' : seconds < 60 ? `${seconds.toFixed(1)} s ago` : formatSingaporeTime(stamp);
     };
-    const arrived = status?.audio_live ?? (status?.input?.last_frame_at ? (age(status.input.last_frame_at) ?? Infinity) < 5 : health.audio_live ?? false);
-    const signal = status?.input?.signal === 'moving' || status?.input?.signal === true;
+    const arrived = (age(status?.input?.last_frame_at) ?? Infinity) < 5;
+    const signal = status?.input?.signal === 'moving';
     const inputStatus = reachable === null ? 'Checking audio input…' : !reachable ? 'Audio status unavailable' : input === -1 ? 'Input disabled'
         : signal ? 'Signal moving' : status?.input?.signal === 'quiet' ? 'No signal'
             : status?.input?.signal === 'unavailable' ? 'Input unavailable' : arrived ? 'Audio arriving' : 'No recent audio';
@@ -513,10 +495,10 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
     const faults = outcomes.filter(needsRecovery).sort((a, b) => Number(b.state === 'failed') - Number(a.state === 'failed'));
     const delayed = active && status?.provider?.delayed;
     const provider = status?.provider;
-    const listeners = status?.active_clients ?? health.active_clients ?? 0;
+    const listeners = status?.active_clients ?? 0;
     // Waiting audience members are already included in active_clients.
-    const waiting = status?.active_clients != null ? status.waiting_clients : health.waiting_clients;
-    const admins = status?.active_admins ?? health.active_admins ?? 0;
+    const waiting = status?.waiting_clients;
+    const admins = status?.active_admins ?? 0;
     const statusLabel = reachable === null ? 'Checking server' : !reachable ? 'Server offline'
         : status?.service?.state === 'ending' ? 'Finishing captions'
             : status?.service?.state === 'interrupted' ? 'Session interrupted'
@@ -552,15 +534,12 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
         });
     };
 
-    const prepare = async (name = selectedName): Promise<Service | null> => {
-        if (!name || !reachable) return null;
+    const prepare = async (name: string, sequence: number): Promise<Service> => {
         const prior = latestServices.find(service => service.name === name && service.day === serviceDay && service.state === 'prepared');
         if (prior) return prior;
-        const response = await requestAdmin('/api/admin/services', json({ name, expected_sequence: status?.sequence }));
+        const response = await requestAdmin('/api/admin/services', json({ name, expected_sequence: sequence }));
         if (!response.ok) throw new Error();
-        const service: Service = await response.json();
-        setServices(previous => [...previous.filter(item => item.service_id !== service.service_id), service]);
-        return service;
+        return response.json();
     };
 
     const runCommand = async (command: SessionCommand) => {
@@ -591,7 +570,7 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
             await reconcile();
         } catch {
             const known = await reconcile();
-            if (known?.service?.service_id === command.service_id && (known?.service?.state === (command.active ? 'live' : 'ended'))) {
+            if (known?.service?.service_id === command.service_id && known.service.state === (command.active ? 'live' : 'ended')) {
                 lastCommand.current = null;
                 return;
             }
@@ -600,8 +579,9 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
     };
 
     const requestStart = async (review?: StartReview) => {
-        const rehearsal = rehearsalActive || Boolean(status?.rehearsal_active);
-        if (review && (active || !reachable || startProblem || review.runId !== status?.run_id || review.name !== selectedName
+        if (!status) return;
+        const rehearsal = rehearsalActive || Boolean(status.rehearsal_active);
+        if (review && (active || !reachable || startProblem || review.runId !== status.run_id || review.name !== selectedName
             || review.input !== input || (rehearsal && !review.rehearsal))) {
             setCommandError('The service or audio input changed. Check the current settings before starting.');
             return;
@@ -609,29 +589,30 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
         if (commandPending || !reachable || startProblem || active) return;
         if (!review && (sample || rehearsal)) {
             setConfirmation({ kind: 'start', name: selectedName, source: currentDeviceName,
-                input, rehearsal, runId: status?.run_id });
+                input, rehearsal, runId: status.run_id });
             return;
         }
         setCommandPending(true);
         setCommandError('');
         try {
-            const service = status ? await prepare() : null;
-            const updated = status ? await reconcile() : null;
-            if (status && (!service || !updated || updated.service?.state === 'live' || updated.run_id !== status.run_id)) {
+            const service = await prepare(selectedName, status.sequence);
+            const updated = await reconcile();
+            if (typeof service?.service_id !== 'string' || !service.service_id.trim() || service.state !== 'prepared'
+                || !updated || updated.run_id !== status.run_id
+                || updated.service?.state === 'live' || updated.service?.state === 'ending') {
                 setCommandError('The host or service changed. Review the confirmed status before starting.');
                 return;
             }
-            if ((updated?.input && 'index' in updated.input && (updated.input.index ?? 'default') !== input)
-                || (updated?.rehearsal_active && !review?.rehearsal)) {
+            if ((updated.input && 'index' in updated.input && (updated.input.index ?? 'default') !== input)
+                || (updated.rehearsal_active && !review?.rehearsal)) {
                 setCommandError('The production source or rehearsal changed. Check the current settings before starting.');
                 return;
             }
-            const before = updated ?? status;
             const previous = lastCommand.current;
-            const action = previous?.active && previous.service_id === service?.service_id && previous.expected_sequence === before?.sequence ? previous.action_id : operationId();
-            await runCommand({ active: true, service_id: service?.service_id, run_id: before?.run_id,
+            const action = previous?.active && previous.service_id === service.service_id && previous.expected_sequence === updated.sequence ? previous.action_id : operationId();
+            await runCommand({ active: true, service_id: service.service_id, run_id: updated.run_id,
                 expected_input: input === 'default' ? null : input, allow_end_rehearsal: review?.rehearsal ?? false,
-                expected_sequence: before?.sequence, session_name: status ? undefined : `${serviceDay}-${selectedName}`, action_id: action });
+                expected_sequence: updated.sequence, action_id: action });
         } catch {
             setCommandError('The session could not be prepared. Check the confirmed status and try again.');
         } finally { setCommandPending(false); }
@@ -640,6 +621,7 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
     const retryEnd = status?.service?.state === 'ending' && lastCommand.current?.active === false
         && status.service.service_id === lastCommand.current?.service_id;
     const requestEnd = () => {
+        if (!status?.service || !reachable) return;
         const previous = lastCommand.current;
         if (retryEnd && previous) {
             setCommandPending(true);
@@ -647,9 +629,9 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
             void runCommand(previous).finally(() => setCommandPending(false));
             return;
         }
-        const action = previous?.active === false && previous.service_id === status?.service?.service_id && previous.expected_sequence === status?.sequence ? previous.action_id : operationId();
-        setConfirmation({ kind: 'end', name: activeName, command: { active: false, service_id: status?.service?.service_id,
-            run_id: status?.run_id, expected_sequence: status?.sequence, action_id: action } });
+        const action = previous?.active === false && previous.service_id === status.service.service_id && previous.expected_sequence === status.sequence ? previous.action_id : operationId();
+        setConfirmation({ kind: 'end', name: activeName, command: { active: false, service_id: status.service.service_id,
+            run_id: status.run_id, expected_sequence: status.sequence, action_id: action } });
     };
 
     const applyDevice = async (value: string) => {
@@ -716,10 +698,7 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
     };
 
     const handleCaptionEvent = (payload: BroadcastEvent) => {
-        if (payload.type === 'status' || payload.type === 'health') {
-            setHealth(previous => ({ ...previous, ...payload }));
-            if (payload.type === 'status') void reconcile();
-        }
+        if (payload.type === 'status') void reconcile();
     };
 
     if (!signedIn) return <div className="min-h-[100dvh] bg-harmoni-shell text-harmoni-ivory">
@@ -737,7 +716,7 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
         </main>
     </div>;
 
-    if (!confirmed) return <>
+    if (!status) return <>
         <Masthead />
         <main className="mx-auto max-w-md px-4 py-10">
             <div className={PANEL} role="status">
@@ -883,7 +862,7 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
                     </section>}
                     <div className="min-w-0 min-[700px]:col-start-1 min-[700px]:row-span-2 min-[700px]:row-start-1">
                         <LiveTranscription token={token} onAccessExpired={refresh} onEvent={handleCaptionEvent} visible={desk === 'live'} appearance={appearance} onAppearanceChange={updateAppearance}
-                            snapshot={status ? { serviceId: status.service?.service_id, serviceName: status.service?.name, passages: status.passages, interim: status.interim, degraded: status.storage_pending || reachable === false } : undefined} />
+                            snapshot={{ serviceId: status.service?.service_id, serviceName: status.service?.name, passages: status.passages, interim: status.interim, degraded: status.storage_pending || reachable === false }} />
                     </div>
                     <aside id="audio-details" className={`min-w-0 gap-3 min-[700px]:order-none min-[700px]:col-start-2 min-[700px]:row-start-2 min-[700px]:grid ${!active ? 'grid' : showAudio ? 'order-first grid' : 'hidden'}`}>
                         <section className={PANEL} aria-labelledby="audio-heading">

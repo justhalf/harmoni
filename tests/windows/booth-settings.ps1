@@ -243,6 +243,17 @@ function New-BoothDialog {
             if ($marker.AccessibleName -notlike 'Pending.*') { throw 'An edited folder retained a passed check.' }
             return
         }
+        $code = $this.Controls | Where-Object AccessibleName -eq 'Audience passphrase'
+        if ($code) {
+            $saveCode = $this.Controls | Where-Object Text -eq 'Save passphrase'
+            if ($code.UseSystemPasswordChar -or -not $code.Enabled -or -not $saveCode.Enabled -or
+                $code.Text -cne [string]$audienceFixture.passphrase) { throw 'Audience entry code is hidden or unavailable.' }
+            $code.Text = 'new code'
+            if (-not ($this.Controls | Where-Object AccessibleName -like 'Pending.*signs readers out*')) {
+                throw 'Editing the entry code must explain the effect on readers.'
+            }
+            return
+        }
         $address = $this.Controls | Where-Object AccessibleName -eq 'Soniox API server URL'
         if ($address) {
             $address.Text = 'https://api.eu.soniox.com.example.invalid/v1'
@@ -342,6 +353,15 @@ foreach ($boothScale in @(1, 1.25, 1.5, 2)) {
     Show-ConnectorSetup
     Show-BoothSettingsDialog
     Show-RecordingFolderDialog
+    & {
+        function Invoke-BoothAudiencePassphrase($Action) {
+            if ($Action -cne 'get-passphrase') { throw 'Unexpected audience change.' }
+            return $audienceFixture
+        }
+        foreach ($audienceFixture in @{ state = 'ready'; passphrase = 'A' },@{ state = 'invalid' }) {
+            Show-AudiencePassphraseDialog
+        }
+    }
 }
 
 # Exercise public links with a real, hidden form. The overrides keep the test

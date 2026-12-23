@@ -22,6 +22,9 @@ def pytest_configure(config: pytest.Config) -> None:
     # The app opens its SQLite database during import, before test fixtures run.
     directory = TemporaryDirectory(prefix="harmoni-tests-")
     environment = pytest.MonkeyPatch()
+    environment.setenv("PYTHON_DOTENV_DISABLED", "1")
+    environment.setenv("SONIOX_API_KEY", "local-test-key")
+    environment.setenv("SONIOX_REGION", "jp")
     environment.setenv("HARMONI_DATA_DIR", str(Path(directory.name) / "data"))
     environment.setenv("HARMONI_RECORDINGS_DIR", str(Path(directory.name) / "recordings"))
     environment.delenv("HARMONI_D1_PROFILE", raising=False)

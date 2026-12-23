@@ -43,7 +43,7 @@ The [example profile](../deploy/windows/site-profile.example.json) defines local
 
 ## Audience access and recovery
 
-Harmoni creates an audience passphrase for a new booth. This entry code deters casual visitors and crawlers. To view or change it, stop hosting and open **Maintenance → Audience passphrase**. The code survives restarts. While hosting, use **Admin → Audience passphrase → Change passphrase**. When restoring the database to a different PC or profile, use **Maintenance → Set access** to restore unreadable credentials. If the audience passphrase cannot be read, enter a new one in **Audience passphrase**, choose **Save passphrase**, confirm the replacement and announce it so readers can rejoin.
+Harmoni creates an audience passphrase for a new booth. This entry code deters casual visitors and crawlers. The code stays with the service database across restarts and Windows profiles. To view or change it while hosting is stopped, open **Maintenance → Audience passphrase**. While hosting, use **Admin → Audience passphrase → Change passphrase**. Changing the code signs readers out, so announce the new code. When restoring the database to a different PC or profile, use **Maintenance → Set access** to restore private credentials.
 
 ## Uninstall Harmoni
 

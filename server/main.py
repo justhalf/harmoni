@@ -44,7 +44,6 @@ from live_passages import LivePassages
 from recording import passage_clip, recording_outcome, recording_status, recover_recordings
 from rehearsal import (
     PrivateRehearsalRequest,
-    RehearsalRequest,
     rehearsal_active,
     run_private_rehearsal,
     run_rehearsal_meter,
@@ -335,11 +334,10 @@ class SessionToggleReq(BaseModel):
     active: bool
     expected_input: int | str | None = None
     allow_end_rehearsal: bool | None = None
-    session_name: str | None = Field(default=None, max_length=100)
-    service_id: str | None = Field(default=None, max_length=128)
-    run_id: str | None = Field(default=None, max_length=128)
-    expected_sequence: int | None = Field(default=None, ge=0)
-    action_id: str | None = Field(default=None, max_length=128)
+    service_id: str = Field(min_length=1, max_length=128)
+    run_id: str = Field(min_length=1, max_length=128)
+    expected_sequence: int = Field(ge=0)
+    action_id: str = Field(min_length=1, max_length=128)
 
 
 async def serialize_service_controls(_=Depends(verify_admin)) -> AsyncIterator[None]:
@@ -420,7 +418,7 @@ def apply_saved_audio_device() -> None:
             audio.terminate()
 
 
-async def _start_capture(name: str, service_id: str | None, started_at: float | None) -> None:
+async def _start_capture(name: str, service_id: str, started_at: float) -> None:
     global live_passages
     session_state.last_audio_sent_at = None
     session_state.last_caption_at = None
@@ -434,7 +432,7 @@ async def _start_capture(name: str, service_id: str | None, started_at: float | 
     session_state.current_session_name = name
     session_state.current_service_id = service_id
     session_state.begin_recording(store.note_capture)
-    session_state.session_start_ts = started_at or time.time()
+    session_state.session_start_ts = started_at
     live_passages = LivePassages()
     await manager.broadcast(session_state.caption_status_message())
     start_soniox_task()
@@ -479,25 +477,8 @@ async def toggle_session(req: SessionToggleReq) -> dict:
             raise HTTPException(409, "A private rehearsal started. Confirm before ending it.")
     if req.active and getattr(app.state, "hosting_draining", False):
         raise HTTPException(409, "The booth is finishing. Start a new Harmoni run first.")
-    if req.service_id is None:
-        if session_state.current_service_id:
-            raise HTTPException(409, "Refresh Admin before controlling this service.")
-        if req.active and not getattr(app.state, "soniox_task", None):
-            if not req.session_name or not req.session_name.strip():
-                raise HTTPException(400, "Enter a service name.")
-            if session_state.audio_device_index == -1:
-                raise HTTPException(400, "Select an audio input before starting captions.")
-            await _start_capture(req.session_name.strip(), None, None)
-            return {"status": "started", "session_name": session_state.current_session_name}
-        if not req.active and getattr(app.state, "soniox_task", None):
-            await _end_capture()
-            return {"status": "stopped"}
-        return {"status": "no_change"}
-
-    if req.run_id != RUN_ID or req.expected_sequence is None or not req.action_id:
+    if req.run_id != RUN_ID:
         raise HTTPException(409, "Refresh the booth status and retry with the current service.")
-    current_status = await asyncio.to_thread(store.status, RUN_ID)
-    current = current_status["service"]
     service_id = req.service_id
     if req.active:
         if session_state.audio_device_index == -1:
@@ -516,9 +497,10 @@ async def toggle_session(req: SessionToggleReq) -> dict:
         receipt = await asyncio.to_thread(store.end_receipt, RUN_ID, service_id, req.action_id, req.expected_sequence)
         if receipt is not None:
             service = receipt
-        elif not current or current["service_id"] != service_id or current["run_id"] != RUN_ID:
-            raise HTTPException(409, "That service is no longer the current booth service.")
         else:
+            current = (await asyncio.to_thread(store.status, RUN_ID))["service"]
+            if not current or current["service_id"] != service_id or current["run_id"] != RUN_ID:
+                raise HTTPException(409, "That service is no longer the current booth service.")
             service = await _end_durable(service_id, req.action_id, req.expected_sequence)
         outcome = "stopped"
     return {**await service_status(include_passages=False), "status": outcome, "service": service}
@@ -731,19 +713,11 @@ async def receive_admin_auth(websocket: WebSocket, token: str) -> str:
 @app.websocket("/ws/admin/rehearsal")
 async def admin_rehearsal(websocket: WebSocket) -> None:
     await websocket.accept()
-    meter_only = False
     try:
         auth_data = await asyncio.wait_for(websocket.receive_json(), timeout=5.0)
-        versioned = "source" in auth_data
-        if versioned:
-            request = PrivateRehearsalRequest.model_validate(auth_data)
-            await receive_admin_auth(websocket, request.access_token)
-            filename = request.source.sample_id if request.source.type == "file" else None
-            meter_only = request.meter_only
-        else:
-            legacy = RehearsalRequest.model_validate(auth_data)
-            await receive_admin_auth(websocket, legacy.token)
-            filename = legacy.filename
+        request = PrivateRehearsalRequest.model_validate(auth_data)
+        await receive_admin_auth(websocket, request.access_token)
+        filename = request.source.sample_id if request.source.type == "file" else None
     except WebSocketDisconnect:
         return
     except Exception:
@@ -755,7 +729,7 @@ async def admin_rehearsal(websocket: WebSocket) -> None:
             await websocket.send_json({"type": "error", "detail": "The booth is finishing."})
             await close_socket(websocket, 1008)
             return
-        if meter_only:
+        if request.meter_only:
             await run_rehearsal_meter(websocket, filename, session_state)
             return
         # run_private_rehearsal registers the running task before its first await.
@@ -763,11 +737,7 @@ async def admin_rehearsal(websocket: WebSocket) -> None:
             await websocket.send_json({"type": "error", "detail": "The booth is changing state. Try again shortly."})
             await close_socket(websocket, 1008)
             return
-        await run_private_rehearsal(
-            websocket, filename, session=session_state, versioned=versioned,
-            live_connecting=session_state.soniox_activated and not session_state.soniox_connected,
-            live_active=session_state.soniox_activated,
-        )
+        await run_private_rehearsal(websocket, filename, session_state)
     finally:
         admin_sockets.pop(websocket, None)
 
@@ -779,7 +749,7 @@ async def admin_stream(websocket: WebSocket, *, audio: bool) -> None:
         auth = await asyncio.wait_for(websocket.receive_json(), timeout=5.0)
         await receive_admin_auth(websocket, auth["token"])
         if audio:
-            await manager.connect_viz(websocket)
+            manager.connect_viz(websocket)
         else:
             await manager.connect_admin_captions(websocket, session_state)
         connected = True
@@ -795,7 +765,7 @@ async def admin_stream(websocket: WebSocket, *, audio: bool) -> None:
             if audio:
                 manager.disconnect_viz(websocket)
             else:
-                await manager.disconnect_admin_captions(websocket)
+                manager.disconnect_admin_captions(websocket)
 
 
 @app.websocket("/ws/admin/audio")
@@ -1177,7 +1147,7 @@ async def command_receipt(command_id: str) -> dict:
 
 
 app.include_router(make_service_router(
-    store, verify_admin, None, lambda: RUN_ID,
+    store, verify_admin, lambda: RUN_ID,
     clip_provider=lookup_clip, verifier_base_url=verifier_origin,
     on_reader_resolved=lambda identity, phase: manager.reader_resolved(identity, phase),
 ))
@@ -1213,7 +1183,7 @@ async def local_command(req: LocalCommand) -> dict:
                     or req.resume_command_id or not req.service_id or getattr(app.state, "hosting_draining", False)):
                 raise HTTPException(409, "Refresh recording details. A verified, sealed source is required.")
             session_state.track_export(asyncio.create_task(asyncio.to_thread(
-                recover_recordings, req.service_id, recheck_ready=True,
+                recover_recordings, {req.service_id}, recheck_ready=True,
             )), req.service_id)
             # Acknowledgement confirms scheduling only. The same status checks
             # as normal export determine when this service is ready.

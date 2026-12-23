@@ -3,7 +3,7 @@ import { actionId, ApiError, changedFields, conflictPassage, isUnauthorized, lan
     type Assignment, type Correction, type CorrectionReceipt, type Passage, type ReviewCase, type Suggestion } from './api';
 import type { Draft } from './PassageEditor';
 
-export function verifierDraftKey(assignment: Assignment): string {
+function verifierDraftKey(assignment: Assignment): string {
     return `harmoni-verifier-draft-v1:${assignment.service.service_id}:${assignment.assignment_id}`;
 }
 

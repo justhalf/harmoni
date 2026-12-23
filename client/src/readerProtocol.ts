@@ -1,5 +1,5 @@
-export type ReaderPhase = 'auth' | 'waiting' | 'live' | 'ended' | 'pending';
-export type Language = 'id' | 'en';
+type ReaderPhase = 'auth' | 'waiting' | 'live' | 'ended' | 'pending';
+type Language = 'id' | 'en';
 export type FlagLanguage = Language | 'both' | null;
 
 export interface Service {
@@ -52,11 +52,9 @@ export interface StreamMessage {
     cursor?: number;
     id?: string;
     en?: string;
-    caption_state?: CaptionState;
     status?: CaptionState;
     storage_pending?: boolean;
     replay?: boolean;
-    gap?: boolean;
 }
 
 export class ReaderRequestError extends Error {
@@ -120,7 +118,7 @@ export function passageTime(milliseconds: number | null | undefined) {
     return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 }
 
-export interface ChangedWord {
+interface ChangedWord {
     text: string;
     changed: boolean;
 }
@@ -165,10 +163,9 @@ export function readPreference(key: string) {
     }
 }
 
-export function savePreference(key: string, value: string | null) {
+export function savePreference(key: string, value: string) {
     try {
-        if (value === null) localStorage.removeItem(key);
-        else localStorage.setItem(key, value);
+        localStorage.setItem(key, value);
     } catch {
         // A private browser can deny persistent device preferences.
     }

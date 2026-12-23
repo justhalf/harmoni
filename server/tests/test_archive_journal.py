@@ -172,7 +172,7 @@ def test_flags_verifier_revocation_and_interruption(booth: ServiceStore) -> None
     verifier = booth.add_verifier("Maya")
     code = booth.invite(sid, verifier["verifier_id"])["verification_code"]
     token, assignment = booth.accept_invitation(code)
-    reader = booth.issue_reader()
+    reader = booth.issue_reader(passphrase=booth.booth_passphrase())
     booth.resolve_reader(reader)
     passage = booth.append_passage(sid, "Mazmur", "Psalm")
     report = booth.report_flag(reader, sid, passage["passage_id"], 1, "my-flag", "en")
@@ -239,16 +239,17 @@ def test_late_revocation_invalidates_handoff(booth: ServiceStore, lost_ack: bool
     assert journal.status()["state"] == "synced"
 
 
-def test_older_short_phrase_is_held_without_blocking_later_service(booth: ServiceStore) -> None:
+def test_single_character_code_works_for_archived_and_live_services(booth: ServiceStore) -> None:
     journal = enable(booth)
-    booth.set_booth_passphrase("short")
+    booth.set_booth_passphrase("A")
+    booth.issue_reader(passphrase="A")
     first = start(booth, "KU1")
     end(booth, first)
     booth.set_booth_passphrase("Valid phrase")
     second = start(booth, "KU2")
     end(booth, second, close=True)
     old, later = [json.loads(t["payload"])["service"] for t in journal.pending()]
-    assert old["held"] and not old["valid"] and not old["salt"] and not old["phrase_hash"]
+    assert old["valid"] and old["salt"] and old["phrase_hash"] and not old["held"]
     assert later["valid"] and later["phrase_hash"] and not later["held"]
 
 
@@ -290,7 +291,7 @@ def test_damaged_confirmation_cannot_show_success_or_supply_a_parent(booth: Serv
 
 def test_upgrade_preserves_old_data_without_replaying_it(booth: ServiceStore) -> None:
     first = start(booth, "KU1", "2026-12-13")
-    reader = booth.issue_reader()
+    reader = booth.issue_reader(passphrase=booth.booth_passphrase())
     booth.resolve_reader(reader)
     end(booth, first, close=True)
     # A previous installation may have outstanding work. The new booth must

@@ -285,34 +285,24 @@ function Show-RecordingFolderDialog {
 # explicit maintenance request, never while setting up Soniox or recordings.
 function Show-AudiencePassphraseDialog {
     $audience = Invoke-BoothAudiencePassphrase 'get-passphrase'
-    $replaceUnreadable = $audience.state -eq 'unreadable'
     $settings = New-BoothDialog 'Audience passphrase' 263
     $pass = Add-SetupControl $settings 'TextBox' 'Audience passphrase' 18
     if ($audience.state -eq 'ready') { $pass.Text = $audience.passphrase }
     $status = [Windows.Forms.Label]::new()
     Set-BoothBounds $status 22 83 555 65
-    if ($replaceUnreadable) { Set-BoothCheck $status failed 'This Windows profile cannot open the saved passphrase. Enter a replacement.' }
-    elseif ($audience.state -ne 'ready') { Set-BoothCheck $status failed 'Audience access changed. Reopen Audience passphrase and try again.' }
+    if ($audience.state -eq 'invalid') { Set-BoothCheck $status failed 'Enter a new audience passphrase. The saved entry is invalid.' }
     else { Set-BoothCheck $status passed 'Audience access is saved. Changing the passphrase signs readers out.' }
     $pass.Add_TextChanged({ Set-BoothCheck $status pending 'Changing the passphrase signs readers out. Share the new passphrase with them.' })
     $settings.Controls.Add($status)
     $save = Add-SetupButton $settings 'Save passphrase' 22 156 193
-    $save.Enabled = $replaceUnreadable -or $audience.state -eq 'ready'
-    $pass.Enabled = $save.Enabled
     $save.Add_Click({
         try {
             $value = $pass.Text.Trim()
             if (-not $value -or $value.Length -gt 128) { throw 'Enter an audience passphrase of up to 128 characters.' }
-            $action = 'set-passphrase'
-            if ($replaceUnreadable) {
-                $message = 'Replace the saved audience passphrase? Readers will need the new passphrase to reconnect.'
-                if ([Windows.Forms.MessageBox]::Show($settings, $message, 'Replace audience passphrase', 'YesNo') -ne 'Yes') { return }
-                $action = 'replace-unreadable-passphrase'
-            }
             Set-BoothCheck $status checking 'Saving the audience passphrase...'
             $status.Refresh()
-            $saved = Invoke-BoothAudiencePassphrase $action $value
-            if ($saved.state -ne 'ready') { throw 'Audience access changed. Reopen Audience passphrase and try again.' }
+            $saved = Invoke-BoothAudiencePassphrase 'set-passphrase' $value
+            if ($saved.state -ne 'ready') { throw 'Could not verify the saved audience passphrase.' }
             $settings.Close()
         } catch { Set-BoothCheck $status failed $_.Exception.Message }
     })

@@ -30,9 +30,8 @@ export function useServiceFeed(service: Service, onRevoked: () => void) {
                 const previousCursor = current?.cursor;
                 if (current) {
                     const update = await request<FeedEvents>(`${path}/events?after=${current.cursor}`, { signal });
-                    if (update.gap) current = undefined;
                     for (const event of update.events) {
-                        if (!current || event.service_id !== id || event.cursor > current.cursor + 1) {
+                        if (event.service_id !== id || event.cursor > current.cursor + 1) {
                             current = undefined;
                             break;
                         }

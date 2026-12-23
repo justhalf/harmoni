@@ -1,4 +1,4 @@
-export type Language = 'id' | 'en';
+type Language = 'id' | 'en';
 export type Bilingual = Record<Language, string>;
 export type Changes = Partial<Bilingual>;
 export const languages = ['id', 'en'] as const;
@@ -50,14 +50,13 @@ export interface FeedSnapshot {
     service: Service;
 }
 
-export type FeedEvent = { cursor: number; service_id: string } & (
+type FeedEvent = { cursor: number; service_id: string } & (
     | { type: 'passage.added' | 'passage.replaced'; passage: Passage }
     | { type: 'service.changed'; service: Service }
 );
 
 export interface FeedEvents {
     events: FeedEvent[];
-    gap?: boolean;
 }
 
 export interface LiveStatus {

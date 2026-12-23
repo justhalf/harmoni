@@ -191,8 +191,12 @@ function Send-FixtureStatus($Status, [switch]$Retry) {
 }
 
 try {
-    $form.FitDisplay(96,[Drawing.Rectangle]::new(0,0,1360,820),[Drawing.Point]::Empty)
+    # Create the native frame before fitting the synthetic monitor. Otherwise
+    # CenterScreen can move this hidden window onto the physical desktop.
+    $form.StartPosition = 'Manual'
     [void]$form.Handle
+    $work = [Drawing.Rectangle]::new(0,0,1360,820)
+    $form.FitDisplay(96,$work,[Drawing.Point]::Empty)
     # Use native bounds to avoid caching a client width larger than the screen.
     $frameSize = [Drawing.Size]::Subtract($form.Size, $form.ClientSize)
     $snapshot = @{
@@ -232,8 +236,10 @@ try {
     Test-Screen ku1 'Check KU1 in the Admin Dashboard' 2
     # Keep an operator's open diagnostics in place across a real status poll.
     $closedBounds = $form.Bounds
+    if (-not $work.Contains($closedBounds)) { throw 'The collapsed booth window is outside the test monitor.' }
     Switch-PanelDetails
     $openedBounds = $form.Bounds
+    if (-not $work.Contains($openedBounds)) { throw 'Details expanded past the test monitor.' }
     $status.routes.admin.public = 'unavailable'
     Send-FixtureStatus $status
     if ($openedBounds.Height -le $closedBounds.Height -or $form.Bounds -ne $openedBounds -or

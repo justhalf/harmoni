@@ -15,10 +15,9 @@ def final_token(text: str) -> dict:
 async def admin_snapshot(manager: ConnectionManager, session: ActiveSession) -> dict:
     socket = AsyncMock()
     await manager.connect_admin_captions(socket, session)
-    status, history, health = [call.args[0] for call in socket.send_json.await_args_list]
+    status, history = [call.args[0] for call in socket.send_json.await_args_list]
     assert status == session.caption_status_message()
-    assert health["type"] == "health"
-    await manager.disconnect_admin_captions(socket)
+    manager.disconnect_admin_captions(socket)
     return history
 
 
@@ -105,6 +104,6 @@ async def test_new_live_packet_waits_until_snapshot_is_sent(
         tasks.create_task(manager.broadcast({"tokens": [final_token("new live line")]}))
         release_status.set()
 
-    assert [message.get("type") for message in messages] == ["status", "caption_history", "health", None]
+    assert [message.get("type") for message in messages] == ["status", "caption_history", None]
     assert messages[1]["tokens"] == []
-    assert messages[3]["caption_sequence"] == 1
+    assert messages[2]["caption_sequence"] == 1

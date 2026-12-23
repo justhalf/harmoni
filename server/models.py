@@ -35,12 +35,6 @@ BROWSER_CLOSE_TIMEOUT_SECONDS = 0.2
 # after three missed polls without adding a second connection or heartbeat.
 WAITING_READER_TTL = 15
 
-class TranslationToken(BaseModel):
-    """Represents a token mapped from Soniox output."""
-    text: str
-    is_final: bool
-    language: str
-
 CaptionState = Literal["standby", "starting", "live", "reconnecting", "ended"]
 
 
@@ -115,7 +109,7 @@ class ActiveSession(BaseModel):
             await asyncio.to_thread(self._note_capture, self.current_service_id, tuple(self._segments), self.recording_error)
 
     def record_audio(self, data: bytes, captured_at: float | None = None) -> bytes:
-        if self.current_session_name is None or not data:
+        if not self.current_service_id or self.current_session_name is None or not data:
             return data
         try:
             if self._recording is None:
@@ -127,7 +121,7 @@ class ActiveSession(BaseModel):
             recording = self._recording
             start_frame = recording.frames
             recording.write(data)
-            if self.current_service_id and captured_at is not None:
+            if captured_at is not None:
                 duration = (recording.frames - start_frame) / recording.sample_rate
                 start_ms = round((captured_at - duration - self.session_start_ts) * 1000)
                 return CapturedChunk(data, recording.segment_id, start_frame, recording.sample_rate,
@@ -256,11 +250,9 @@ class ConnectionManager:
             if not await self._send_to_browser(websocket, status) or not await self._send_to_browser(websocket, history):
                 raise ConnectionError("The Admin caption socket closed during initial delivery.")
             self.admin_connections.add(websocket)
-            await self._broadcast_health_to_admins()
 
-    async def disconnect_admin_captions(self, websocket: WebSocket) -> None:
+    def disconnect_admin_captions(self, websocket: WebSocket) -> None:
         self.admin_connections.discard(websocket)
-        await self._broadcast_health_to_admins()
 
     @staticmethod
     async def _close_browser(websocket: WebSocket, code: int, reason: str) -> None:
@@ -289,15 +281,7 @@ class ConnectionManager:
         results = await asyncio.gather(*(self._send_to_browser(peer, message) for peer in peers))
         connections.difference_update(peer for peer, sent in zip(peers, results) if not sent)
 
-    async def _broadcast_health_to_admins(self) -> None:
-        message = {
-            "type": "health",
-            **self.listener_counts(),
-            "active_admins": len(self.admin_connections)
-        }
-        await self._broadcast_to_browsers(self.admin_connections, message)
-
-    async def connect_viz(self, websocket: WebSocket):
+    def connect_viz(self, websocket: WebSocket) -> None:
         self.admin_viz_connections.add(websocket)
 
     def disconnect_viz(self, websocket: WebSocket):

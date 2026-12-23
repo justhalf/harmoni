@@ -14,7 +14,7 @@ foreach ($action in 'Install','Repair','Uninstall','Enroll','Update') {
     if ($accepted -ne ($action -eq 'Update')) { throw "Invalid panel-only setup action policy for $action." }
 }
 $functions = @('Get-ExistingService', 'Assert-Stopped', 'Install-Service', 'Resolve-ProgramFolder',
-    'Save-ProgramInventory', 'Remove-RetiredArchiveFiles', 'Assert-ProgramAccess',
+    'Save-ProgramInventory', 'Assert-ProgramAccess',
     'Initialize-ProgramFolder', 'Assert-ProgramTree', 'Test-ProgramInstallation', 'Get-RepairArchivePath', 'Get-RepairFileHashes')
 foreach ($node in $ast.FindAll({
     param($item)
@@ -246,56 +246,6 @@ try {
             try { Initialize-ProgramFolder $registeredProgram -Create; throw "Accepted $case leftovers." }
             catch { if ($_.Exception.Message -notlike '*contains other files*') { throw } }
         }
-    }
-
-    # Full setup replaces files in place. The previous repair image and
-    # inventory must agree before any retired executable code can be removed.
-    & {
-        function Get-ProgramLocation([switch]$RegisteredOnly) { return $registeredProgram }
-        $program = $registeredProgram = Join-Path $root 'Upgrade'
-        $package = Join-Path $root 'replacement'
-        $MachineRoot = Join-Path $root 'machine-upgrade'
-        $components = @('server','runtime','help','client')
-        $retiredFiles = 'server/hosted_main.py','server/hosted_requirements.txt','runtime/site-packages/reportlab/lib/core.py',
-            'runtime/site-packages/reportlab-4.4.9.dist-info/METADATA','help/hosted-review-and-delivery.html','client/dist/assets/old.js'
-        $preserved = 'server/main.py','runtime/site-packages/other/lib.py','server/hosted_api.py','client/dist/assets/current.js'
-        $unowned = 'server/hosted_local.py'
-        $inventory = Join-Path $program 'harmoni-install.json'
-        $installed = $retiredFiles + $preserved
-        $old = foreach ($name in ($installed + $unowned)) {
-            $file = Join-Path $program $name
-            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $file))
-            [IO.File]::WriteAllText($file, 'original')
-            @{ path = $name; sha256 = (Get-FileHash -LiteralPath $file).Hash }
-        }
-        Write-JsonFile $inventory @{ install_location = $program; files = $installed }
-        [void][IO.Directory]::CreateDirectory($package)
-        [void][IO.Directory]::CreateDirectory($MachineRoot)
-        $checksums = Join-Path $package 'checksums.json'
-        Write-JsonFile $checksums @{ files = $old }
-        $archive = Join-Path $root 'prior.zip'
-        [IO.Compression.ZipFile]::CreateFromDirectory($package, $archive)
-        $hash = (Get-FileHash -LiteralPath $archive).Hash
-        Write-JsonFile $checksums @{ files = @(@{ path = 'server/main.py' }, @{ path = 'client/dist/assets/current.js' }) }
-        $modified = Join-Path $program 'server/hosted_api.py'
-        [IO.File]::WriteAllText($modified, 'changed')
-        Save-ProgramInventory
-        Remove-RetiredArchiveFiles # No repair source yet.
-        foreach ($name in $installed) {
-            if (-not [IO.File]::Exists((Join-Path $program $name))) { throw 'Removed an unverified file.' }
-        }
-        [IO.File]::Move($archive, (Get-RepairArchivePath $hash))
-        Write-JsonFile (Join-Path $MachineRoot 'repair-source.json') @{ archive_sha256 = $hash }
-        Remove-RetiredArchiveFiles
-        $saved = Read-JsonFile $inventory
-        foreach ($name in $retiredFiles) {
-            if ($name -in $saved.files -or [IO.File]::Exists((Join-Path $program $name))) { throw "Kept retired file $name." }
-        }
-        foreach ($name in $preserved) {
-            if ($name -notin $saved.files -or -not [IO.File]::Exists((Join-Path $program $name))) { throw "Removed $name." }
-        }
-        if ([IO.File]::ReadAllText($modified) -ne 'changed' -or
-            -not [IO.File]::Exists((Join-Path $program $unowned))) { throw 'Setup changed unrelated files.' }
     }
 
     $components = @('tools', 'server')

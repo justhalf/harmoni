@@ -418,6 +418,7 @@ try {
     $form.FitDisplay(96,[Drawing.Rectangle]::new(0,0,1366,720),[Drawing.Point]::Empty)
     $form.ClientSize = [Drawing.Size]::new(1024,560)
     $form.PerformLayout()
+    $frameHeight = $form.Height - $form.ClientSize.Height
     $worker = [PowerShell]::Create()
     [void]$worker.AddScript({ throw 'Waiting for pipe' })
     $ui.job = @{ action = 'status'; background = $true; worker = $worker; result = $worker.BeginInvoke() }
@@ -671,16 +672,35 @@ try {
             Invoke-DetailsClick $detailsToggle
         }
     }
-    $form.FitDisplay(96,[Drawing.Rectangle]::new(0,0,1366,720),[Drawing.Point]::Empty)
-    $form.ClientSize = [Drawing.Size]::new(1024,560)
-    $form.PerformLayout()
-    $ui.status.archive = $twoDays
-    Show-Status
-    Invoke-DetailsClick $detailsToggle
-    Assert-DetailsPage
-    if (-not (Test-VisibleInPanel $archiveStrip) -or (Test-VisibleInPanel $detailPager.next) -or
-        -not (Test-VisibleInPanel $summaryRows[5].value)) { throw 'The standard booth hid setup checks.' }
-    Invoke-DetailsClick $detailsToggle
+    # FitDisplay changes the panel DPI, but Windows still draws the native
+    # title bar and borders at the runner's DPI. Give the 96 DPI fixture the
+    # same 680 client pixels (720 minus 40 for the frame) on every runner.
+    $booth = [Drawing.Rectangle]::new(0,0,1366,(680 + $frameHeight))
+    $short = [Drawing.Rectangle]::new(0,0,1366,(649 + $frameHeight))
+    foreach ($work in $booth,$short) {
+        $form.FitDisplay(96,$work,[Drawing.Point]::Empty)
+        $form.ClientSize = [Drawing.Size]::new(1024,560)
+        $form.PerformLayout()
+        $ui.status.archive = $twoDays
+        Show-Status
+        Invoke-DetailsClick $detailsToggle
+        Assert-DetailsPage
+        if (-not $work.Contains($form.Bounds) -or -not (Test-VisibleInPanel $archiveStrip)) {
+            throw 'Archive details did not fit the booth.'
+        }
+        if ($work -eq $booth) {
+            if ((Test-VisibleInPanel $detailPager.next) -or -not (Test-VisibleInPanel $summaryRows[5].value)) {
+                throw 'The standard booth hid setup checks.'
+            }
+        } else {
+            if (-not (Test-VisibleInPanel $detailPager.next)) { throw 'Short booth cannot page setup checks.' }
+            Invoke-DetailsClick $detailPager.next
+            Invoke-DetailsClick $detailPager.next
+            Assert-DetailsPage
+            if (-not (Test-VisibleInPanel $summaryRows[5].value)) { throw 'Last setup check is unreachable.' }
+        }
+        Invoke-DetailsClick $detailsToggle
+    }
     $ui.status.archive = $null
     $ui.setup = $oldSetup
     Write-Output 'Independent archive paging, status refresh and hidden strip checks passed.'
@@ -722,7 +742,7 @@ try {
     }
     # With room to grow, toggling should keep every control above the new
     # content in place, even when the panel is taller than its default size.
-    $form.FitDisplay(96,[Drawing.Rectangle]::new(0,0,1366,720),[Drawing.Point]::Empty)
+    $form.FitDisplay(96,$booth,[Drawing.Point]::Empty)
     # Request outer bounds for sizes beyond the runner's native desktop.
     # ClientSize can cache an unattainable width until the next height change.
     $frameSize = [Drawing.Size]::Subtract($form.Size, $form.ClientSize)

@@ -112,7 +112,8 @@ python -m pytest -q tests
 Pop-Location
 
 foreach ($app in 'client', 'admin', 'verifier') {
-    npm.cmd --prefix $app ci --legacy-peer-deps
+    npm.cmd --prefix $app ci
+    npm.cmd --prefix $app run lint
     npm.cmd --prefix $app test
     npm.cmd --prefix $app run build
 }

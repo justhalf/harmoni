@@ -4,7 +4,6 @@ from collections import defaultdict, deque
 from collections.abc import Callable
 import hashlib
 import hmac
-import inspect
 import json
 import logging
 import os
@@ -12,7 +11,7 @@ import re
 import sqlite3
 from threading import Lock
 from time import monotonic
-from typing import Annotated, Awaitable, Literal, TypeVar
+from typing import Annotated, Literal, TypeVar
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket
@@ -31,7 +30,7 @@ VERIFIER_BASE_URL = "https://harmoni-verifier-gpbb.justhalf.page/"
 ActionId = Annotated[str, StringConstraints(min_length=1, max_length=100)]
 PassageText = Annotated[str, StringConstraints(max_length=20000)]
 Clip = PassageClip | tuple[bytes, Literal["ready", "partial", "pending", "unavailable"]] | None
-ClipProvider = Callable[[str, str, int], Clip | Awaitable[Clip]]
+ClipProvider = Callable[[str, str, int], Clip]
 Result = TypeVar("Result")
 logger = logging.getLogger("harmoni")
 
@@ -278,8 +277,8 @@ class _AttemptLimit:
 
 
 def make_service_router(
-    store: ServiceStore, verify_admin: Callable, get_passphrase: Callable[[], str | None] | None,
-    get_run_id: Callable[[], str], *, clip_provider: ClipProvider | None = None,
+    store: ServiceStore, verify_admin: Callable, get_run_id: Callable[[], str], *,
+    clip_provider: ClipProvider | None = None,
     verifier_base_url: str = VERIFIER_BASE_URL,
     on_reader_resolved: Callable[[str, str], None] | None = None,
 ) -> APIRouter:
@@ -410,7 +409,7 @@ def make_service_router(
         identity = viewer_identity(request)
         if body.passphrase is not None:
             try:
-                identity = _call(store.issue_reader, identity, passphrase=body.passphrase, get_passphrase=get_passphrase)
+                identity = _call(store.issue_reader, identity, passphrase=body.passphrase)
             except HTTPException as error:
                 if error.status_code == 401:
                     reader_attempts.check(request)
@@ -561,8 +560,6 @@ def make_service_router(
         await run_in_threadpool(_call, store.verifier_assignment, token, service_id)
         await run_in_threadpool(_call, store.passage_detail, service_id, passage_id)
         result = await run_in_threadpool(clip_provider, service_id, passage_id, context) if clip_provider else None
-        if inspect.isawaitable(result):
-            result = await result
         await run_in_threadpool(_call, store.verifier_assignment, token, service_id)
         data, state = result if result is not None else (b"", "unavailable")
         headers = {"X-Clip-State": state, "Cache-Control": "no-store", "Cross-Origin-Resource-Policy": "same-origin"}

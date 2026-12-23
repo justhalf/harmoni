@@ -25,7 +25,7 @@ def live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[ServiceStore,
         sha256(b"fixture").hexdigest(): {"producer_id": "test", "services": [sid]},
     }))
     app = FastAPI()
-    app.include_router(make_service_router(store, lambda: None, lambda: "fixture", lambda: "run"))
+    app.include_router(make_service_router(store, lambda: None, lambda: "run"))
     producer = TestClient(app, headers={"Authorization": "Bearer fixture"})
     verifier = TestClient(app)
     response = verifier.post("/api/verifier/invitations/accept", json={"code": invite["verification_code"]})

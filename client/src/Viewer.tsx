@@ -14,7 +14,6 @@ import type { Passage, Resolution, ResolveRequest, Service } from './readerProto
 
 const resolutionRefresh = 5_000;
 const appearanceKey = 'harmoni-reader-appearance';
-const expiringCacheKey = 'harmoni-transcription-v1';
 const sizeClasses: Record<FontSize, string> = {
     small: 'text-lg',
     regular: 'text-[1.375rem] lg:text-2xl',
@@ -29,9 +28,7 @@ const originalSizeClasses: Record<FontSize, string> = {
 
 function initialAppearance(): Appearance {
     const saved = readPreference(appearanceKey);
-    if (saved === 'system' || saved === 'day' || saved === 'night') return saved;
-    const legacy = readPreference('theme');
-    return legacy === 'light' ? 'day' : legacy === 'dark' ? 'night' : 'system';
+    return saved === 'day' || saved === 'night' ? saved : 'system';
 }
 
 function pinnedService(): string | undefined {
@@ -196,10 +193,7 @@ export default function Viewer() {
             const value = await resolveReader(request, controller.signal);
             if (controller.signal.aborted) return false;
             setOffline(false);
-            if (value.phase !== 'auth') {
-                savePreference(expiringCacheKey, null);
-                setError('');
-            }
+            if (value.phase !== 'auth') setError('');
             updateResolution(value);
             return value.phase !== 'auth';
         } catch (failure) {
@@ -346,7 +340,6 @@ export default function Viewer() {
             anchorScroll(pane, saved?.anchor ?? initialAnchor);
         }
     // Dismissal must not move a reading anchor held while the panel was open.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [transcript.passages, transcript.draft, reports.flags, showOriginal, size, isLive, followLive, anchorScroll]);
 
     const resizePane = useCallback((pane: HTMLDivElement) => {

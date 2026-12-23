@@ -200,7 +200,7 @@ function Test-HarmoniRuntimeUpdate([string]$Root, [string]$Work, $Changed) {
         Invoke-Checked (Join-Path $Root 'tools/cloudflared.exe') @('--version')
     }
     if ($Changed -contains 'ffmpeg') {
-        foreach ($tool in 'ffmpeg','ffprobe') { Invoke-Checked (Join-Path $Root "tools/$tool.exe") @('-version') }
+        Invoke-Checked (Join-Path $Root 'tools/ffmpeg.exe') @('-version')
     }
 }
 

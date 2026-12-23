@@ -10,7 +10,7 @@ interface SavedSnapshot extends Snapshot {
     corrections?: ReaderTranscript['corrections'];
 }
 
-export interface ReaderTranscript {
+interface ReaderTranscript {
     serviceId: string;
     passages: Passage[];
     previous: Record<string, Passage>;
@@ -168,21 +168,13 @@ export default function useReaderTranscript(options: Options) {
                 });
                 return;
             }
-            if (event.caption_state) {
-                if (event.caption_state !== 'live') callbacks.current.onInterruption();
-                publish({
-                    ...current, status: event.caption_state,
-                    draft: event.caption_state === 'live' ? current.draft : emptyDraft,
-                });
-                return;
-            }
-            if (event.type === 'ready' || event.type === 'caught_up') {
+            if (event.type === 'ready') {
                 recovering = false;
                 return;
             }
             if (event.cursor === undefined || !Number.isSafeInteger(event.cursor)) return;
             if (cursor !== null && event.cursor <= cursor) return;
-            if (cursor === null || event.cursor !== cursor + 1 || event.gap) {
+            if (cursor === null || event.cursor !== cursor + 1) {
                 cursor = null;
                 socket?.close(4000, 'Snapshot required');
                 return;

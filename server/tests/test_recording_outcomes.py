@@ -211,7 +211,7 @@ class RecordingOutcomes(IsolatedAsyncioTestCase):
             finally:
                 release.set()
                 await self.session.drain_exports()
-            retried.assert_called_once_with(first, recheck_ready=True)
+            retried.assert_called_once_with({first}, recheck_ready=True)
         assert wav.read_bytes() == original
         snapshot = self.snapshot()
         assert [row["state"] for row in snapshot["recording_outcomes"]] == ["ready", "recording"]

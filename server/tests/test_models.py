@@ -57,13 +57,12 @@ class TestConnectionManager:
     @pytest.mark.asyncio
     async def test_disconnect_admin(self, manager, mock_websocket, session) -> None:
         await manager.connect_admin_captions(mock_websocket, session)
-        await manager.disconnect_admin_captions(mock_websocket)
+        manager.disconnect_admin_captions(mock_websocket)
         assert mock_websocket not in manager.admin_connections
 
-    @pytest.mark.asyncio
-    async def test_disconnect_nonexistent_is_safe(self, manager, mock_websocket) -> None:
+    def test_disconnect_nonexistent_is_safe(self, manager, mock_websocket) -> None:
         manager.disconnect_reader(mock_websocket)
-        await manager.disconnect_admin_captions(mock_websocket)
+        manager.disconnect_admin_captions(mock_websocket)
 
     @pytest.mark.asyncio
     async def test_raw_captions_reach_only_admins(self, manager, session) -> None:
@@ -137,16 +136,14 @@ class TestConnectionManager:
         admin.close.assert_not_awaited()
         assert admin in manager.admin_connections
 
-    @pytest.mark.asyncio
-    async def test_connect_viz(self, manager, mock_websocket):
+    def test_connect_viz(self, manager, mock_websocket):
         """connect_viz should add to admin_viz_connections."""
-        await manager.connect_viz(mock_websocket)
+        manager.connect_viz(mock_websocket)
         assert mock_websocket in manager.admin_viz_connections
 
-    @pytest.mark.asyncio
-    async def test_disconnect_viz(self, manager, mock_websocket):
+    def test_disconnect_viz(self, manager, mock_websocket):
         """disconnect_viz should remove from admin_viz_connections."""
-        await manager.connect_viz(mock_websocket)
+        manager.connect_viz(mock_websocket)
         manager.disconnect_viz(mock_websocket)
         assert mock_websocket not in manager.admin_viz_connections
 
@@ -154,7 +151,7 @@ class TestConnectionManager:
     async def test_broadcast_audio_sends_bytes(self, manager):
         """broadcast_audio should send bytes to all viz connections."""
         viz_ws = AsyncMock()
-        await manager.connect_viz(viz_ws)
+        manager.connect_viz(viz_ws)
 
         chunk = b'\x00\x01\x02\x03'
         await manager.broadcast_audio(chunk)
@@ -168,8 +165,8 @@ class TestConnectionManager:
         dead_viz = AsyncMock()
         dead_viz.send_bytes.side_effect = Exception("Broken pipe")
 
-        await manager.connect_viz(alive_viz)
-        await manager.connect_viz(dead_viz)
+        manager.connect_viz(alive_viz)
+        manager.connect_viz(dead_viz)
 
         await manager.broadcast_audio(b'\x00')
 

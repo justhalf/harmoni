@@ -254,7 +254,7 @@ function Confirm-SetupStep([string]$Title, [string]$Text, [string]$Action, [stri
         $dialog.MinimizeBox = $false
         $dialog.MaximizeBox = $false
         $dialog.FormBorderStyle = 'FixedDialog'
-        $dialog.ActiveControl = if ($InstallAction -eq 'Uninstall') { $back } else { $accept }
+        $dialog.ActiveControl = $accept
         return $dialog.ShowDialog() -eq 'OK'
     } finally { $dialog.Dispose() }
 }
@@ -703,34 +703,6 @@ function Save-ProgramInventory {
     }
 }
 
-function Remove-RetiredArchiveFiles {
-    # Full setup copies files in place. Only clean up the previous archive
-    # installation after setup passes and before replacing its repair image.
-    if ($program -ine $registeredProgram) { return }
-    $inventory = Join-Path $program 'harmoni-install.json'
-    $record = Read-JsonFile $inventory
-    if ('server/hosted_main.py' -notin $record.files) { return }
-    $hashes = Get-RepairFileHashes $program
-    if (-not $hashes.Count) { return }
-    $current = @{}
-    foreach ($entry in (Read-JsonFile (Join-Path $package 'checksums.json')).files) { $current[$entry.path] = $true }
-    $retired = @{}
-    foreach ($name in $record.files) {
-        if ($current[$name] -or $name -match '[\\:]|(^|/)\.\.?(/|$)') { continue }
-        if ($name -notmatch '\Aserver/hosted_([a-z_]+\.py|requirements\.txt)\z' -and
-            $name -notmatch '\Aruntime/site-packages/reportlab(-[0-9.]+\.dist-info)?/.+\z' -and
-            $name -ne 'help/hosted-review-and-delivery.html' -and
-            $name -notmatch '\A(client|admin|verifier)/dist/assets/[a-z0-9._-]+\.js\z') { continue }
-        $path = [IO.Path]::Combine($program, $name.Replace('/', [IO.Path]::DirectorySeparatorChar))
-        if (-not $hashes[$path] -or -not [IO.File]::Exists($path)) { continue }
-        if ((Get-FileHash -LiteralPath $path).Hash -ine $hashes[$path]) { continue }
-        [IO.File]::Delete($path)
-        $retired[$name] = $true
-    }
-    $record.files = @($record.files | Where-Object { -not $retired.ContainsKey($_) })
-    Write-JsonFile $inventory $record
-}
-
 try {
     if ($WizardPipe) {
         $role = if ($Elevated) { 'admin' } else { 'user' }
@@ -785,9 +757,7 @@ try {
         }
         if (-not $updateMode -and -not $WizardPipe) {
             $question = "$InstallAction GPBB Harmoni for the current AV profile?"
-            if ($InstallAction -ne 'Uninstall') {
-                $question += "`r`n`r`nSetup will update existing Harmoni services and install any missing ones."
-            }
+            $question += "`r`n`r`nSetup will update existing Harmoni services and install any missing ones."
             $question += "`r`n`r`nWindows may ask for administrator approval."
             if (-not (Confirm-SetupStep 'GPBB Harmoni Setup' $question "$InstallAction GPBB Harmoni" 'Cancel')) { return }
         }
@@ -799,7 +769,7 @@ try {
         elseif ($PanelOnly) { $arguments += ' -PanelOnly' }
         if ($Bundled) { $arguments += ' -Bundled' }
         if ($WizardPipe) { $arguments = "-NonInteractive $arguments -WizardPipe $WizardPipe" }
-        # Lock the booth before elevation, including repair and uninstall.
+        # Lock the booth before elevation, including repair.
         # Updates confined to the panel can leave hosting active.
         . (Join-Path $PSScriptRoot 'Prepare-Upgrade.ps1')
         do {
@@ -903,7 +873,7 @@ try {
     $previousProgram = [Microsoft.Win32.Registry]::GetValue($locationKey, 'PreviousLocation', $null)
     if ($previousProgram) {
         $previousProgram = Resolve-ProgramFolder $previousProgram
-        if ($program -ine $registeredProgram -or $InstallAction -in 'Uninstall', 'Enroll', 'Update', 'RestorePanel') {
+        if ($program -ine $registeredProgram -or $InstallAction -in 'Enroll', 'Update', 'RestorePanel') {
             throw 'Finish the interrupted installation in its current folder before changing it.'
         }
     }
@@ -1046,7 +1016,6 @@ try {
     Install-Watchdog
     Write-EnrollmentStatus
     Set-SetupStep 'Saving the verified repair package...'
-    Remove-RetiredArchiveFiles
     if (-not $installedSetup) { Save-RepairSource $repairReference }
     Set-SetupStep 'Registering Harmoni in Windows Installed apps...'
     Register-HarmoniRemoval $program
