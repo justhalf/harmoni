@@ -68,6 +68,7 @@ try {
         'connector/token.txt','tunnel-status.json','repair-source.json','nginx/nginx.conf','nginx/state/error.log',
         'service-logs/GpbbHarmoniConnector.wrapper.log','operator/health.log.previous','operator/appearance.json',
         "operator/Updates/$id/GPBB-Harmoni-Part-server-v1.2.3-abc.zip","repair-$id$id.zip","update-$id/undo/42",
+        "operator/Updates/$id/GPBB-Harmoni-Setup-1.2.3-win-x64.exe","operator/Updates/$id/$id.partial",
         "repair-$id/server/main.py","$web/files/viewer/assets/index-Cafebabe.js","$web/a/viewer/viewer-worker.js")
     foreach ($file in $private) { Write-FixtureFile "$data/$file" 'TEST-DO-NOT-LOG' }
     $preserved = @("$data/operator/recordings/raw.pcm","$data/operator/recordings/Harmoni history.json","$data/operator/reports/notes.txt",
@@ -145,6 +146,25 @@ try {
         }
     } finally { $lockedDb.Dispose() }
     Assert-FixtureClean (Invoke-FixtureRemoval)
+
+    # A cached full installer is an essential cleanup item. Failure must keep
+    # the inventory for Retry and must never queue a user-writable path.
+    $cache = Join-Path $data "operator/Updates/$id"
+    $setup = Join-Path $cache 'GPBB-Harmoni-Setup-v1.2.3-win-x64.exe'
+    $other = @("$cache/personal.exe","$cache/GPBB-Harmoni-Setup-v1.2.3-copy-win-x64.exe",
+        "$cache/GPBB-Harmoni-Setup-v01.2.3-win-x64.exe","$data/operator/Updates/manual/GPBB-Harmoni-Setup-v1.2.3-win-x64.exe")
+    foreach ($path in $other) { Write-FixtureFile $path 'kept' }
+    Write-FixtureFile $marker ($inventory | ConvertTo-Json)
+    Write-FixtureFile $setup
+    $busy = [IO.File]::Open($setup, 'Open', 'Read', 'None')
+    try {
+        $result = Invoke-FixtureRemoval
+        if ($result.errors.Count -ne 1 -or -not $result.errors[0].Contains($setup) -or
+            $requested.Count -or -not [IO.File]::Exists($marker)) { throw 'A locked cached installer did not block removal.' }
+    } finally { $busy.Dispose() }
+    Assert-FixtureClean (Invoke-FixtureRemoval)
+    if ([IO.File]::Exists($setup) -or [IO.File]::Exists($marker)) { throw 'Retry did not remove the cached installer.' }
+    foreach ($path in $other) { if ([IO.File]::ReadAllText($path) -cne 'kept') { throw "Changed $path" } }
 
     # A real exclusive lock cannot be quarantined. Never queue its reusable path.
     $exe = Join-Path $program 'tools/cloudflared.exe'

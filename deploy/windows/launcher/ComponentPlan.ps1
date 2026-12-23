@@ -98,13 +98,24 @@ function Test-HarmoniWebReuse($Plan, $Target) {
     return $true
 }
 
-function Save-HarmoniParts($Update, $Progress, [Parameter(Mandatory)][string]$DataRoot) {
-    $root = [IO.Directory]::CreateDirectory((Join-Path $DataRoot 'operator\Updates'))
-    if ($root.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected link in the update folder.' }
-    $folder = Join-Path $root.FullName $Update.hash.Substring(0,32)
-    if ([IO.Directory]::CreateDirectory($folder).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-        throw 'Unexpected link in the update folder.'
+# Use the same booth cache for parts, websites and full installers so removal
+# can verify the downloads even when resumed from another Windows desktop.
+function Get-HarmoniUpdateFolder([string]$DataRoot, [string]$Hash, [switch]$Create) {
+    if (-not $DataRoot -or $Hash -notmatch '\A[a-f0-9]{64}\z') { throw 'Invalid update cache identity.' }
+    $operator = Join-Path $DataRoot 'operator'
+    $cache = Join-Path $operator 'Updates'
+    $folder = Join-Path $cache $Hash.Substring(0,32).ToLowerInvariant()
+    foreach ($path in $DataRoot,$operator,$cache,$folder) {
+        if ($Create) { [void][IO.Directory]::CreateDirectory($path) }
+        if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Unexpected link in the update folder.'
+        }
     }
+    return $folder
+}
+
+function Save-HarmoniParts($Update, $Progress, [Parameter(Mandatory)][string]$DataRoot) {
+    $folder = Get-HarmoniUpdateFolder $DataRoot $Update.hash -Create
     $Progress.total = $Update.size
     $Progress.offset = 0L
     $Progress.panelOnly = $false

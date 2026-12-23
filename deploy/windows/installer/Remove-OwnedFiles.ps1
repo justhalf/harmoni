@@ -173,6 +173,8 @@ function Resolve-HarmoniPendingRemoval($State) {
 function Test-HarmoniDataEntry([string]$Relative, [bool]$Directory) {
     $web = 'web/[a-z0-9._-]{1,48}-[a-f0-9]{40}'
     $probe = 'operator/local-probe-[a-f0-9]{32}'
+    # Match the stable release tags accepted by Test-NewerRelease.
+    $number = '(?:0|[1-9][0-9]{0,7})'
     if ($Directory) {
         return $Relative -match '^(connector|service-logs|nginx|nginx/state(/(client_body|proxy|fastcgi|uwsgi|scgi))?|operator(/(data|reports|Updates(/[a-f0-9]{32})?))?|web)$' -or
             $Relative -match "^$web(/(a|b|files)(/(viewer|admin|verifier)(/assets)?)?)?$" -or
@@ -185,6 +187,7 @@ function Test-HarmoniDataEntry([string]$Relative, [bool]$Directory) {
         $Relative -match '^operator/data/(archive-(status\.json|writer\.lock|(yield|live)-[a-f0-9]{32})|\.sync-[a-f0-9]{32}\.tmp)$' -or
         $Relative -match "^(operator|$probe)/data/harmoni\.sqlite3(-(wal|shm|journal))?$" -or
         $Relative -match '^operator/Updates/[a-f0-9]{32}/(GPBB-Harmoni-(Release|Part|Web)-[a-z0-9._-]+\.(json|zip)|[a-f0-9]{32}\.partial)$' -or
+        $Relative -match "\Aoperator/Updates/[a-f0-9]{32}/GPBB-Harmoni-Setup-v?$number\.$number\.$number-win-x64\.exe\z" -or
         $Relative -match "^$web/([ab]\.json|update\.lock|[a-f0-9]{32}\.tmp|[ab]/((viewer|verifier|admin)/(index\.html|harmoni-build\.json)|viewer/viewer-worker\.js))$" -or
         $Relative -match "^$web/files/(viewer|admin|verifier)/assets/[a-z0-9][a-z0-9._-]*-[a-z0-9_-]{8,}\.(js|css|png|jpg|jpeg|gif|svg|webp|avif|ico|woff2?|ttf|wasm|webmanifest|json)$") { return $true }
     return $false

@@ -352,21 +352,7 @@ function Remove-OperatorShortcuts($Record) {
             if ([IO.File]::Exists($link)) { throw 'Shortcut still exists.' }
         } catch { "Windows could not remove the shortcut at $link." }
     }
-    $cache = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'GPBB Harmoni\Updates'
-    try {
-        if (-not [IO.Directory]::Exists($cache)) { return }
-        Assert-HarmoniRemovalRoot $cache
-        foreach ($folder in [IO.Directory]::GetDirectories($cache)) {
-            if ([IO.Path]::GetFileName($folder) -cnotmatch '^[a-f0-9]{32}$') { continue }
-            Assert-HarmoniRemovalRoot $folder
-            foreach ($file in [IO.Directory]::GetFiles($folder)) {
-                if ([IO.Path]::GetFileName($file) -match '^(GPBB-Harmoni-[\w.-]+\.(exe|zip)|[0-9a-f]{32}\.partial)$') { [IO.File]::Delete($file) }
-            }
-            if (-not [IO.Directory]::GetFileSystemEntries($folder).Length) { [IO.Directory]::Delete($folder,$false) }
-        }
-    } catch { "Windows could not clear the download cache at $cache." }
 }
-
 
 function Get-RemovalReview($Context) {
     $plan = Read-JsonFile $Context.receipt
