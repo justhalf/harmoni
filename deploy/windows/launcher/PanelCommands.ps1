@@ -3,14 +3,21 @@
 function Connect-PanelController {
     $originalController = Read-JsonFile $IdentityPath
     if (-not $originalController -or -not (Test-ProcessIdentity $originalController.process)) {
+        # Explain an older owner's lock before starting a hidden process.
+        # Controller.ps1 takes both locks again for its entire lifetime.
+        $previous = Enter-HarmoniMutex "$MutexName-v2"
+        if (-not $previous) {
+            throw 'Another Harmoni controller is still running. Finish any recording, save your work, sign out of Windows and sign back in before reopening Harmoni.'
+        }
+        Exit-HarmoniMutex $previous
         $controller = Join-Path $PSScriptRoot 'Controller.ps1'
-        Start-Process -FilePath $PowerShellPath -WindowStyle Hidden -ArgumentList ('-NoProfile -ExecutionPolicy RemoteSigned -File "{0}"' -f $controller)
+        Start-Process -FilePath $PowerShellPath -WorkingDirectory $PSHOME -WindowStyle Hidden -ArgumentList ('-NoProfile -ExecutionPolicy RemoteSigned -File "{0}"' -f $controller)
     }
 }
 
 function Start-PanelRepair {
     $setup = Join-Path $InstallRoot 'deploy/windows/installer/Install-Harmoni.ps1'
-    Start-Process -FilePath $PowerShellPath -ArgumentList ('-NoProfile -STA -ExecutionPolicy RemoteSigned -File "{0}" -InstallAction Repair' -f $setup)
+    Start-Process -FilePath $PowerShellPath -WorkingDirectory $PSHOME -WindowStyle Hidden -ArgumentList ('-NoProfile -STA -ExecutionPolicy RemoteSigned -File "{0}" -InstallAction Repair -PanelPid {1}' -f $setup, $PID)
 }
 
 function Open-PanelRecordings {

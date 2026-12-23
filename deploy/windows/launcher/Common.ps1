@@ -8,9 +8,29 @@ $script:JournalPath = Join-Path $OperatorRoot 'resources.json'
 $script:HealthLogPath = Join-Path $OperatorRoot 'health.log'
 $script:PowerShellPath = Join-Path $PSHOME 'powershell.exe'
 $script:Sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-$script:PipeName = "GpbbHarmoni-$($Sid.Value)"
-$script:MutexName = "Global\$PipeName"
+# Keep the lock stable across releases, even if the pipe protocol changes.
+$script:ControllerName = "GpbbHarmoni-$($Sid.Value)"
+$script:MutexName = "Global\$ControllerName"
+$script:PipeName = $ControllerName
 $script:PythonPath = Join-Path $InstallRoot 'runtime/python.exe'
+
+function Enter-HarmoniMutex([string]$Name, [int]$WaitMilliseconds = 0) {
+    $mutex = [Threading.Mutex]::new($false, $Name)
+    $held = $false
+    try {
+        try { $held = $mutex.WaitOne($WaitMilliseconds) }
+        catch [Threading.AbandonedMutexException] { $held = $true }
+        if ($held) { return $mutex }
+    } finally {
+        if (-not $held) { $mutex.Dispose() }
+    }
+}
+
+function Exit-HarmoniMutex($Mutex) {
+    if ($Mutex) {
+        try { $Mutex.ReleaseMutex() } finally { $Mutex.Dispose() }
+    }
+}
 
 function Read-JsonFile([string]$Path) {
     if (Test-Path -LiteralPath $Path) { Get-Content -Raw -Encoding UTF8 -LiteralPath $Path | ConvertFrom-Json }
@@ -218,7 +238,17 @@ function Send-ControlRequest([string]$Action, $Payload, [int]$TimeoutMillisecond
     $identity = Read-JsonFile $IdentityPath
     if (-not $identity -or -not (Test-ProcessIdentity $identity.process)) { throw 'The controller is unavailable.' }
     $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', $PipeName, [IO.Pipes.PipeDirection]::InOut)
+    $retiringProcess = $null
     try {
+        if ($Action -eq 'retire_if_idle') {
+            # Pin the process before asking it to exit. An acknowledgement
+            # can arrive before Windows releases its working directory.
+            $retiringProcess = Get-Process -Id $identity.process.id -ErrorAction Stop
+            [void]$retiringProcess.Handle
+            if ($retiringProcess.StartTime.ToUniversalTime().Ticks.ToString() -cne $identity.process.started) {
+                throw 'The controller identity changed. Retry setup.'
+            }
+        }
         $pipe.Connect(2500)
         $writer = [IO.StreamWriter]::new($pipe, [Text.UTF8Encoding]::new($false), 1024, $true)
         $reader = [IO.StreamReader]::new($pipe, [Text.UTF8Encoding]::new($false), $false, 1024, $true)
@@ -263,8 +293,14 @@ function Send-ControlRequest([string]$Action, $Payload, [int]$TimeoutMillisecond
                 continue
             }
             if (-not $reply.ok) { throw $reply.message }
+            if ($retiringProcess -and $reply.data.retiring -and -not $retiringProcess.WaitForExit(3000)) {
+                throw 'The Harmoni controller is still closing. Retry setup.'
+            }
             return $reply.data
         }
     }
-    finally { $pipe.Dispose() }
+    finally {
+        $pipe.Dispose()
+        if ($retiringProcess) { $retiringProcess.Dispose() }
+    }
 }

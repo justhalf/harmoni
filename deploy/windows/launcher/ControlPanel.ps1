@@ -42,7 +42,11 @@ try {
     . (Join-Path $PSScriptRoot 'Settings.ps1')
     . (Join-Path $PSScriptRoot 'Updates.ps1')
     . (Join-Path $PSScriptRoot 'UpdateView.ps1')
-    Connect-PanelController
+    try { Connect-PanelController }
+    catch {
+        [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'GPBB Harmoni', 'OK', 'Warning')
+        return
+    }
     $initialized = $true
 } finally {
     if (-not $initialized) {
@@ -802,6 +806,7 @@ Add-MenuAction $maintenance 'Set up online archive' {
 $archiveMenu = $stoppedItems[$stoppedItems.Count - 1]
 Add-MenuAction $maintenance 'Repair installation' {
     Start-PanelRepair
+    $form.Close()
 } -StoppedOnly
 [void]$maintenance.DropDownItems.Add([Windows.Forms.ToolStripSeparator]::new())
 Add-MenuAction $maintenance 'Test locally' { Invoke-Controller 'local_routes' } -Exclusive

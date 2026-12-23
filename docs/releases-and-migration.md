@@ -14,7 +14,9 @@ For this host update, [qualify with the archive off](booth-archive.md). Sign in 
 - **Repair**. With Harmoni stopped, choose **Maintenance → Repair installation**. The cached package restores program files and shortcuts. If the cache is unavailable, run the same version’s verified installer with `-InstallAction Repair`. After either route, open the Control Panel and choose **Test locally** before hosting.
 - **Backup**. Before a host upgrade, stop hosting and keep the working installer, ProgramData site profile, protected operator preferences, recordings and manifests, transcript database, service-day transitions, journal, archive settings and sync receipts. Restrict access to maintainers.
 - **Rollback**. Stop hosting and run the previous release’s verified installer. Restore its matching backup. On a different Windows profile, set up the protected credentials again. Check recordings, site routes and access revocations before reopening the booth.
-- **Removal**. Running the installer with `-InstallAction Uninstall` removes Harmoni and its dedicated services while retaining operational data.
+- **Removal**. Stop hosting, finish any recording export and close the Control Panel. Run the installer with `-InstallAction Uninstall` to remove Harmoni and its dedicated services while retaining operational data.
+
+Closing the Control Panel can leave a background controller running. Setup asks an idle controller to exit and waits for it to close before changing host files. If setup reports an older controller, finish any recording, save your work, sign out of Windows and sign back in. Retry setup before reopening the panel.
 
 ## Windows updates
 

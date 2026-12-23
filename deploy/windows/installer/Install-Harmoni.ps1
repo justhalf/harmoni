@@ -294,9 +294,9 @@ function Invoke-AuthorizedSetup([string]$Arguments) {
         }
     } finally {
         if ($helper) {
-            # Even a failed progress dialog must not release the panel lock
-            # or restart the panel while an authorized worker is still writing.
-            try { if ($PanelOnly) { $helper.WaitForExit() } }
+            # Keep the booth locks until the worker is done, even if the
+            # progress dialog failed while files were being changed.
+            try { $helper.WaitForExit() }
             finally { $helper.Dispose() }
         }
         Close-SetupProgress
@@ -788,15 +788,13 @@ try {
         $desktop = [Environment]::GetFolderPath('DesktopDirectory')
         $programs = [Environment]::GetFolderPath('Programs')
         if (-not $PanelOnly -and (-not $desktop -or -not $programs)) { throw 'Sign in to the AV user''s desktop before running setup.' }
-        if ($updateMode) {
-            # The AV user already chose to install or restore the panel.
-            if ($PanelPid -gt 0) {
-                $panelProcess = Get-Process -Id $PanelPid -ErrorAction SilentlyContinue
-                if ($panelProcess) {
-                    try { [void]$panelProcess.WaitForExit(10000) } finally { $panelProcess.Dispose() }
-                }
+        if (($updateMode -or $InstallAction -eq 'Repair') -and $PanelPid -gt 0) {
+            $panelProcess = Get-Process -Id $PanelPid -ErrorAction SilentlyContinue
+            if ($panelProcess) {
+                try { [void]$panelProcess.WaitForExit(10000) } finally { $panelProcess.Dispose() }
             }
-        } elseif (-not $WizardPipe) {
+        }
+        if (-not $updateMode -and -not $WizardPipe) {
             $question = "$InstallAction GPBB Harmoni for the current AV profile?"
             if ($InstallAction -ne 'Uninstall') {
                 $question += "`r`n`r`nSetup will update existing Harmoni services and install any missing ones."
@@ -812,16 +810,15 @@ try {
         elseif ($PanelOnly) { $arguments += ' -PanelOnly' }
         if ($Bundled) { $arguments += ' -Bundled' }
         if ($WizardPipe) { $arguments = "-NonInteractive $arguments -WizardPipe $WizardPipe" }
-        $lockUpgrade = $updateMode -or $InstallAction -eq 'Install' -or [IO.File]::Exists((Join-Path $MachineRoot 'component-update.json'))
-        if ($lockUpgrade) { . (Join-Path $PSScriptRoot 'Prepare-Upgrade.ps1') }
+        # Lock the booth before elevation, including repair and uninstall.
+        # Updates confined to the panel can leave hosting active.
+        . (Join-Path $PSScriptRoot 'Prepare-Upgrade.ps1')
         do {
             try {
                 $upgrade = $null
                 try {
-                    if ($lockUpgrade) {
-                        $upgrade = Open-HarmoniUpgrade -InstallRoot $registeredProgram -PanelOnly:$PanelOnly
-                        $restartPanel = $PanelOnly
-                    }
+                    $upgrade = Open-HarmoniUpgrade -InstallRoot $registeredProgram -PanelOnly:$PanelOnly
+                    $restartPanel = $PanelOnly
                     Invoke-AuthorizedSetup $arguments
                 } finally {
                     if ($upgrade) { Close-HarmoniUpgrade $upgrade }

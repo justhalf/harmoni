@@ -62,6 +62,8 @@ try {
     Check-Exit 'Windows setup wizard checks failed.'
     & powershell.exe -NoProfile -NonInteractive -File (Join-Path $repository 'tests/windows/upgrade-controller.ps1')
     Check-Exit 'Windows controller upgrade checks failed.'
+    & powershell.exe -NoProfile -NonInteractive -File (Join-Path $repository 'tests/windows/controller-lifetime.ps1')
+    Check-Exit 'Windows controller lifetime checks failed.'
     & powershell.exe -NoProfile -NonInteractive -STA -File (Join-Path $repository 'tests/windows/updates.ps1')
     Check-Exit 'Windows update checks failed.'
     & powershell.exe -NoProfile -NonInteractive -File (Join-Path $repository 'tests/windows/web-package.ps1')

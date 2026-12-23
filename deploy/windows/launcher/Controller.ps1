@@ -5,11 +5,14 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'SettingsStore.ps1')
 . (Join-Path $PSScriptRoot 'WebUpdates.ps1')
 
-$controllerMutex = [Threading.Mutex]::new($false, $MutexName)
+$controllerMutex = Enter-HarmoniMutex $MutexName
+if (-not $controllerMutex) { return }
+$previousMutex = $null
 try {
-    try { $ownsMutex = $controllerMutex.WaitOne(0) }
-    catch [Threading.AbandonedMutexException] { $ownsMutex = $true }
-    if (-not $ownsMutex) { return }
+    # An earlier candidate used a different lock and identity file. Claim
+    # both names before publishing an identity, including on direct launch.
+    $previousMutex = Enter-HarmoniMutex "$MutexName-v2"
+    if (-not $previousMutex) { return }
     $profile = Read-JsonFile $ProfilePath
     if ($null -eq $profile) { return }
     if ($profile.nginx_service -cne 'GpbbHarmoniNginx' -or $profile.connector_service -cne 'GpbbHarmoniConnector') {
@@ -1061,14 +1064,14 @@ try {
     }
 }
 finally {
-    if ($ownsMutex) {
+    if ($previousMutex) {
         if ($captureMutex) {
             Release-Capture
             $captureMutex.Dispose()
         }
         if ($archiveLivePath) { Set-ArchiveReadiness }
         Remove-Item -LiteralPath $IdentityPath -ErrorAction SilentlyContinue
-        $controllerMutex.ReleaseMutex()
+        Exit-HarmoniMutex $previousMutex
     }
-    $controllerMutex.Dispose()
+    Exit-HarmoniMutex $controllerMutex
 }
