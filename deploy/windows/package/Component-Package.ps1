@@ -1,5 +1,27 @@
 . (Join-Path $PSScriptRoot '../launcher/ComponentLayout.ps1')
 
+function Copy-HarmoniRuntimeLibraries([string]$Source, [string]$Destination) {
+    # Use the prebuilt wheels as installed by pip. Keep modules, native libraries,
+    # certificates, version metadata and notices. The checksums and wheel manifest
+    # describe the shipped files and inputs, unlike pip's build-machine RECORD.
+    $devModules = @(
+        '__main__.py','cli.py','conftest.py','pytest_plugin.py','test_cases.py','testclient.py',
+        'testing.py','testutils.py','mypy.py','mypy_plugin.py','_hypothesis_plugin.py','_configtool.py'
+    )
+    foreach ($file in Get-ChildItem -LiteralPath $Source -File -Recurse -Force) {
+        $path = $file.FullName.Substring($Source.Length + 1).Replace('\','/')
+        if ($path -match '^(bin|Scripts)/|(^|/)(__pycache__|tests|_examples|_pyinstaller|f2py|testing)/') { continue }
+        # NumPy imports _pytesttester and AnyIO imports _testing during normal use.
+        if ($file.Name -in $devModules -or $file.Name -like '_*_tests.*.pyd') { continue }
+        if ($file.Extension -notin '.py','.pyd','.dll','.pem' -and
+            $file.Name -notmatch '^(METADATA|WHEEL|LICENSE.*|LICENCE.*|NOTICE.*|COPYING.*)$' -and
+            $path -notmatch '\.dist-info/licenses/') { continue }
+        $target = Join-Path $Destination $path
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+        [IO.File]::Copy($file.FullName, $target)
+    }
+}
+
 function Write-HarmoniAssetHash([string]$File) {
     $hash = (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash.ToLowerInvariant()
     [IO.File]::WriteAllText("$File.sha256", "$hash  $([IO.Path]::GetFileName($File))", [Text.UTF8Encoding]::new($false))

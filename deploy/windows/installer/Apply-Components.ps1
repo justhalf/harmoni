@@ -21,7 +21,7 @@ function Get-HarmoniChangeTarget($Entry, [string]$ProgramPath, [string]$DataPath
     }
     if ($relative -cnotin 'harmoni-install.json','services/GpbbHarmoniConnector.exe','services/GpbbHarmoniNginx.exe') {
         [void](Get-HarmoniFilePart $relative)
-        if ($relative -cin 'wheel-manifest.json','checksums.json','Install Harmoni.cmd') {
+        if ($relative -cin 'wheel-manifest.json','checksums.json') {
             throw 'This package file is not an installed program file.'
         }
     }
@@ -139,7 +139,7 @@ function Get-HarmoniProgramChanges($Staged, [string]$ProgramPath, [string]$Work,
     $before = @{}
     foreach ($file in $Staged.previous) { $before[$file.path] = $file.sha256 }
     $current = @{}
-    $skip = 'checksums.json','Install Harmoni.cmd','wheel-manifest.json'
+    $skip = 'checksums.json','wheel-manifest.json'
     foreach ($file in $Staged.files) {
         $name = $file.path
         if ($name -cin $skip -or $name -ceq 'release.json') { continue }
@@ -192,7 +192,7 @@ function Test-HarmoniRuntimeUpdate([string]$Root, [string]$Work, $Changed) {
         $env:HARMONI_JWT_SECRET = [guid]::NewGuid().ToString('N')
         Push-Location -LiteralPath $check
         try {
-            Invoke-Checked (Join-Path $Root 'runtime/python.exe') @('-I','-B','-c','import main, pyaudio, numpy, soxr, soniox, qrcode, PIL')
+            Invoke-Checked (Join-Path $Root 'runtime/python.exe') @('-I','-B','-c','import main, pyaudio, numpy, soxr, soniox, qrcode, png')
         } finally { Pop-Location }
     }
     if ($Changed -contains 'cloudflared') {

@@ -6,7 +6,8 @@ function Get-HarmoniHostHash {
     $ErrorActionPreference = 'Stop'
     $root = (Get-Item -LiteralPath $Repository).FullName
     $inputs = @(
-        # These are the files copied by Build-Package.ps1 and build_help.py.
+        # Check source inputs for changes during the build. Only the final
+        # staged files determine installed component fingerprints.
         foreach ($file in 'server/main.py','server/requirements.txt',
             'deploy/windows/package/components.json','deploy/windows/package/requirements-win-x64.txt') {
             if (-not [IO.File]::Exists((Join-Path $root $file))) { throw "Missing host input $file." }

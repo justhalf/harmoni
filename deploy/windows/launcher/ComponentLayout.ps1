@@ -11,25 +11,23 @@ function Get-HarmoniFilePart([string]$Path) {
         $Path -match '(^|/)(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(\.|/|$)') {
         throw 'The Harmoni package contains an unsafe file path.'
     }
-    # More specific rules must also match Windows case variants. For example,
-    # changing the case of components.json must not move it into Windows.
     # The panel and offline Help share the palette. Website builds bundle
     # their own styles. Keep installer artwork and service code in the host.
     if (Test-HarmoniPanelFile $Path) { return 'panel' }
     switch -Regex ($Path) {
-        '^(release\.json|checksums\.json|deploy/windows/package/components\.json)$' { return 'metadata' }
+        '^(release\.json|checksums\.json)$' { return 'metadata' }
         '^(admin|client|verifier)/dist/.+$' { return 'web' }
         '^(server/[^/]+\.py|deploy/windows/launcher/(runtime|audio_setup)\.py)$' { return 'server' }
         '^((deploy/windows|help)/site-profile\.example\.json|deploy/windows/nginx/Render-Config\.ps1)$' { return 'config' }
-        '^(server/requirements\.txt|deploy/windows/package/requirements-win-x64\.txt|wheel-manifest\.json)$' { return 'packages' }
+        '^wheel-manifest\.json$' { return 'packages' }
         '^runtime/site-packages/((bin|Scripts)/|(.*/)?__pycache__/|.*\.py[co]$)' { throw 'Unexpected Python build output.' }
         '^runtime/site-packages/.+$' { return 'packages' }
         '^runtime/.+$' { return 'python' }
         '^(nginx/(nginx\.exe|mime\.types)|licenses/nginx/.+)$' { return 'nginx' }
         '^(tools/cloudflared\.exe|licenses/cloudflared-LICENSE\.txt)$' { return 'cloudflared' }
         '^(tools/ff(mpeg|probe)\.exe|licenses/FFmpeg-LICENSE\.txt)$' { return 'ffmpeg' }
-        '^(tools/WinSW\.exe|licenses/((winsw|Harmoni)-LICENSE\.txt|THIRD-PARTY\.md)|Install Harmoni\.cmd)$' { return 'windows' }
-        '^(deploy/windows/(installer|launcher|package)/[^/]+|audio_samples/.+|help/.+|shared/brand/.+)$' { return 'windows' }
+        '^(tools/WinSW\.exe|licenses/((winsw|Harmoni)-LICENSE\.txt|THIRD-PARTY\.md))$' { return 'windows' }
+        '^(deploy/windows/(installer|launcher)/[^/]+|audio_samples/.+|help/.+|shared/brand/.+)$' { return 'windows' }
         default { throw "No Harmoni component owns $Path." }
     }
 }
@@ -86,12 +84,9 @@ function Get-HarmoniPartHashes($Files) {
         $part = Get-HarmoniFilePart $path
         if (-not $seen.Add($path) -or $entry.sha256 -notmatch '\A[a-f0-9]{64}\z') { throw "Invalid checksum entry for $path." }
         if ($part -in 'metadata','web') { continue }
-        # The .NET compiler emits a new module identifier on every build.
-        # Its sources, options and icon are in the Windows group. pip writes
-        # machine-specific console launcher paths into its installation records.
-        # The sorted wheel manifest covers the original wheels, including transitives.
-        if ($path -ieq 'deploy/windows/launcher/Open-Harmoni.exe' -or
-            $path -match '^runtime/site-packages/[^/]+\.dist-info/RECORD$') { continue }
+        # The compiler varies the module ID. Open-Harmoni.inputs and the icon
+        # track launcher changes. The inventory still verifies the EXE itself.
+        if ($path -ieq 'deploy/windows/launcher/Open-Harmoni.exe') { continue }
         $groups[$part].Add("$path $($entry.sha256.ToLowerInvariant())")
     }
     $parts = [ordered]@{}

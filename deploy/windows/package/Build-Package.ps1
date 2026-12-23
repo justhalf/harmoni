@@ -49,29 +49,30 @@ try {
         & powershell.exe -NoProfile -NonInteractive -STA -File (Join-Path $repository "tests/windows/$test.ps1")
         Check-Exit "Windows $test checks failed."
     }
-    foreach ($path in @('shared', 'deploy', 'audio_samples')) {
-        # Web-only shared styles and TypeScript are compiled into the three
-        # website bundles. Do not turn their changes into Windows updates.
-        if ($path -eq 'shared') {
-            $shared = [IO.Directory]::CreateDirectory((Join-Path $package 'shared')).FullName
-            foreach ($item in 'brand','theme.css','theme.json') {
-                Copy-Item -LiteralPath (Join-Path $repository "shared/$item") -Destination $shared -Recurse
-            }
-        } else {
-            # The controller runs runtime.py from server, alongside main.py.
-            Copy-Item -LiteralPath (Join-Path $repository $path) -Destination $package -Recurse -Exclude '__pycache__','*.pyc','*.pyo','runtime.py'
-        }
+    # Stage only the Windows files used by setup, the panel, Help and recovery.
+    # DisplayForm.cs is loaded by PowerShell at runtime. The launcher sources
+    # and build scripts stay on the build machine.
+    $windows = Join-Path $package 'deploy/windows'
+    foreach ($folder in 'installer','launcher','nginx') {
+        $target = [IO.Directory]::CreateDirectory((Join-Path $windows $folder)).FullName
+        Get-ChildItem -LiteralPath (Join-Path $repository "deploy/windows/$folder") -File -Filter '*.ps1' |
+            Copy-Item -Destination $target
+    }
+    foreach ($path in 'deploy/windows/launcher/DisplayForm.cs','deploy/windows/launcher/audio_setup.py',
+        'deploy/windows/site-profile.example.json','shared/theme.css','shared/theme.json',
+        'shared/brand/assets/harmoni.ico','shared/brand/assets/harmoni-lockup-night.png',
+        'shared/brand/assets/harmoni-lockup-night.svg','audio_samples/Khotbah Pdt. Martus.wav') {
+        $target = Join-Path $package $path
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+        Copy-Item -LiteralPath (Join-Path $repository $path) -Destination $target
     }
     $server = Join-Path $package 'server'
     [void][IO.Directory]::CreateDirectory($server)
     Get-ChildItem -LiteralPath (Join-Path $repository 'server') -File -Filter '*.py' |
         Where-Object Name -NotLike 'test_*' | Copy-Item -Destination $server
-    Copy-Item -LiteralPath (Join-Path $repository 'server/requirements.txt') -Destination $server
     Copy-Item -LiteralPath (Join-Path $repository 'deploy/windows/launcher/runtime.py') -Destination $server
     Copy-Item -LiteralPath (Join-Path $repository 'LICENSE') -Destination (Join-Path $licenses 'Harmoni-LICENSE.txt')
     Copy-Item -LiteralPath (Join-Path $repository 'deploy/windows/package/THIRD-PARTY.md') -Destination $licenses
-    $entry = '@echo off' + [Environment]::NewLine + ('call "%~dp0deploy\windows\installer\Install-Harmoni.cmd" %*')
-    [IO.File]::WriteAllText((Join-Path $package 'Install Harmoni.cmd'), $entry, $utf8)
 
     & node (Join-Path $repository 'shared/build-theme.mjs') --check
     Check-Exit 'Generated theme assets differ from the manifest.'
@@ -118,10 +119,7 @@ try {
     $libraries = Join-Path $staging 'libraries'
     python -m pip install --no-index --find-links $wheelhouse --only-binary=:all: --no-compile --target $libraries -r $requirements
     Check-Exit 'Unable to install the verified wheelhouse into the private runtime.'
-    # pip's CLI wrappers refer to the build machine's interpreter. Harmoni
-    # imports the libraries with its own interpreter and needs no wrappers.
-    $sitePackages = [IO.Directory]::CreateDirectory((Join-Path $nativeRuntime 'site-packages')).FullName
-    Get-ChildItem -LiteralPath $libraries -Force -Exclude bin, Scripts | Copy-Item -Destination $sitePackages -Recurse -Force
+    Copy-HarmoniRuntimeLibraries $libraries (Join-Path $nativeRuntime 'site-packages')
     $pth = @('python313.zip', '.', 'site-packages', '../server', 'import site') -join "`r`n"
     [IO.File]::WriteAllText((Join-Path $nativeRuntime 'python313._pth'), $pth, $utf8)
     $wheels = @(Get-ChildItem -LiteralPath $wheelhouse -File | Sort-Object Name | ForEach-Object {
@@ -133,8 +131,20 @@ try {
     $env:HARMONI_JWT_SECRET = 'windows-package-signing-secret-test-only'
     $env:HARMONI_DATA_DIR = Join-Path $staging 'test-runtime'
     try {
-        & (Join-Path $nativeRuntime 'python.exe') -B -c 'import main, pyaudio, numpy, soxr, soniox, qrcode, PIL'
+        $python = Join-Path $nativeRuntime 'python.exe'
+        & $python -I -B -c 'import main, pyaudio, numpy, soxr, soniox, qrcode, png'
         Check-Exit 'The private interpreter cannot import the installed runtime.'
+        $qr = Join-Path $staging 'report.png'
+        @{ message = 'Harmoni test & report'; file = $qr } | ConvertTo-Json -Compress |
+            & $python -I -B (Join-Path $windows 'launcher/audio_setup.py') qr
+        Check-Exit 'The packaged support QR code could not be generated.'
+        Add-Type -AssemblyName System.Drawing
+        $image = [Drawing.Image]::FromFile($qr)
+        try {
+            if ($image.Width -ne $image.Height -or $image.RawFormat.Guid -ne [Drawing.Imaging.ImageFormat]::Png.Guid) {
+                throw 'The support QR code must be a square PNG.'
+            }
+        } finally { $image.Dispose() }
     } finally {
         Remove-Item Env:\ADMIN_PASSWORD -ErrorAction SilentlyContinue
         Remove-Item Env:\HARMONI_AUDIENCE_PASSPHRASE -ErrorAction SilentlyContinue
@@ -150,7 +160,9 @@ try {
     Copy-Item -LiteralPath (Join-Path $nginxSource 'conf/mime.types') -Destination $nginx
     & powershell.exe -NoProfile -NonInteractive -File (Join-Path $repository 'tests/windows/web-switch.ps1') -NginxDirectory $nginx
     Check-Exit 'Windows live website switch checks failed.'
-    Copy-Item -LiteralPath (Join-Path $nginxSource 'docs') -Destination (Join-Path $licenses 'nginx') -Recurse
+    $nginxLicenses = [IO.Directory]::CreateDirectory((Join-Path $licenses 'nginx')).FullName
+    Get-ChildItem -LiteralPath (Join-Path $nginxSource 'docs') -File -Filter '*LICEN?E*' |
+        Copy-Item -Destination $nginxLicenses
     foreach ($binary in @(@('cloudflared', 'cloudflared.exe'), @('winsw', 'WinSW.exe'))) {
         $name, $filename = $binary
         Copy-Item -LiteralPath (Receive-Component $name $filename) -Destination $tools
@@ -215,15 +227,20 @@ try {
 
     $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
     $icon = Join-Path $package 'shared/brand/assets/harmoni.ico'
-    $mark = Join-Path $package 'shared/brand/assets/harmoni-app-512.png'
+    $mark = Join-Path $repository 'shared/brand/assets/harmoni-app-512.png'
     $guiCompilerArguments = @(
         '/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/warnaserror+'
-        '/reference:System.Windows.Forms.dll', "/win32icon:$icon"
+        '/reference:System.Windows.Forms.dll'
     )
     $panelLauncher = Join-Path $package 'deploy/windows/launcher/Open-Harmoni.exe'
     $removalLauncher = Join-Path $PSScriptRoot 'RemovalLauncher.cs'
-    & $compiler @guiCompilerArguments "/out:$panelLauncher" (Join-Path $PSScriptRoot 'ControlPanelLauncher.cs') $removalLauncher
+    $panelSources = @((Join-Path $PSScriptRoot 'ControlPanelLauncher.cs'), $removalLauncher)
+    & $compiler @guiCompilerArguments "/win32icon:$icon" "/out:$panelLauncher" @panelSources
     Check-Exit 'The Windows Control Panel launcher could not be compiled.'
+    # csc assigns a new module ID on each build. Fingerprint stable inputs
+    # for the updater without shipping compiler sources or build paths.
+    $inputs = $guiCompilerArguments + (Get-FileHash -LiteralPath $panelSources -Algorithm SHA256).Hash
+    [IO.File]::WriteAllText([IO.Path]::ChangeExtension($panelLauncher,'inputs'), (Get-HarmoniManifestHash $inputs), $utf8)
 
     if ((Get-HarmoniHostHash -Repository $repository) -cne $hostHash) {
         throw 'Host inputs changed during the build. Rebuild from a consistent source tree.'
@@ -269,7 +286,7 @@ try {
         (Join-Path $PSScriptRoot 'SetupLauncher.cs')
         $removalLauncher
     )
-    & $compiler @guiCompilerArguments @setupCompilerArguments
+    & $compiler @guiCompilerArguments "/win32icon:$icon" @setupCompilerArguments
     Check-Exit 'The Windows setup executable could not be compiled.'
     $setupLog = Join-Path $staging 'setup-verification.log'
     $check = Start-Process -FilePath $launcher -ArgumentList '-VerifyPackage' -WindowStyle Hidden -RedirectStandardError $setupLog -Wait -PassThru

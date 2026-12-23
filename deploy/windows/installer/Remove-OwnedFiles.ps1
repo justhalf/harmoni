@@ -212,7 +212,7 @@ function Test-HarmoniStageEntry([string]$Relative, [bool]$Directory, $State) {
         if (-not $part.StartsWith('package/')) { return $false }
         $part = $part.Substring(8)
     }
-    if (-not $Directory -and $part -in 'wheel-manifest.json','checksums.json','Install Harmoni.cmd') { return $true }
+    if (-not $Directory -and $part -in 'wheel-manifest.json','checksums.json') { return $true }
     return Test-HarmoniProgramEntry $part $Directory $State
 }
 

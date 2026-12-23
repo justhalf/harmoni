@@ -144,10 +144,14 @@ def main(action: str) -> None:
         return
     if action == "qr":
         import qrcode
+        from qrcode.image.pure import PyPNGImage
         from urllib.parse import urlencode
 
         payload = read_request()
-        qrcode.make("https://wa.me/?" + urlencode({"text": payload["message"]})).save(Path(payload["file"]))
+        url = "https://wa.me/?" + urlencode({"text": payload["message"]})
+        image = qrcode.make(url, image_factory=PyPNGImage)
+        with Path(payload["file"]).open("wb") as stream:
+            image.save(stream)
         return
     if action == "check-key":
         payload = read_request()

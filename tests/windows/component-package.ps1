@@ -4,20 +4,19 @@ $ErrorActionPreference = 'Stop'
 $layout = [ordered]@{
     server = 'server/main.py','server/runtime.py','deploy/windows/launcher/audio_setup.py'
     config = 'deploy/windows/site-profile.example.json','help/site-profile.example.json','deploy/windows/nginx/Render-Config.ps1'
-    packages = 'server/requirements.txt','deploy/windows/package/requirements-win-x64.txt',
-        'wheel-manifest.json','runtime/site-packages/sample/__init__.py','runtime/site-packages/sample.dist-info/RECORD'
+    packages = 'wheel-manifest.json','runtime/site-packages/sample/__init__.py','runtime/site-packages/sample.dist-info/METADATA'
     python = 'runtime/python.exe','runtime/python313.zip','runtime/subfolder/library.dll'
     nginx = 'nginx/nginx.exe','nginx/mime.types','licenses/nginx/LICENSE'
     cloudflared = 'tools/cloudflared.exe','licenses/cloudflared-LICENSE.txt'
     ffmpeg = 'tools/ffmpeg.exe','licenses/FFmpeg-LICENSE.txt'
-    windows = 'Install Harmoni.cmd','deploy/windows/launcher/Open-Harmoni.exe','deploy/windows/launcher/Controller.ps1',
+    windows = 'deploy/windows/launcher/Open-Harmoni.exe','deploy/windows/launcher/Controller.ps1',
         'deploy/windows/launcher/Updates.ps1','deploy/windows/launcher/SettingsStore.ps1','deploy/windows/launcher/PanelCommands.ps1','deploy/windows/installer/Install-Harmoni.ps1',
-        'deploy/windows/launcher/Common.ps1','deploy/windows/package/ControlPanelLauncher.cs','shared/brand/assets/harmoni.ico','tools/WinSW.exe','licenses/winsw-LICENSE.txt'
+        'deploy/windows/launcher/Common.ps1','deploy/windows/launcher/Open-Harmoni.inputs','shared/brand/assets/harmoni.ico','tools/WinSW.exe','licenses/winsw-LICENSE.txt'
     panel = 'deploy/windows/launcher/ControlPanel.ps1','deploy/windows/launcher/Settings.ps1','deploy/windows/launcher/DisplayForm.cs',
         'deploy/windows/launcher/PanelLayout.ps1','deploy/windows/launcher/UpdateView.ps1','help/index.html','help/images/viewer-day.png',
         'shared/theme.css','shared/theme.json'
     web = 'admin/dist/index.html','client/dist/index.html','verifier/dist/index.html'
-    metadata = 'deploy/windows/package/components.json'
+    metadata = 'checksums.json'
 }
 function Assert-Rejected([scriptblock]$Action) {
     try { & $Action | Out-Null } catch { return }
@@ -30,6 +29,26 @@ $root = Join-Path $temp $leaf
 $output = Join-Path $root 'output'
 $version = 'v1.2.3'
 try {
+    $libraries = Join-Path $root 'wheel-install'
+    $runtime = Join-Path $root 'runtime-only'
+    $keep = @('numpy/_pytesttester.py','anyio/_core/_testing.py','numpy.libs/backend.dll',
+        'numpy/_core/array.pyd','numpy/_core/include/numpy/random/LICENSE.txt','certifi/cacert.pem',
+        'numpy.dist-info/METADATA','numpy.dist-info/licenses/NOTICE','png.py')
+    $omit = @('Scripts/qr.exe','bin/cli.py','numpy/tests/test_math.py','numpy/testing/helpers.py',
+        'numpy/_core/_umath_tests.cp313-win_amd64.pyd','numpy/_core/include/array.h','numpy/core.lib',
+        'numpy/f2py/driver.py','numpy/random/_examples/example.py','numpy/py.typed','numpy/typing.pyi',
+        'anyio/pytest_plugin.py','starlette/testclient.py','numpy.dist-info/RECORD','httptools/parser.pyx')
+    foreach ($name in $keep + $omit) {
+        $path = Join-Path $libraries $name
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+        [IO.File]::WriteAllText($path, $name)
+    }
+    Copy-HarmoniRuntimeLibraries $libraries $runtime
+    $copied = Get-ChildItem -LiteralPath $runtime -Recurse -File | ForEach-Object {
+        $_.FullName.Substring($runtime.Length + 1).Replace('\','/')
+    }
+    if (Compare-Object $keep $copied -CaseSensitive) { throw 'Unexpected Windows runtime library contents.' }
+
     $files = @(foreach ($group in $layout.Keys) {
         foreach ($path in $layout[$group]) {
             if ((Get-HarmoniFilePart $path) -cne $group -or (Get-HarmoniFilePart $path.ToUpperInvariant()) -cne $group) {
@@ -51,7 +70,7 @@ try {
         $next = Get-HarmoniPartHashes $files
         $entry.sha256 = $old
         $owner = Get-HarmoniFilePart $entry.path
-        if ($entry.path -match '/Open-Harmoni\.exe$|\.dist-info/RECORD$') { $owner = 'generated' }
+        if ($entry.path -match '/Open-Harmoni\.exe$') { $owner = 'generated' }
         foreach ($part in $parts.Keys) {
             if (($part -ceq $owner) -ne ($next[$part] -cne $parts[$part])) { throw "Unexpected $part change for $($entry.path)." }
         }
@@ -62,6 +81,7 @@ try {
     foreach ($bad in '../server/main.py','/nginx/nginx.exe','deployment','server/./main.py','tools/../server/main.py',
         'runtime/site-packages/CON.txt','runtime/site-packages/foo:bar','runtime/site-packages//a','server\main.py',
         'runtime/site-packages/bin/tool.exe','runtime/site-packages/module/__pycache__/mod.pyc',
+        'server/requirements.txt','deploy/windows/package/Build-Package.ps1','deploy/windows/package/SetupLauncher.cs',
         'connector/token.txt','services/unknown.exe','operator/preferences.json','site-profile.json','shared/web-fields.css',
         'shared/theme.json.ps1','shared/theme.css/extra','shared/theme.js') {
         Assert-Rejected { Get-HarmoniFilePart $bad }

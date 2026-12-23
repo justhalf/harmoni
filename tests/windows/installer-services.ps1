@@ -251,7 +251,7 @@ try {
     $components = @('tools', 'server')
     [void][IO.Directory]::CreateDirectory($package)
     $manifest = Join-Path $package 'checksums.json'
-    Write-JsonFile $manifest @{ files = @(@{ path = 'tools/WinSW.exe' }, @{ path = 'Install Harmoni.cmd' }) }
+    Write-JsonFile $manifest @{ files = @(@{ path = 'tools/WinSW.exe' }, @{ path = 'wheel-manifest.json' }) }
     Save-ProgramInventory
     Write-JsonFile $manifest @{ files = @(@{ path = 'server/new.py' }) }
     Save-ProgramInventory
