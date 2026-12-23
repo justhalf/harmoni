@@ -366,8 +366,8 @@ class D1Archive:
             send()
 
     def upload(self, target: Record, *, stopped: bool,
-               should_stop: Callable[[], bool] | None = None) -> int:
-        """For live day targets the return value is staged only. Release then verify receipt."""
+               should_stop: Callable[[], bool] | None = None) -> int | None:
+        """Live days are staged until release. A skipped stopped handoff has no confirmation."""
         def checkpoint() -> None:
             if should_stop and should_stop():
                 raise D1Error("Archive sync paused.", "pending")
@@ -409,10 +409,7 @@ class D1Archive:
             return saved
         checkpoint()
         self._transfer(generation, [op], stopped=True)
-        confirmed = self._lookup(target, manifest)[1]
-        if confirmed is None:
-            raise D1Error("D1 handoff confirmation pending.", "unknown")
-        return confirmed
+        return self._lookup(target, manifest)[1]
 
     def _transfer(self, generation: int, operations: list[str], *, stopped: bool) -> None:
         tid = uuid.uuid4().hex

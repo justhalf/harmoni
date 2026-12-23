@@ -103,6 +103,53 @@ def test_live_deltas_and_day_proof(monkeypatch: pytest.MonkeyPatch) -> None:
     assert db.total_changes == before
 
 
+@pytest.mark.parametrize("change", ["omitted", "added", "revised", "held"])
+def test_live_release_confirms_only_complete_days(monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    db = install_d1(monkeypatch)
+    live = D1Archive(PROFILE)
+    live.claim()
+    first, second = make_target("ku1"), make_target("ku2")
+    if change == "omitted":
+        live.upload(first, stopped=False)
+    live.upload(second, stopped=False)
+    incomplete = day_for(second)
+    live.upload(incomplete, stopped=False)
+    if change == "added":
+        live.upload(first, stopped=False)
+    elif change == "revised":
+        live.upload(make_target("ku2", parent=second["digest"], sequence=2, count=3), stopped=False)
+    elif change == "held":
+        db.execute("INSERT INTO booth_barriers VALUES(?,?,?)", (second["day"], second["sid"], "review"))
+
+    # Another date and the host's release must not wait for reconciliation.
+    custom = make_target("christmas", day="2026-12-25")
+    complete = day_for(custom)
+    live.upload(custom, stopped=False)
+    live.upload(complete, stopped=False)
+    live.release()
+    assert live.receipt(incomplete) is None
+    assert live.receipt(complete)
+    assert db.execute("SELECT mode FROM authority").fetchone()[0] == "ARCHIVE"
+    assert db.execute("SELECT count(*) FROM booth_confirmations").fetchone()[0] == 1
+
+
+def test_complete_day_can_follow_a_skipped_handoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    db = install_d1(monkeypatch)
+    remote = D1Archive(PROFILE)
+    first, second = make_target("ku1"), make_target("ku2")
+    for service in (first, second):
+        remote.upload(service, stopped=True)
+    partial = day_for(second)
+    assert remote.upload(partial, stopped=True) is None
+
+    # A corrected closure can reference the saved services in either order.
+    members = [{"sid": t["sid"], "digest": t["digest"]} for t in (second, first)]
+    complete = make_target("", parent=partial["digest"], sequence=2, services=members)
+    assert remote.upload(complete, stopped=True)
+    assert remote.receipt(partial) is None
+    assert db.execute("SELECT count(*) FROM booth_receipts WHERE sid<>''").fetchone()[0] == 2
+
+
 def test_day_after_lost_response_is_not_replayed(monkeypatch: pytest.MonkeyPatch) -> None:
     db = install_d1(monkeypatch)
     remote = D1Archive(PROFILE)

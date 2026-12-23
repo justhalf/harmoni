@@ -83,6 +83,7 @@ class ArchiveSync:
     def transfer(self, *, stopped: bool, final: bool, yield_now: Callable[[], bool]) -> None:
         """Flush service records before closure records. The lease is never claimed by the CLI."""
         staged: list[dict[str, Any]] = []
+        deferred: set[str] = set()
         # Snapshot in-flight changes again after their previous revision is acknowledged.
         # Limit the live loop so a constantly changing service cannot starve other work.
         for _ in range(32 if final else 1):
@@ -91,7 +92,9 @@ class ArchiveSync:
             if not jobs:
                 if not final:
                     return
-                jobs = targets
+                # A changed day stays pending. Try the other dates without
+                # resubmitting the same handoff in this command's drain loop.
+                jobs = [item for item in targets if item["operation_id"] not in deferred]
             for item in jobs:
                 if yield_now():
                     return
@@ -106,7 +109,10 @@ class ArchiveSync:
                             return
                         self.report("syncing", "Saving missing archive records…")
                     when = self.remote.upload(item, stopped=stopped, should_stop=yield_now)
-                    if not stopped and not item["sid"]:
+                    if when is None:
+                        self.journal.mark_uncertain(item)
+                        deferred.add(item["operation_id"])
+                    elif not stopped and not item["sid"]:
                         staged.append(item)
                     else:
                         self.journal.confirm(item, when)

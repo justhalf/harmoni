@@ -112,17 +112,19 @@ CREATE TRIGGER commit_booth_transfer AFTER INSERT ON booth_transfers BEGIN
     ((NEW.stopped=1 AND mode IN ('ARCHIVE','RECOVERY')) OR
      (NEW.stopped=0 AND mode='BOOTH' AND owner=NEW.host AND lease_until>unixepoch()+20))
   ) THEN RAISE(ABORT,'authority changed') END;
-  SELECT CASE WHEN EXISTS (
-    SELECT 1 FROM json_each(NEW.days) t LEFT JOIN booth_receipts r ON r.op=t.value AND r.sid=''
-    LEFT JOIN booth_heads h ON h.day=r.day AND h.sid='' AND h.op=r.op
-    WHERE h.op IS NULL OR EXISTS (SELECT 1 FROM booth_barriers WHERE day=r.day)
-    OR EXISTS (
-      SELECT 1 FROM json_each(r.members) m LEFT JOIN booth_heads b
-      ON b.day=r.day AND b.sid=json_extract(m.value,'$.sid') AND b.digest=json_extract(m.value,'$.digest')
-      WHERE b.op IS NULL
-    )
-  ) THEN RAISE(ABORT,'day changed') END;
-  INSERT INTO booth_confirmations(op,tid) SELECT value,NEW.tid FROM json_each(NEW.days);
+  -- A signed batch can span several dates. Confirm each current, unblocked
+  -- day only when the distinct matches cover both the manifest and the booth.
+  INSERT INTO booth_confirmations(op,tid)
+    SELECT r.op,NEW.tid FROM json_each(NEW.days) t
+    JOIN booth_receipts r ON r.op=t.value AND r.sid=''
+    JOIN booth_heads h ON h.day=r.day AND h.sid='' AND h.op=r.op
+    JOIN json_each(r.members) m
+    JOIN booth_heads b ON b.day=r.day AND b.sid<>'' AND b.sid=json_extract(m.value,'$.sid')
+      AND b.digest=json_extract(m.value,'$.digest')
+    WHERE NOT EXISTS (SELECT 1 FROM booth_barriers WHERE day=r.day)
+    GROUP BY r.op
+    HAVING count(DISTINCT b.sid)=json_array_length(r.members)
+       AND count(DISTINCT b.sid)=(SELECT count(*) FROM booth_heads WHERE day=r.day AND sid<>'');
   -- A single atomic release avoids a second, ambiguous freeze/finish round-trip.
   UPDATE authority SET tid=NEW.tid WHERE id=1 AND NEW.stopped=0;
   UPDATE authority SET mode='ARCHIVE',generation=generation+1,owner='',lease_until=0,

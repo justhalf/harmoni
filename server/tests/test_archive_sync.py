@@ -17,7 +17,7 @@ import archive_sync
 from archive_cli import execute
 from archive_sync import ArchiveSync, LiveArchive, check_live_run, writer
 from service_store import ServiceStore
-from tests.test_archive_d1 import PROFILE, install_d1
+from tests.test_archive_d1 import PROFILE, install_d1, make_target
 from tests.test_archive_journal import end, start
 
 
@@ -80,6 +80,25 @@ def test_stopped_partial_and_persistent_confirmation(booth: ServiceStore, tmp_pa
                           env={**os.environ, "HARMONI_DATA_DIR": str(tmp_path)}, text=True,
                           capture_output=True, check=True, cwd=Path(__file__).parents[1], timeout=10)
     assert json.loads(proc.stdout) == result and not proc.stderr
+
+
+def test_stopped_sync_leaves_only_incomplete_date_pending(booth: ServiceStore, tmp_path: Path,
+                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    db = install_d1(monkeypatch)
+    # Another booth already saved a service missing from this local copy.
+    remote = ArchiveSync(tmp_path, PROFILE).remote
+    remote.upload(make_target("other-service"), stopped=True)
+    end(booth, start(booth, "KU1"), close=True)
+    end(booth, start(booth, "Christmas", day="2026-12-25"), close=True)
+
+    status = execute("sync", request(tmp_path), tmp_path)
+    assert status["state"] == "unconfirmed" and status["can_sync"]
+    assert status["service_date"] == "2026-12-20"
+    assert [r[0] for r in db.execute(
+        "SELECT day FROM booth_confirmations JOIN booth_receipts USING(op)"
+    )] == ["2026-12-25"]
+    assert db.execute("SELECT count(*) FROM booth_transfers").fetchone()[0] <= 2
+    assert db.execute("SELECT count(*) FROM booth_heads WHERE sid<>''").fetchone()[0] == 3
 
 
 def test_lost_day_reply_reconciles_without_writes(booth: ServiceStore, tmp_path: Path,
