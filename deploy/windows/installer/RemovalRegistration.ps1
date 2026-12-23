@@ -8,6 +8,19 @@ function Get-RemovalRoot([string]$Id) {
     Join-Path ([Environment]::GetFolderPath('ProgramFiles')) "GPBB Harmoni Recovery\$Id"
 }
 
+function New-RemovalDesktopLink([string]$Root) {
+    # Explorer opens one protected file with fixed arguments. It needs neither
+    # the installing account nor access to a particular user's profile.
+    $worker = Join-Path $Root 'deploy/windows/installer/Uninstall-Harmoni.ps1'
+    $path = Join-Path $Root 'Uninstall.lnk'
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($path)
+    $link.TargetPath = $PowerShellPath
+    $link.Arguments = '-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "{0}" -DesktopLaunch' -f $worker
+    $link.WorkingDirectory = $PSHOME
+    $link.Save()
+    @{ path = 'Uninstall.lnk'; sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash }
+}
+
 function Get-RemovalCommand($Record, [switch]$Resume) {
     if ($Resume) {
         $scriptFile = Join-Path (Get-RemovalRoot $Record.installation_id) 'deploy/windows/installer/Uninstall-Harmoni.ps1'
@@ -74,6 +87,7 @@ function Register-HarmoniRemoval([string]$ProgramPath) {
         [IO.File]::Copy($source, $target, $true)
         @{ path = $relative; sha256 = $hash }
     }
+    $hashes += New-RemovalDesktopLink $root
     $record = @{
         installation_id = $id; install_location = $ProgramPath
         files = @($inventory.files); hashes = @($hashes)

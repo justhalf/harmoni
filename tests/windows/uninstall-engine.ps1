@@ -42,6 +42,19 @@ function Invoke-Fixture([string]$Answer) {
 try {
     foreach ($dir in $root,$program,$OperatorRoot) { [void][IO.Directory]::CreateDirectory($dir) }
     Write-JsonFile $marker $record
+    $entry = New-RemovalDesktopLink $root
+    $linkPath = Join-Path $root $entry.path
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($linkPath)
+    if ($entry.sha256 -cne (Get-FileHash -LiteralPath $linkPath).Hash -or
+        $link.TargetPath -ine $PowerShellPath -or $link.WorkingDirectory -ine $PSHOME -or
+        $link.Arguments -cne ('-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "{0}\deploy\windows\installer\Uninstall-Harmoni.ps1" -DesktopLaunch' -f $root)) {
+        throw 'Desktop handoff must start only the verified recovery wizard.'
+    }
+    # Exercise the actual desktop API when an interactive shell is available.
+    # Headless build agents have no Windows desktop.
+    if ([Harmoni.PipeOwner]::GetShellWindow() -ne [IntPtr]::Zero -and -not (Get-RemovalDesktopSid)) {
+        throw 'Could not identify the current desktop.'
+    }
     if ((Get-RemovalCommand $record) -cne ('"{0}\deploy\windows\launcher\Open-Harmoni.exe" -Uninstall' -f $program) -or
         (Get-RemovalCommand $record -Resume) -notlike "*Recovery\$id\deploy\windows\installer\Uninstall-Harmoni.ps1*") {
         throw 'Registration does not point to the correct removal path.'

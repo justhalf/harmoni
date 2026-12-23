@@ -26,7 +26,7 @@ try {
     $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
     if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         if (-not $DesktopLaunch) {
-            Open-RemovalOnDesktop $PSCommandPath
+            Open-RemovalOnDesktop $InstallRoot
             return
         }
         if ($Sid.Value -cne (Get-RemovalDesktopSid)) {

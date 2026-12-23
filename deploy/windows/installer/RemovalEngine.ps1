@@ -209,10 +209,10 @@ namespace Harmoni {
 
 function Get-RemovalDesktopSid {
     Initialize-RemovalPipeCheck
-    [uint32]$shellId = 0
+    [uint32]$desktopProcessId = 0
     $window = [Harmoni.PipeOwner]::GetShellWindow()
-    if ($window -ne [IntPtr]::Zero -and [Harmoni.PipeOwner]::GetWindowThreadProcessId($window,[ref]$shellId)) {
-        $shell = Get-CimInstance Win32_Process -Filter "ProcessId=$shellId"
+    if ($window -ne [IntPtr]::Zero -and [Harmoni.PipeOwner]::GetWindowThreadProcessId($window,[ref]$desktopProcessId)) {
+        $shell = Get-CimInstance Win32_Process -Filter "ProcessId=$desktopProcessId"
         if ($shell.SessionId -eq [Diagnostics.Process]::GetCurrentProcess().SessionId) {
             $owner = $shell | Invoke-CimMethod -MethodName GetOwnerSid
             if ($owner.ReturnValue -eq 0 -and $owner.Sid) { return $owner.Sid }
@@ -221,18 +221,14 @@ function Get-RemovalDesktopSid {
     throw 'Open Uninstall from the Windows desktop where you use Harmoni.'
 }
 
-function Open-RemovalOnDesktop([string]$Worker) {
+function Open-RemovalOnDesktop([string]$Root) {
     # Installed apps can start a machine-wide uninstall as the approving
     # administrator. Ask the desktop's Explorer to run just the verified UI.
-    # Shell.Application created in this process would inherit the wrong token.
+    # A COM shell created under that different account can hang indefinitely.
     try {
-        $windows = [Activator]::CreateInstance([Type]::GetTypeFromCLSID([Guid]'9BA05972-F6A8-11CF-A442-00A0C90A8F39'))
-        $location = $null
-        $root = $null
-        [int]$hwnd = 0
-        $desktop = $windows.FindWindowSW([ref]$location, [ref]$root, 8, [ref]$hwnd, 1)
-        $argsText = '-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "{0}" -DesktopLaunch' -f $Worker
-        $desktop.Document.Application.ShellExecute($PowerShellPath, $argsText, $PSHOME, 'open', 0)
+        $explorer = Join-Path ([Environment]::GetFolderPath('Windows')) 'explorer.exe'
+        $link = Join-Path $Root 'Uninstall.lnk'
+        Start-Process -FilePath $explorer -ArgumentList ('"{0}"' -f $link) -WorkingDirectory $PSHOME
     } catch {
         throw 'Windows could not open the removal wizard on your desktop. Open the verified Harmoni setup file normally and choose Uninstall.'
     }
