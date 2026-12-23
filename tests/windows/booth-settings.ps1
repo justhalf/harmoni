@@ -121,7 +121,12 @@ try {
         throw 'Access settings must stay separate from recordings, input and audience access.'
     }
     Save-BoothRecordingFolder $second
+    Save-BoothRecordingFolder $second
     $changed = Read-JsonFile $PrivateSettings
+    if (@($changed.previous_recordings_directories | Where-Object { $_ -eq $first }).Count -ne 1 -or
+        $changed.previous_recordings_directories -contains $second) {
+        throw 'Changing folders lost the earlier recordings or saved duplicate locations.'
+    }
     if ($changed.recordings_directory -ne $second -or (Get-BoothSetup).rows[3].action -ne 'recordings' -or
         $changed.admin_password -cne $access.admin_password -or $changed.soniox_key -cne $access.soniox_key -or
         $changed.soniox_verified_at -cne $access.soniox_verified_at -or $changed.audio_test.state -ne 'Listening') {

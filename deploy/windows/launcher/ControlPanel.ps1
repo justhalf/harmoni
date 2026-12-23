@@ -808,6 +808,10 @@ Add-MenuAction $maintenance 'Repair installation' {
     Start-PanelRepair
     $form.Close()
 } -StoppedOnly
+Add-MenuAction $maintenance 'Uninstall Harmoni' {
+    Start-Process -FilePath (Join-Path $PSScriptRoot 'Open-Harmoni.exe') -ArgumentList '-Uninstall' -WorkingDirectory $PSHOME -ErrorAction Stop
+    $form.Close()
+} -StoppedOnly
 [void]$maintenance.DropDownItems.Add([Windows.Forms.ToolStripSeparator]::new())
 Add-MenuAction $maintenance 'Test locally' { Invoke-Controller 'local_routes' } -Exclusive
 Add-MenuAction $maintenance 'Public links and tunnel settings' { Show-PublicSites }

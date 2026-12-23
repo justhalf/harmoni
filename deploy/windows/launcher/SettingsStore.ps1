@@ -86,8 +86,12 @@ function Save-BoothRecordingFolder([string]$Path) {
     Assert-RecordingDirectory $recordings
     $prefs = Read-JsonFile $PrivateSettings
     if (-not $prefs) { $prefs = [pscustomobject]@{} }
+    $previous = Get-RecordingDirectory $site $prefs
+    $past = @(@($prefs.previous_recordings_directories) + @($previous) |
+        Where-Object { $_ -and $_ -ine $recordings } | Select-Object -Unique)
     $prefs | Add-Member -NotePropertyMembers @{
         recordings_directory = $recordings
+        previous_recordings_directories = $past
         recording_checked_at = [DateTime]::UtcNow.ToString('o')
     } -Force
     Write-JsonFile $PrivateSettings $prefs

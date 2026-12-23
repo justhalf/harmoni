@@ -14,9 +14,20 @@ For this host update, [qualify with the archive off](booth-archive.md). Sign in 
 - **Repair**. With Harmoni stopped, choose **Maintenance → Repair installation**. The cached package restores program files and shortcuts. If the cache is unavailable, run the same version’s verified installer with `-InstallAction Repair`. After either route, open the Control Panel and choose **Test locally** before hosting.
 - **Backup**. Before a host upgrade, stop hosting and keep the working installer, ProgramData site profile, protected operator preferences, recordings and manifests, transcript database, service-day transitions, journal, archive settings and sync receipts. Restrict access to maintainers.
 - **Rollback**. Stop hosting and run the previous release’s verified installer. Restore its matching backup. On a different Windows profile, set up the protected credentials again. Check recordings, site routes and access revocations before reopening the booth.
-- **Removal**. Stop hosting, finish any recording export and close the Control Panel. Run the installer with `-InstallAction Uninstall` to remove Harmoni and its dedicated services while retaining operational data.
 
 Closing the Control Panel can leave a background controller running. Setup asks an idle controller to exit and waits for it to close before changing host files. If setup reports an older controller, finish any recording, save your work, sign out of Windows and sign back in. Retry setup before reopening the panel.
+
+## Removal outcomes and recovery
+
+Fresh installations include a separate uninstaller that stays available during removal, even if the original program folder is gone. See [Windows setup](windows-setup.md) for the recording and history choices. For maintainers, the installed `Open-Harmoni.exe -Uninstall` and the verified setup executable with `-InstallAction Uninstall` open the same wizard. Earlier builds without this registration use their own removal process.
+
+| Wizard result | What to do |
+| --- | --- |
+| **Unable to continue** | Resolve the blocker, then choose **Check again**. Use **Back** to change the destination before removal starts. |
+| **Uninstall incomplete** | Read **View details**, resolve the problem and choose **Retry**. To resume after closing the wizard, sign in to the same Windows account and choose **Installed apps → GPBB Harmoni → Uninstall**. Keep the saved files and drives available for verification. |
+| **Restart required** | Save your work. Choose **Restart now** and confirm, or **Restart later**. After Windows restarts, reopen removal through **Installed apps** and choose **Retry** to verify completion before reinstalling. |
+| **Uninstalled with leftovers** | An empty folder or another harmless item remains. Choose **Finish**, or close the program holding the folder and choose **Retry cleanup** while the wizard is open. An empty folder alone needs no restart. |
+| **Uninstalled successfully** | Check the reported recording locations and history file, then choose **Finish**. |
 
 ## Windows updates
 

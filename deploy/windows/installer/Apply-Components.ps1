@@ -176,7 +176,7 @@ function Get-HarmoniProgramChanges($Staged, [string]$ProgramPath, [string]$Work,
     }
     $index = Join-Path $Work 'harmoni-install.json'
     $record = @($owned.Keys) + @($current.Keys)
-    Write-JsonFile $index @{ install_location = $ProgramPath; files = @($record | Sort-Object -Unique) }
+    Write-JsonFile $index @{ install_location = $ProgramPath; installation_id = $inventory.installation_id; files = @($record | Sort-Object -Unique) }
     @{ path = 'harmoni-install.json'; source = $index }
 }
 

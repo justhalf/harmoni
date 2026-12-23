@@ -14,7 +14,7 @@ foreach ($action in 'Install','Repair','Uninstall','Enroll','Update') {
     if ($accepted -ne ($action -eq 'Update')) { throw "Invalid panel-only setup action policy for $action." }
 }
 $functions = @('Get-ExistingService', 'Assert-Stopped', 'Install-Service', 'Resolve-ProgramFolder',
-    'Save-ProgramInventory', 'Remove-RetiredArchiveFiles', 'Remove-ProgramFiles', 'Assert-ProgramAccess',
+    'Save-ProgramInventory', 'Remove-RetiredArchiveFiles', 'Assert-ProgramAccess',
     'Initialize-ProgramFolder', 'Assert-ProgramTree', 'Test-ProgramInstallation', 'Get-RepairArchivePath', 'Get-RepairFileHashes')
 foreach ($node in $ast.FindAll({
     param($item)
@@ -307,10 +307,10 @@ try {
     Save-ProgramInventory
     $unrelated = Join-Path $program 'tools/unrelated.txt'
     [IO.File]::WriteAllText($unrelated, 'keep')
-    Remove-ProgramFiles
-    if ([IO.File]::Exists($target) -or [IO.File]::Exists((Join-Path $program 'tools/WinSW.exe')) -or
-        [IO.File]::ReadAllText($unrelated) -ne 'keep' -or -not [IO.File]::Exists($wrapper)) {
-        throw 'Uninstall must remove only tracked program files in the active installation.'
+    $tracked = Read-JsonFile (Join-Path $program 'harmoni-install.json')
+    if ($tracked.installation_id -cnotmatch '^[a-f0-9]{32}$' -or 'tools/WinSW.exe' -notin $tracked.files -or
+        'server/new.py' -notin $tracked.files -or 'tools/unrelated.txt' -in $tracked.files) {
+        throw 'The removal inventory must cover only installed program files.'
     }
 } finally {
     if ((Test-Path -LiteralPath $root) -and (Resolve-Path -LiteralPath $root).Path -eq [IO.Path]::GetFullPath($root)) {

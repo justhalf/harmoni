@@ -64,6 +64,10 @@ try {
     Check-Exit 'Windows controller upgrade checks failed.'
     & powershell.exe -NoProfile -NonInteractive -File (Join-Path $repository 'tests/windows/controller-lifetime.ps1')
     Check-Exit 'Windows controller lifetime checks failed.'
+    foreach ($test in 'uninstall-engine','uninstall-cleanup','uninstall-view') {
+        & powershell.exe -NoProfile -NonInteractive -STA -File (Join-Path $repository "tests/windows/$test.ps1")
+        Check-Exit "Windows $test checks failed."
+    }
     & powershell.exe -NoProfile -NonInteractive -STA -File (Join-Path $repository 'tests/windows/updates.ps1')
     Check-Exit 'Windows update checks failed.'
     & powershell.exe -NoProfile -NonInteractive -File (Join-Path $repository 'tests/windows/web-package.ps1')
@@ -247,7 +251,8 @@ try {
         '/reference:System.Windows.Forms.dll', "/win32icon:$icon"
     )
     $panelLauncher = Join-Path $package 'deploy/windows/launcher/Open-Harmoni.exe'
-    & $compiler @guiCompilerArguments "/out:$panelLauncher" (Join-Path $PSScriptRoot 'ControlPanelLauncher.cs')
+    $removalLauncher = Join-Path $PSScriptRoot 'RemovalLauncher.cs'
+    & $compiler @guiCompilerArguments "/out:$panelLauncher" (Join-Path $PSScriptRoot 'ControlPanelLauncher.cs') $removalLauncher
     Check-Exit 'The Windows Control Panel launcher could not be compiled.'
 
     if ((Get-HarmoniHostHash -Repository $repository) -cne $hostHash) {
@@ -292,6 +297,7 @@ try {
         "/resource:$mark,HarmoniMark"
         (Join-Path $PSScriptRoot '../launcher/DisplayForm.cs')
         (Join-Path $PSScriptRoot 'SetupLauncher.cs')
+        $removalLauncher
     )
     & $compiler @guiCompilerArguments @setupCompilerArguments
     Check-Exit 'The Windows setup executable could not be compiled.'

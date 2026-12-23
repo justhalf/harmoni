@@ -293,7 +293,7 @@ function Start-HarmoniPartSetup($Plan, [string]$Folder, [switch]$PanelOnly) {
     $installer = Join-Path $InstallRoot 'deploy/windows/installer/Install-Harmoni.ps1'
     $arguments = '-NoProfile -STA -ExecutionPolicy RemoteSigned -File "{0}" -InstallAction Update -UpdateId {1} -UpdateHash {2} -PanelPid {3}' -f $installer, $id, $Plan.hash, $PID
     if ($PanelOnly) { $arguments += ' -PanelOnly' }
-    Start-Process -FilePath $PowerShellPath -ArgumentList $arguments -WorkingDirectory $InstallRoot -WindowStyle Hidden -ErrorAction Stop
+    Start-Process -FilePath $PowerShellPath -ArgumentList $arguments -WorkingDirectory $PSHOME -WindowStyle Hidden -ErrorAction Stop
 }
 
 function Invoke-UpdateAction {
