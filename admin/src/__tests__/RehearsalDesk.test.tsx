@@ -167,6 +167,25 @@ describe('Private rehearsal', () => {
         expect(mockFetch.mock.calls.some(([url]) => url === '/api/admin/session/toggle' || url === '/api/admin/audio-device')).toBe(false);
     });
 
+    it.each([
+        'The booth is finishing.',
+        'The booth is changing state. Try again shortly.',
+        undefined,
+    ])('preserves the booth reason on a 1008 close and handles a bare rejection (%s)', async detail => {
+        await login();
+        const { start } = await enterRehearsal();
+        fireEvent.click(start);
+        await waitFor(() => expect(TestSocket.connections).toHaveLength(3));
+        const rejected = TestSocket.connections[2];
+        act(() => {
+            rejected.open();
+            if (detail) rejected.deliver({ type: 'error', detail });
+            rejected.finish(1008);
+        });
+        expect(screen.getByRole('alert')).toHaveTextContent(detail ?? 'Rehearsal access expired.');
+        expect(screen.getByRole('button', { name: 'Start rehearsal' })).toBeEnabled();
+    });
+
     it('allows a deliberate retry after a server error and closes an active rehearsal on exit', async () => {
         await login();
         const { start } = await enterRehearsal();

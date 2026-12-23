@@ -224,12 +224,14 @@ export default function LiveTranscription({
                 clearPartial();
                 if (isRehearsal) {
                     callbacks.current.onClose?.();
+                    // A booth shutdown or state change can send its reason before closing with 1008.
+                    if (receivedEnd) return;
                     if (event.code === 1008) {
                         setError('Rehearsal access expired. Start again to refresh your admin access.');
                     } else if (stopBeforeOpen.current) {
                         setConnection('connected');
                         setCaptionState('ended');
-                    } else if (!receivedEnd) {
+                    } else {
                         setError('Rehearsal interrupted. Check the selected source and start again.');
                     }
                     return;
