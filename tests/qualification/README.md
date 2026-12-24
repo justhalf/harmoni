@@ -25,6 +25,14 @@ python tests/qualification/booth.py check ../booth-evidence/09A.tsv --revision $
 
 Exit 0 means all 20 cases have recorded passes. Exit 1 means outstanding results. Exit 2 means an invalid worksheet, build mismatch or file error. Review the evidence and the separate PR #3 checks before sign-off. For the A–H checklist, A means automated evidence, H means human observation and A+H requires both. Check real port contention (A05), shortcut activation (B04) and cancellation of the actual skip dialog (G12) on the installed candidate as well as in fixtures. Repeat T01–T12 separately during 09B before enabling the archive.
 
+## Current test mappings
+
+[checks.tsv](checks.tsv) maps each application JUnit identity to related A–H scenarios in [cases.tsv](cases.tsv). [booth-checks.tsv](booth-checks.tsv) adds the relevant R and T cases from [booth-cases.tsv](booth-cases.tsv) for the subset supporting 09A. Keep those IDs separate because the service-day report accepts only A–H. For example, H08 concerns the local shutdown decision, while T03 exercises the D1 outage during that decision. A related check can cover just one part of a scenario. It cannot supply an installed result or human observation.
+
+To verify a change, collect pytest JUnit XML from the repository root with `python -m pytest server/tests --junitxml=server.xml`. In each app run `npm test -- --reporter=junit --outputFile=results.xml`. Keep these local results out of commits. Compare each suite and exact `classname / name` pair with the map in both directions. Preserve parameter values, punctuation and spaces. Reject duplicates, obsolete entries and unknown scenario IDs. At this revision the application suites comprise 196 server, 64 Admin, 33 Viewer and 37 Verifier checks.
+
+The five tests in `test_booth.py` check the worksheet itself separately. They verify pending status and overwrite protection, distinct human evidence, build identity, complete unique rows and nonempty evidence files. Run them with `python -m unittest discover -s tests/qualification -p test_booth.py`. Use the matching RC16 checkout for historical reporting.
+
 # RC16 booth qualification
 
 For a current build, follow the [Control Panel and Admin checks](../../docs/service-desk-qualification.md) and use [cases.tsv](cases.tsv) for a fresh rehearsal. The worksheet includes the current manual startup and tab handover steps. The collector, probe and historical findings below are pinned to RC16. To reproduce that run, use the matching checkout and its original worksheet.

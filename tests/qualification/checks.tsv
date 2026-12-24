@@ -11,31 +11,38 @@ admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > names the public source
 admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > keeps a missing KU1 visible while KU2 is recording and identifies silence independently	D09 G10
 admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > puts the Singapore service date before the service field and retains the active day past midnight	G13
 admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > closes More after focus moves to another control	C01
-admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > includes waiting listeners in the displayed total once, and supports older hosts	C04
 admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > suggests KU2 after a repeat KU1 but respects an explicitly closed day	G03
 admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > only suggests KU2 on the same day and keeps a manual selection across status polls	G03 G13
 admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > keeps audience controls in Live service and verifier tools separate	C01
 admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > accentuates the running live workspace after the host confirms the session	D01
 admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > prevents a departed owner from persisting a late refresh result	D11 F08
 admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > waits for fresh status before displaying a promoted dashboard	C01 D11
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > ends only the confirmed service in the current run	D12 G02
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > includes waiting listeners in the displayed total once	C04 C05
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > keeps controls unavailable without a valid service status (200, { run_id: 'run', sequence: 1, …(1) })	D12 F11
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > keeps controls unavailable without a valid service status (200, { status: 'online' })	D12 F11
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > keeps controls unavailable without a valid service status (404, {})	D12 F11
 admin	src/__tests__/AdminTab.test.ts / Admin reload reservation > does not reserve a place for malformed, stale or future markers	C01 D11
 admin	src/__tests__/AdminTab.test.ts / Admin reload reservation > ignores unavailable storage and allows ordinary browser ordering	C01 D11
 admin	src/__tests__/AdminTab.test.ts / Admin reload reservation > uses only the remaining time and expires without an owner heartbeat	C01 D11
-admin	src/__tests__/AudioVisualizer.test.tsx / Admin audio meter status > shows reconnecting until the socket returns and accepts silent audio as a valid feed	F01
+admin	src/__tests__/AudioVisualizer.test.tsx / Admin audio meter status > shows reconnecting until the socket returns and accepts silent audio as a valid feed	C07 D09
 admin	src/__tests__/AudioVisualizer.test.tsx / Admin audio meter status > asks for sign-in when the refresh token is rejected and stops reconnecting	F08
 admin	src/__tests__/AudioVisualizer.test.tsx / Admin audio meter status > uses the PCM wire rate and discards queued monitor audio when the feed catches up	C07
 admin	src/__tests__/AudioVisualizer.test.tsx / Admin audio meter status > uses a refreshed access token and asks for sign-in if it is also rejected	F08
 admin	src/__tests__/LiveTranscription.test.tsx / SRT generation > formats full timestamps and exports either language	H02
 admin	src/__tests__/LiveTranscription.test.tsx / SRT generation > uses fallback times only for cues without timestamps	H02
-admin	src/__tests__/LiveTranscription.test.tsx / SRT generation > skips paragraph breaks, archive labels and empty captions	H02
 admin	src/__tests__/LiveTranscription.test.tsx / SRT generation > selects one service timeline while retaining support for legacy saved captions	H02
 admin	src/__tests__/LiveTranscription.test.tsx / live caption batches > shows final Indonesian immediately and pairs its timing with later English packets	D01
 admin	src/__tests__/LiveTranscription.test.tsx / live caption batches > keeps repeated source text in distinct ended utterances and updates drafts separately	D01
+admin	src/__tests__/LiveTranscription.test.tsx / SRT generation > skips captions without text in the selected language	H02
 admin	src/__tests__/RehearsalDesk.test.tsx / Private rehearsal > uses refreshed admin access and keeps rehearsal captions out of the live preview and archive	C08
 admin	src/__tests__/RehearsalDesk.test.tsx / Private rehearsal > allows a deliberate retry after a server error and closes an active rehearsal on exit	C08
 admin	src/__tests__/RehearsalDesk.test.tsx / Private rehearsal > meters the selected input before Start and drops old readings when the source changes	C08
 admin	src/__tests__/RehearsalDesk.test.tsx / Private rehearsal > restores the private screen after reload with only its input preview connected	C08
 admin	src/__tests__/RehearsalDesk.test.tsx / Private rehearsal > refuses to start a private run when production is already active	C08
+admin	src/__tests__/RehearsalDesk.test.tsx / Private rehearsal > preserves the booth reason on a 1008 close and handles a bare rejection (The booth is changing state. Try again shortly.)	C08
+admin	src/__tests__/RehearsalDesk.test.tsx / Private rehearsal > preserves the booth reason on a 1008 close and handles a bare rejection (The booth is finishing.)	C08
+admin	src/__tests__/RehearsalDesk.test.tsx / Private rehearsal > preserves the booth reason on a 1008 close and handles a bare rejection (undefined)	C08
 admin	src/__tests__/TranscriptScroll.test.tsx / caption preview scroll > shows a pressed, centered size without checkmarks and closes Options from the keyboard	D04
 admin	src/__tests__/TranscriptScroll.test.tsx / caption preview scroll > picks up rehearsal text size changes when the live preview returns	D04
 admin	src/__tests__/TranscriptScroll.test.tsx / caption preview scroll > continues following when a resize moves the bottom edge upwards	D07
@@ -141,7 +148,12 @@ server	tests.test_archive_d1 / test_untrusted_http_failure[200-body5-pending]	H0
 server	tests.test_archive_d1 / test_rotation_invalidates_stale_session_and_proof	H04
 server	tests.test_archive_d1 / test_live_owner_exclusion_and_single_release_for_two_days	H08
 server	tests.test_archive_d1 / test_oversized_projection_and_cancel_during_upload	H04 H08
-server	tests.test_archive_d1 / test_offline_provisioning_emits_bound_verifier_once	A02
+server	tests.test_archive_d1 / test_offline_provisioning_emits_bound_verifier_once	H04
+server	tests.test_archive_d1 / test_complete_day_can_follow_a_skipped_handoff	H04 H08
+server	tests.test_archive_d1 / test_live_release_confirms_only_complete_days[added]	H04 H08
+server	tests.test_archive_d1 / test_live_release_confirms_only_complete_days[held]	H04 H08
+server	tests.test_archive_d1 / test_live_release_confirms_only_complete_days[omitted]	H04 H08
+server	tests.test_archive_d1 / test_live_release_confirms_only_complete_days[revised]	H04 H08
 server	tests.test_archive_journal / test_off_prepared_no_backfill_or_retarget	H04
 server	tests.test_archive_journal / test_pending_bytes_replay_then_followup_and_no_secrets	H04
 server	tests.test_archive_journal / test_partial_day_receipt_and_offline_reopen	H04
@@ -151,10 +163,10 @@ server	tests.test_archive_journal / test_flags_verifier_revocation_and_interrupt
 server	tests.test_archive_journal / test_digest_tampering_rejected	H04
 server	tests.test_archive_journal / test_late_revocation_invalidates_handoff[False]	C12 H04
 server	tests.test_archive_journal / test_late_revocation_invalidates_handoff[True]	C12 H04
-server	tests.test_archive_journal / test_older_short_phrase_is_held_without_blocking_later_service	C06 H04
 server	tests.test_archive_journal / test_settings_recheck_and_retry_after_survive_restart	A04 H04
 server	tests.test_archive_journal / test_damaged_confirmation_cannot_show_success_or_supply_a_parent	H04
 server	tests.test_archive_journal / test_upgrade_preserves_old_data_without_replaying_it	A06 H04
+server	tests.test_archive_journal / test_single_character_code_works_for_archived_and_live_services	C03 C06 H04
 server	tests.test_archive_sync / test_stopped_partial_and_persistent_confirmation	H04
 server	tests.test_archive_sync / test_lost_day_reply_reconciles_without_writes	H04
 server	tests.test_archive_sync / test_stale_target_yield_and_single_writer	H08
@@ -164,24 +176,28 @@ server	tests.test_archive_sync / test_live_handoff	H04 H08
 server	tests.test_archive_sync / test_only_anonymous_viewer_can_check_readiness	E14 H04
 server	tests.test_archive_sync / test_d1_down_during_shutdown_recovers_without_worker	H04 H08
 server	tests.test_archive_sync / test_recover_interruption_after_a_confirmed_day	H04 H08
-server	tests.test_audience_passphrase / test_new_booth_uses_one_private_default_across_concurrent_starts	C06
+server	tests.test_archive_sync / test_stopped_sync_leaves_only_incomplete_date_pending	H04 H08
 server	tests.test_audience_passphrase / test_rotation_and_revocation_are_atomic_across_booth_restarts	C06
 server	tests.test_audience_passphrase / test_windows_settings_helper_and_dashboard_share_a_single_value	C06
-server	tests.test_audience_passphrase / test_restored_unreadable_passphrase_requires_explicit_replacement	C06
 server	tests.test_audience_passphrase / test_real_app_keeps_the_dashboard_change_after_a_process_restart	C06
+server	tests.test_audience_passphrase / test_entry_code_rejects_empty_or_oversized_input[   ]	C06
+server	tests.test_audience_passphrase / test_entry_code_rejects_empty_or_oversized_input[]	C06
+server	tests.test_audience_passphrase / test_entry_code_rejects_empty_or_oversized_input[xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx]	C06
+server	tests.test_audience_passphrase / test_malformed_code_is_never_silently_replaced	C06
+server	tests.test_audience_passphrase / test_new_booth_uses_one_default_across_concurrent_starts	A02 C06
 server	tests.test_audio_rehearsal / test_wav_samples_are_sent_as_signed_16_bit_pcm[1-\x00\x80\xff]	C08
 server	tests.test_audio_rehearsal / test_wav_samples_are_sent_as_signed_16_bit_pcm[3-\xaa\x00\x80\xbb\x00\x00\xcc\x00\x7f]	C08
 server	tests.test_audio_rehearsal / test_meter_resampling_keeps_one_clock_across_stereo_packets	C07
 server	tests.test_audio_rehearsal / test_mp3_sample_opens_and_rewinds	C08
 server	tests.test_audio_rehearsal / test_exports_keep_same_named_recordings_and_pcm_formats_separate	H10
-server	tests.test_caption_history / test_admin_replay_includes_service_opening_and_excludes_drafts	F01
+server	tests.test_caption_history / test_admin_replay_includes_service_opening_and_excludes_drafts	D05 F01
 server	tests.test_caption_history / test_admin_replay_resets_for_the_next_service	F01 G06
 server	tests.test_caption_history / test_new_live_packet_waits_until_snapshot_is_sent	F01
 server	tests.test_listener_presence / test_waiting_requires_access_and_expires_without_affecting_attendance	C05
 server	tests.test_listener_presence / test_waiting_to_live_counts_each_reader_once_across_tabs	C05
 server	tests.test_live_runtime / test_timeline_excludes_audio_that_never_reached_provider	F04
 server	tests.test_live_runtime / test_delayed_translation_uses_its_original_passage_id	G02
-server	tests.test_live_runtime / test_translations_with_early_endpoints_stay_paired_through_final_flush	G02
+server	tests.test_live_runtime / test_translations_with_early_endpoints_stay_paired_through_final_flush	G02 H01
 server	tests.test_live_runtime / test_final_archive_failure_does_not_block_local_stop[None]	H08
 server	tests.test_live_runtime / test_final_archive_failure_does_not_block_local_stop[failure1]	H08
 server	tests.test_live_runtime / test_final_archive_failure_does_not_block_local_stop[failure2]	H08
@@ -204,15 +220,16 @@ server	tests.test_main.TestGetToken / test_get_token_invalid_session	C01
 server	tests.test_main.TestUpdateToken / test_update_token	C06
 server	tests.test_main.TestUpdateToken / test_update_token_kicks_clients	C06
 server	tests.test_main.TestUpdateToken / test_update_token_requires_auth	C06
-server	tests.test_main.TestVerifyAdmin / test_missing_bearer_prefix	C06
+server	tests.test_main.TestVerifyAdmin / test_missing_bearer_prefix	C01 F08
 server	tests.test_main.TestVerifyAdmin / test_empty_authorization_header	C01
-server	tests.test_main.TestSessionToggle / test_toggle_on_starts_task	D12
-server	tests.test_main.TestSessionToggle / test_toggle_off_stops_task	D12
-server	tests.test_main.TestSessionToggle / test_toggle_no_change	D12
 server	tests.test_main.TestUpdateAudioDevice / test_update_audio_device_stops_and_starts_ingest_task	F03
 server	tests.test_main.TestUpdateAudioDevice / test_update_audio_device_restarts_soniox_task_if_active	F03
 server	tests.test_main.TestUpdateAudioDevice / test_unavailable_sample_leaves_current_service_connected	D10
-server	tests.test_models.TestActiveSession / test_no_shipped_audience_passphrase	C01
+server	tests.test_main / test_dotenv_cannot_enable_live_archive	H04
+server	tests.test_main.TestSessionToggle / test_missing_service_cannot_control_capture[command0]	D12
+server	tests.test_main.TestSessionToggle / test_missing_service_cannot_control_capture[command1]	D12
+server	tests.test_main.TestSessionToggle / test_session_is_bound_to_a_confirmed_service	D01 D12 G02
+server	tests.test_models.TestActiveSession / test_no_shipped_audience_passphrase	A02 C03
 server	tests.test_models.TestActiveSession / test_default_soniox_state	D09
 server	tests.test_models.TestActiveSession / test_default_audio_config	C07
 server	tests.test_models.TestConnectionManager / test_connect_client	F01
@@ -230,13 +247,13 @@ server	tests.test_models.TestConnectionManager / test_broadcast_audio_sends_byte
 server	tests.test_models.TestConnectionManager / test_broadcast_audio_cleans_dead_viz	C07
 server	tests.test_passage_clips / test_real_sermon_capture_replays_exact_stereo_frames_between_words	E04
 server	tests.test_passage_clips / test_keep_pauses_and_unbalanced_stereo_at_source_level	E04
-server	tests.test_passage_clips / test_same_segment_clip_keeps_raw_audio_omitted_by_provider	E04
+server	tests.test_passage_clips / test_same_segment_clip_keeps_raw_audio_omitted_by_provider	E04 F04
 server	tests.test_passage_clips / test_mixed_format_clip_preserves_pitch_duration_and_active_channels	E04
 server	tests.test_passage_clips / test_clip_reports_loss_and_respects_recorded_frames_and_context	E13
 server	tests.test_passage_clips / test_playable_sections_remain_available_when_a_segment_is_missing	E13
-server	tests.test_passage_clips / test_private_rehearsal_mp3_decoding_and_lossless_clip_share_native_timing	E04
-server	tests.test_passage_clips / test_long_stereo_clip_has_bounded_response_size	E04
-server	tests.test_private_rehearsal / test_public_passphrase_cannot_open_rehearsal	C08
+server	tests.test_passage_clips / test_private_rehearsal_mp3_decoding_and_lossless_clip_share_native_timing	C08 E04
+server	tests.test_passage_clips / test_long_stereo_clip_has_bounded_response_size	E04 E13
+server	tests.test_private_rehearsal / test_public_passphrase_cannot_open_rehearsal	C08 E14
 server	tests.test_private_rehearsal / test_rehearsal_runs_from_first_audio_frame_without_publishing_to_listeners	C08
 server	tests.test_private_rehearsal / test_an_active_rehearsal_yields_when_a_live_service_starts	C08
 server	tests.test_private_rehearsal / test_rehearsal_stop_returns_its_final_caption_and_a_second_admin_cannot_join	C08
@@ -244,8 +261,9 @@ server	tests.test_private_rehearsal / test_rehearsal_reports_an_unavailable_samp
 server	tests.test_private_rehearsal / test_rehearsal_waits_for_live_provider_to_connect	C08
 server	tests.test_private_rehearsal / test_live_production_refuses_new_rehearsal	C08
 server	tests.test_private_rehearsal / test_mixer_meter_reports_current_levels_without_starting_a_rehearsal	C07
-server	tests.test_private_rehearsal / test_recording_meter_is_private_and_does_not_advance_the_rehearsal_file	C07
-server	tests.test_private_rehearsal / test_mixer_meter_rejects_reader_access_and_stops_when_production_is_live	C07
+server	tests.test_private_rehearsal / test_recording_meter_is_private_and_does_not_advance_the_rehearsal_file	C08
+server	tests.test_private_rehearsal / test_mixer_meter_rejects_reader_access_and_stops_when_production_is_live	C07 C08
+server	tests.test_private_rehearsal / test_private_mixer_translation_uses_only_the_rehearsal_queue	C08
 server	tests.test_recording_outcomes.RecordingOutcomes / test_cancel_before_ku1_preserves_preparation_and_blocks_a_late_start	B03 D12
 server	tests.test_recording_outcomes.RecordingOutcomes / test_cancel_before_ku1_rechecks_live_and_ended_service	B03 D12
 server	tests.test_recording_outcomes.RecordingOutcomes / test_missing_segment_prevents_safe_even_with_another_good_export	F07 H07
@@ -262,7 +280,7 @@ server	tests.test_service_store_api / test_late_ku1_keeps_the_current_booth_wait
 server	tests.test_service_store_api / test_standby_restart_keeps_ku1_and_cutoff_advances_current_run	G13
 server	tests.test_service_store_api / test_invitation_acceptance_and_device_revocation_are_separate	C12
 server	tests.test_service_store_api / test_corrections_compare_revision_and_preserve_original_through_machine_tail	E11
-server	tests.test_service_store_api / test_four_flag_buckets_are_private_and_publication_and_disposition_are_atomic	E09
+server	tests.test_service_store_api / test_four_flag_buckets_are_private_and_publication_and_disposition_are_atomic	E06 E09 E10
 server	tests.test_service_store_api / test_skipping_ku2_races_start_and_cutoff_waits_for_end	G12 D12
 server	tests.test_service_store_api / test_routes_use_scoped_secure_cookie_and_refuse_cross_origin_flags	E14
 server	tests.test_soniox_auth / test_region_uses_paired_soniox_endpoints[None-jp.soniox.com]	A02
@@ -277,7 +295,23 @@ server	tests.test_soniox_auth / test_finish_publishes_last_captions_without_reco
 server	tests.test_soniox_auth / test_idle_soniox_sends_keepalive_json_resumes_audio_then_finishes	D13
 server	tests.test_soniox_auth / test_prolonged_backlog_only_sends_fresh_audio_and_marks_exact_passage	F04
 server	tests.test_soniox_auth / test_stalled_provider_send_reconnects_and_accepts_new_audio	F02
-server	tests.test_verifier_invitations / test_reopen_and_rotate_without_storing_the_code	C11
+server	tests.test_uninstall_export / test_changed_copy_plan_cannot_widen_deletion	A07
+server	tests.test_uninstall_export / test_empty_booth_and_unreadable_database	A07
+server	tests.test_uninstall_export / test_interrupted_copy_resumes	A07
+server	tests.test_uninstall_export / test_read_only_review_and_kept_history	A07
+server	tests.test_uninstall_export / test_retry_after_operator_cleanup	A07
+server	tests.test_uninstall_export / test_same_history_without_our_receipt_is_a_collision	A07
+server	tests.test_uninstall_export / test_unbound_receipt_rechecks_source_folders_and_files[False]	A07
+server	tests.test_uninstall_export / test_unbound_receipt_rechecks_source_folders_and_files[True]	A07
+server	tests.test_uninstall_export / test_unfinished_and_playable_files_move_then_resume	A07
+server	tests.test_uninstall_export / test_unsafe_destination[ancestor]	A07
+server	tests.test_uninstall_export / test_unsafe_destination[collision]	A07
+server	tests.test_uninstall_export / test_unsafe_destination[history]	A07
+server	tests.test_uninstall_export / test_unsafe_destination[inside]	A07
+server	tests.test_uninstall_export / test_unsafe_destination[link]	A07
+server	tests.test_uninstall_export / test_unsafe_destination[program]	A07
+server	tests.test_uninstall_export / test_wal_committed_edits_and_changed_snapshot	A07
+server	tests.test_verifier_invitations / test_reopen_and_rotate_without_storing_the_code	C10 C11
 server	tests.test_verifier_invitations / test_concurrent_issue_and_first_access_retry_after_acceptance	C11
 server	tests.test_verifier_invitations / test_replace_is_atomic_and_retries_reuse_the_successor	C11
 server	tests.test_verifier_invitations / test_explicit_key_revocation_invalidates_only_that_keys_pending_codes	C11
@@ -288,11 +322,10 @@ server	tests.test_verifier_invitations / test_end_closes_first_access_and_preser
 server	tests.test_verifier_invitations / test_two_devices_and_a_withdrawal_cannot_spend_the_same_code	C11
 server	tests.test_verifier_invitations / test_expiry_prunes_nonce_without_affecting_other_services	C11
 server	tests.test_verifier_roster / test_roster_distinguishes_creation_and_reuse	C12
-server	tests.test_verifier_roster / test_roster_upgrade_keeps_legacy_names_and_attribution	C12
 server	tests.test_verifier_roster / test_withdrawn_row_can_be_dismissed_and_deleted	C12
 server	tests.test_verifier_roster / test_dismissal_is_service_scoped_and_archive_preserves_used_identity	C12
 server	tests.test_verifier_roster / test_private_reveal_requires_admin_and_the_right_service	C12
-server	tests.test_verifier_roster / test_invite_once_before_first_service_and_manage_all_devices	C12
+server	tests.test_verifier_roster / test_invite_once_before_first_service_and_manage_all_devices	C09 C12
 server	tests.test_verifier_roster / test_device_sign_ins_persist_until_logout_or_revocation	C12
-server	tests.test_verifier_roster / test_legacy_invites_cannot_cross_scope_and_new_grants_cover_existing_services	G09
-server	tests.test_verifier_roster / test_scope_upgrade_preserves_earlier_assignment_and_its_device	G09
+server	tests.test_verifier_roster / test_legacy_invites_cannot_cross_scope_and_new_grants_cover_existing_services	G08 G09
+server	tests.test_verifier_roster / test_roster_reopen_preserves_normalized_names_and_attribution	C12

@@ -1,9 +1,10 @@
 """Data models and connection management for the Harmoni live translation server.
 
 Key design decisions:
-- ActiveSession is a singleton holding all mutable server state (audio config,
-  Soniox status, admin session tokens). It is NOT persisted; a server restart
-  resets all state.
+- ActiveSession holds process-local capture and Soniox state. The server
+  creates a new instance on startup. ServiceStore keeps service transitions,
+  passages, revisions, attendance and access records in the booth SQLite
+  database across restarts.
 - ConnectionManager tracks waiting readers, caption sockets, admin dashboards,
   and admin audio visualizers separately.
 """
@@ -46,10 +47,11 @@ class CaptionStatus(BaseModel):
 
 
 class ActiveSession(BaseModel):
-    """Mutable singleton holding all server-side session state.
-    
-    This model is NOT persisted. A server restart resets all fields to defaults.
-    The admin_token is the audience passphrase for issuing reader cookies.
+    """In-memory state for the running booth.
+
+    The server rebuilds this model on startup. It initializes admin_token
+    from the audience passphrase stored in SQLite, seeding it on first use.
+    That passphrase is used to issue reader cookies.
     """
     admin_token: str = ""
     
