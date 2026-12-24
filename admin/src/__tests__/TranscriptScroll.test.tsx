@@ -96,7 +96,7 @@ describe('caption preview scroll', () => {
         resize(360);
         rerender(snapshot(14));
         expect(pane.scrollTop).toBe(pane.scrollHeight - pane.clientHeight);
-        expect(screen.queryByText('Jump to live', { selector: 'button' })).toBeNull();
+        expect(screen.queryByRole('button', { name: 'Jump to live' })).toBeNull();
     });
 
     it.each([60, 2, 1, 0.5])('preserves a 60 px scroll in %s px steps through new captions and corrections', step => {
@@ -120,7 +120,7 @@ describe('caption preview scroll', () => {
         corrected[0] = { ...corrected[0], en: 'Long correction before the reading location.', revision: 2 };
         rerender(snapshot(corrected));
         expect(pane.scrollTop).toBe(edge - 61 + 60);
-        fireEvent.click(screen.getByText('Jump to live', { selector: 'button' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Jump to live' }));
         expect(pane.scrollTop).toBe(pane.scrollHeight - pane.clientHeight);
     });
 
@@ -136,7 +136,7 @@ describe('caption preview scroll', () => {
         pane.scrollTop = 320;
         rerender(snapshot(captions(14)));
         expect(pane.scrollTop).toBe(320);
-        const earlier = within(pane).getByText('Line 5.', { selector: 'button' });
+        const earlier = within(pane).getByRole('button', { name: 'Line 5.' });
         const before = earlier.closest('[data-caption-row]')!.getBoundingClientRect().top;
 
         const corrected = captions(15);
@@ -145,10 +145,10 @@ describe('caption preview scroll', () => {
         expect(pane.scrollTop).toBe(380);
         expect(earlier.closest('[data-caption-row]')!.getBoundingClientRect().top).toBe(before);
 
-        fireEvent.click(screen.getByText('Jump to live', { selector: 'button' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Jump to live' }));
         expect(pane.scrollTop).toBe(pane.scrollHeight - pane.clientHeight);
         expect(pane).toHaveFocus();
-        expect(screen.queryByText('Jump to live', { selector: 'button' })).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Jump to live' })).not.toBeInTheDocument();
 
         rerender(snapshot(captions(3), 'KU2'));
         expect(pane.scrollTop).toBe(80);
@@ -160,7 +160,7 @@ describe('caption preview scroll', () => {
         const pane = screen.getByRole('region', { name: 'Bilingual transcript' });
         geometry(pane);
         rerender(snapshot(captions(13)));
-        const last = within(pane).getByText('Line 13.', { selector: 'button' });
+        const last = within(pane).getByRole('button', { name: 'Line 13.' });
 
         fireEvent.click(last);
 

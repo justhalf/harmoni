@@ -80,6 +80,12 @@ function stream(frame: object) {
     act(() => socket.onmessage?.({ data: JSON.stringify(frame) }));
 }
 
+function expectStatus(label: string) {
+    const status = screen.getByRole('status');
+    expect(status).toBeVisible();
+    expect(status.textContent).toBe(label);
+}
+
 function mockSpeech() {
     class Utterance {
         onend: (() => void) | null = null;
@@ -155,6 +161,7 @@ describe('service-aware Viewer', () => {
         const paths = requests.mock.calls.map(([url]) => String(url));
         expect(paths.filter(path => path !== '/api/viewer/resolve')).toEqual([`/api/viewer/services/${service.service_id}/snapshot`]);
         expect(ReaderSocket.connections).toHaveLength(0);
+        expectStatus('Service ended');
         expect(screen.getByRole('button', { name: passage.en })).toBeVisible();
         expect(screen.getByRole('switch', { name: 'Listen' })).toBeDisabled();
         fireEvent.click(screen.getByRole('button', { name: 'User' }));
@@ -240,7 +247,7 @@ describe('service-aware Viewer', () => {
         });
         render(<Viewer />);
         await act(async () => { await vi.advanceTimersByTimeAsync(0); });
-        expect(screen.getByText('On standby')).toBeVisible();
+        expectStatus('On standby');
         expect(screen.getByRole('switch', { name: 'Listen' })).toBeDisabled();
         expect(ReaderSocket.connections).toHaveLength(0);
         visibility.mockReturnValue('hidden');
@@ -315,7 +322,7 @@ describe('service-aware Viewer', () => {
         vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Offline'));
         const tab = render(<Viewer />);
         expect(await screen.findByRole('button', { name: passage.en })).toBeVisible();
-        expect(screen.getByText('Reconnecting')).toBeVisible();
+        expectStatus('Reconnecting');
         expect(screen.getByText(/Last received/)).toBeVisible();
         tab.unmount();
         for (const invalid of [
@@ -377,7 +384,10 @@ describe('service-aware Viewer', () => {
             version: 2, service_id: service.service_id, after: 5,
         })));
         expect(requests.mock.calls.map(([url]) => url)).toEqual(['/api/viewer/resolve']);
+        stream({ type: 'interim', status: 'starting' });
+        expectStatus('Starting');
         stream({ type: 'interim', status: 'live', en: 'A provisional line' });
+        expectStatus('Live');
         stream({ type: 'interim', status: 'live', en: 'A revised line' });
         expect(screen.queryByText('A provisional line')).toBeNull();
         expect(screen.getByText('A revised line')).toBeVisible();
@@ -524,11 +534,13 @@ describe('service-aware Viewer', () => {
         const trigger = within(transcript).getByRole('button', { name: last.en });
         fireEvent.click(trigger);
 
+        expect(trigger).toHaveAttribute('aria-expanded', 'true');
         const sheet = screen.getByRole('dialog', { name: 'Selected passage' });
         expect(within(sheet).getByText(last.id)).toBeVisible();
         expect(transcript).not.toContainElement(sheet);
         expect(dock).not.toContainElement(sheet);
         fireEvent.click(within(sheet).getByRole('button', { name: 'Close selected passage' }));
+        expect(trigger).toHaveAttribute('aria-expanded', 'false');
         expect(trigger).toHaveFocus();
     });
 
