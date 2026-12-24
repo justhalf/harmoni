@@ -1,5 +1,6 @@
 # Exercise controller decisions without opening WinForms, starting a service or acquiring a device.
 $ErrorActionPreference = 'Stop'
+& (Join-Path $PSScriptRoot 'booth-archive.ps1')
 $launcher = Join-Path $PSScriptRoot '../../deploy/windows/launcher'
 $tested = @('Start-PublicConnector', 'Check-ExitedRuntime', 'Get-ControllerStatus', 'New-SupportReport', 'Confirm-Stop', 'Check-Routes', 'Save-LocalCheck', 'Write-HealthLog', 'Get-Palette', 'Test-IdleController')
 $tested += 'Write-ControllerStep', 'Stop-OwnedService', 'Stop-HarmoniService', 'Assert-ShutdownRecordings', 'Test-CommandReceipt'

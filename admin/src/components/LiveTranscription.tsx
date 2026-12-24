@@ -10,16 +10,9 @@ export type RehearsalSource = { type: 'mixer' } | { type: 'file'; sample_id: str
 
 export interface BroadcastEvent {
     type?: string;
-    soniox_activated?: boolean;
-    soniox_connected?: boolean;
     caption_state?: CaptionState;
     session_started_at?: number | null;
     tokens?: CaptionToken[];
-    active_clients?: number;
-    waiting_clients?: number;
-    active_admins?: number;
-    audio_device_index?: number | string | null;
-    audio_device_channels?: number;
     detail?: string;
     level?: number;
     signal?: 'moving' | 'quiet';
@@ -196,7 +189,7 @@ export default function LiveTranscription({
                 if (payload.type === 'status') {
                     setConnection('connected');
                     authRetried = false;
-                    const state = payload.caption_state ?? (payload.soniox_activated ? (payload.soniox_connected ? 'live' : 'starting') : 'standby');
+                    const state = payload.caption_state ?? 'standby';
                     setCaptionState(state);
                     if (isRehearsal && state === 'ended') receivedEnd = true;
                     if (typeof payload.session_started_at === 'number' && payload.session_started_at !== currentStart.current) {
@@ -231,12 +224,14 @@ export default function LiveTranscription({
                 clearPartial();
                 if (isRehearsal) {
                     callbacks.current.onClose?.();
+                    // A booth shutdown or state change can send its reason before closing with 1008.
+                    if (receivedEnd) return;
                     if (event.code === 1008) {
                         setError('Rehearsal access expired. Start again to refresh your admin access.');
                     } else if (stopBeforeOpen.current) {
                         setConnection('connected');
                         setCaptionState('ended');
-                    } else if (!receivedEnd) {
+                    } else {
                         setError('Rehearsal interrupted. Check the selected source and start again.');
                     }
                     return;
@@ -295,8 +290,7 @@ export default function LiveTranscription({
     const uncommitted = snapshot?.degraded && connection === 'connected' && authoritative
         ? machine.filter(span => !lastDurable || (span.start_ms ?? -1) > (lastDurable.end_ms ?? lastDurable.start_ms ?? 0))
         : [];
-    const currentSpans = cacheCleared || refreshSnapshot.current ? [] : authoritative ? [...authoritative, ...uncommitted] : machine;
-    const rows = currentSpans.filter(span => !span.isLineBreak && !span.isSystemMessage);
+    const rows = cacheCleared || refreshSnapshot.current ? [] : authoritative ? [...authoritative, ...uncommitted] : machine;
     const interim = captionState === 'reconnecting' || cacheCleared ? { id: '', en: '' }
         : snapshot?.degraded ? draft : snapshot?.interim ?? draft;
     const newest = rows[rows.length - 1]?.id;
@@ -313,7 +307,7 @@ export default function LiveTranscription({
             : isRehearsal && !rehearsalSource ? 'Ready to rehearse' : 'Opening preview');
 
     const downloadSrt = (language: 'en' | 'orig') => {
-        const text = generateSrt(currentSpans, language);
+        const text = generateSrt(rows, language);
         if (!text) return;
         const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
         const link = document.createElement('a');

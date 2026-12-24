@@ -6,7 +6,6 @@ param(
     [int]$PanelPid,
     [switch]$PanelOnly,
     [switch]$Elevated,
-    [string]$OperatorSid,
     [int]$OperatorPid,
     [string]$Started,
     [string]$EnrollmentPipe,
@@ -255,7 +254,7 @@ function Confirm-SetupStep([string]$Title, [string]$Text, [string]$Action, [stri
         $dialog.MinimizeBox = $false
         $dialog.MaximizeBox = $false
         $dialog.FormBorderStyle = 'FixedDialog'
-        $dialog.ActiveControl = if ($InstallAction -eq 'Uninstall') { $back } else { $accept }
+        $dialog.ActiveControl = $accept
         return $dialog.ShowDialog() -eq 'OK'
     } finally { $dialog.Dispose() }
 }
@@ -266,7 +265,7 @@ function Invoke-AuthorizedSetup([string]$Arguments) {
         Set-SetupStep 'Waiting for Windows administrator approval...'
         if ($WizardPipe) {
             try {
-                $helper = Start-Process -FilePath $PowerShellPath -ArgumentList $Arguments -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+                $helper = Start-Process -FilePath $PowerShellPath -ArgumentList $Arguments -WorkingDirectory $PSHOME -Verb RunAs -WindowStyle Hidden -Wait -PassThru
             } catch {
                 throw 'Windows could not start the administrator step. Retry setup and approve the Windows prompt.'
             }
@@ -276,7 +275,7 @@ function Invoke-AuthorizedSetup([string]$Arguments) {
         }
         # Hide only the console. Keep our dialog up until the administrator's
         # progress or error window is visible, including during UAC startup.
-        $helper = Start-Process -FilePath $PowerShellPath -ArgumentList $Arguments -Verb RunAs -WindowStyle Hidden -PassThru
+        $helper = Start-Process -FilePath $PowerShellPath -ArgumentList $Arguments -WorkingDirectory $PSHOME -Verb RunAs -WindowStyle Hidden -PassThru
         # Windows PowerShell 5.1 can lose ExitCode after a polling wait unless
         # the process handle is retained before the helper exits.
         [void]$helper.Handle
@@ -294,9 +293,9 @@ function Invoke-AuthorizedSetup([string]$Arguments) {
         }
     } finally {
         if ($helper) {
-            # Even a failed progress dialog must not release the panel lock
-            # or restart the panel while an authorized worker is still writing.
-            try { if ($PanelOnly) { $helper.WaitForExit() } }
+            # Keep the booth locks until the worker is done, even if the
+            # progress dialog failed while files were being changed.
+            try { $helper.WaitForExit() }
             finally { $helper.Dispose() }
         }
         Close-SetupProgress
@@ -343,7 +342,11 @@ function Resolve-ProgramFolder([string]$Path) {
     if ($drive.DriveType -ne 'Fixed' -or -not $drive.IsReady -or $drive.DriveFormat -notin 'NTFS', 'ReFS') {
         throw 'Choose a fixed local NTFS or ReFS drive for the Harmoni services.'
     }
-    foreach ($reserved in @($MachineRoot, [Environment]::SystemDirectory, $package)) {
+    $recovery = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'GPBB Harmoni Recovery'
+    if ($recovery.StartsWith($Path + '\', [StringComparison]::OrdinalIgnoreCase) -or $Path -ieq $recovery) {
+        throw 'Choose a dedicated installation folder outside the Harmoni recovery folder.'
+    }
+    foreach ($reserved in @($MachineRoot, [Environment]::SystemDirectory, $recovery, $package)) {
         if ($Path.StartsWith($reserved + '\', [StringComparison]::OrdinalIgnoreCase) -or
             ($Path -ieq $reserved -and $reserved -ine $package)) { throw 'Choose a separate folder for the Harmoni programs.' }
     }
@@ -404,7 +407,7 @@ function Get-RepairFileHashes([string]$Path) {
         $hashes = @{}
         foreach ($entry in $manifest.files) {
             if ($entry.path.Split('/')[0] -in $components -and $entry.sha256 -match '^[a-f0-9]{64}$') {
-                $hashes[[IO.Path]::Combine($Path, $entry.path.Replace('/', '\'))] = $entry.sha256
+                $hashes[[IO.Path]::Combine($Path, $entry.path.Replace('/', [IO.Path]::DirectorySeparatorChar))] = $entry.sha256
             }
         }
         return $hashes
@@ -479,6 +482,17 @@ function Assert-Stopped {
     foreach ($name in $dedicated) { [void](Get-ExistingService $name) }
     $journal = Read-JsonFile $JournalPath
     if ($journal -and (Test-ProcessIdentity $journal.backend)) { throw 'Close the active Harmoni capture before continuing.' }
+    # A stopped sync can outlive its controller. It still uses the installed
+    # Python runtime, even when the capture and controller locks are free.
+    if ($InstallAction -eq 'Enroll') { return }
+    $syncRunning = $false
+    try {
+        $operation = Read-JsonFile (Join-Path $OperatorRoot 'archive-operation.json')
+        if ($operation.id -is [string] -and $operation.id -cmatch '\A[a-f0-9]{32}\z') {
+            $syncRunning = Test-ProcessIdentity $operation.identity
+        }
+    } catch { } # Unreadable optional history cannot establish a live process.
+    if ($syncRunning) { throw 'Wait for archive sync to finish before changing the installation.' }
 }
 function Assert-TunnelAvailability($Listeners = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()) {
     Set-SetupStep 'Checking local tunnel connections...'
@@ -522,7 +536,7 @@ function Initialize-WebFolder($Release) {
         if (-not $stored.AreAccessRulesProtected -or
             $stored.GetOwner($sidType).Value -notin @('S-1-5-18', 'S-1-5-32-544') -or
             $OperatorSid -notin $stored.GetAccessRules($true, $false, $sidType).IdentityReference.Value) {
-            throw 'The Windows website folder has different permissions. Use the original AV account or ask a maintainer to check its access.'
+            throw 'The Windows website folder has different permissions. Ask a maintainer to check access for this booth account.'
         }
     }
     return $folder.FullName
@@ -667,12 +681,11 @@ function Save-ProgramLocation {
     [Microsoft.Win32.Registry]::SetValue($locationKey, 'InstallLocation', $program)
     $script:registeredProgram = $program
 }
-function Clear-ProgramLocation([switch]$Uninstall) {
+function Clear-ProgramLocation {
     $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\GPBB Harmoni', $true)
     if ($key) {
         try {
             $key.DeleteValue('PreviousLocation', $false)
-            if ($Uninstall) { $key.DeleteValue('InstallLocation', $false) }
         } finally { $key.Dispose() }
     }
 }
@@ -681,34 +694,12 @@ function Save-ProgramInventory {
     $previous = Read-JsonFile $inventory
     $new = (Read-JsonFile (Join-Path $package 'checksums.json')).files.path
     $files = @($previous.files) + @($new)
+    $id = $previous.installation_id
+    if ($id -cnotmatch '\A[a-f0-9]{32}\z') { $id = [Guid]::NewGuid().ToString('N') }
     Write-JsonFile $inventory @{
+        installation_id = $id
         install_location = $program
         files = @($files | Where-Object { $_ -and $_.Split('/')[0] -in $components } | Sort-Object -Unique)
-    }
-}
-function Remove-ProgramFiles {
-    if (-not [IO.Directory]::Exists($program)) { return }
-    $record = Read-JsonFile (Join-Path $program 'harmoni-install.json')
-    if (-not $record) { return }
-    $names = @($record.files | Where-Object { $_ -and $_.Split('/')[0] -in $components })
-    foreach ($name in $dedicated) { $names += @("services/$name.exe", "services/$name.xml") }
-    $names += @('release.json', 'harmoni-install.json')
-    $directories = [Collections.Generic.HashSet[string]]::new()
-    foreach ($relative in $names) {
-        $path = [IO.Path]::GetFullPath([IO.Path]::Combine($program, $relative))
-        if (-not $path.StartsWith($program + '\', [StringComparison]::OrdinalIgnoreCase)) {
-            throw 'An installed file record is outside the program folder.'
-        }
-        if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }
-        $parent = [IO.Path]::GetDirectoryName($path)
-        while ($parent -and $directories.Add($parent) -and $parent -ine $program) {
-            $parent = [IO.Path]::GetDirectoryName($parent)
-        }
-    }
-    foreach ($dir in ($directories | Sort-Object Length -Descending)) {
-        if ([IO.Directory]::Exists($dir) -and -not [IO.Directory]::GetFileSystemEntries($dir).Length) {
-            [IO.Directory]::Delete($dir)
-        }
     }
 }
 
@@ -728,6 +719,15 @@ try {
     if ($VerifyPackage) {
         Confirm-Package
         exit 0
+    }
+    . (Join-Path $PSScriptRoot 'RemovalRegistration.ps1')
+    if ($InstallAction -eq 'Uninstall') {
+        if ($Elevated -or $WizardPipe) { throw 'Open Uninstall from Windows Installed apps.' }
+        $id = [Microsoft.Win32.Registry]::GetValue($locationKey, 'InstallationId', $null)
+        $worker = Join-Path (Get-RemovalRoot $id) 'deploy/windows/installer/Uninstall-Harmoni.ps1'
+        if (-not [IO.File]::Exists($worker)) { throw 'Repair Harmoni to restore its removal files.' }
+        Start-Process -FilePath $PowerShellPath -ArgumentList ('-NoProfile -STA -ExecutionPolicy RemoteSigned -File "{0}"' -f $worker) -WorkingDirectory $PSHOME -WindowStyle Hidden
+        return
     }
     $registeredProgram = Get-ProgramLocation
     $progressState.checkingFolder = $InstallAction -eq 'Install'
@@ -749,40 +749,35 @@ try {
         $desktop = [Environment]::GetFolderPath('DesktopDirectory')
         $programs = [Environment]::GetFolderPath('Programs')
         if (-not $PanelOnly -and (-not $desktop -or -not $programs)) { throw 'Sign in to the AV user''s desktop before running setup.' }
-        if ($updateMode) {
-            # The AV user already chose to install or restore the panel.
-            if ($PanelPid -gt 0) {
-                $panelProcess = Get-Process -Id $PanelPid -ErrorAction SilentlyContinue
-                if ($panelProcess) {
-                    try { [void]$panelProcess.WaitForExit(10000) } finally { $panelProcess.Dispose() }
-                }
+        if (($updateMode -or $InstallAction -eq 'Repair') -and $PanelPid -gt 0) {
+            $panelProcess = Get-Process -Id $PanelPid -ErrorAction SilentlyContinue
+            if ($panelProcess) {
+                try { [void]$panelProcess.WaitForExit(10000) } finally { $panelProcess.Dispose() }
             }
-        } elseif (-not $WizardPipe) {
+        }
+        if (-not $updateMode -and -not $WizardPipe) {
             $question = "$InstallAction GPBB Harmoni for the current AV profile?"
-            if ($InstallAction -ne 'Uninstall') {
-                $question += "`r`n`r`nSetup will update existing Harmoni services and install any missing ones."
-            }
+            $question += "`r`n`r`nSetup will update existing Harmoni services and install any missing ones."
             $question += "`r`n`r`nWindows may ask for administrator approval."
             if (-not (Confirm-SetupStep 'GPBB Harmoni Setup' $question "$InstallAction GPBB Harmoni" 'Cancel')) { return }
         }
-        $arguments = '-NoProfile -STA -ExecutionPolicy Bypass -File "{0}" -Elevated -InstallAction {1} -OperatorSid {2} -OperatorPid {3} -Started {4}' -f
-            $installer, $InstallAction, $Sid.Value, $PID, $identity.started
+        $arguments = '-NoProfile -STA -ExecutionPolicy Bypass -File "{0}" -Elevated -InstallAction {1} -OperatorPid {2} -Started {3}' -f
+            $installer, $InstallAction, $PID, $identity.started
         $arguments += ' -Destination "{0}"' -f $program
         if ($InstallAction -eq 'Update') { $arguments += " -UpdateId $UpdateId -UpdateHash $UpdateHash" }
         if ($restorePanel) { $arguments += " -UpdateId $UpdateId" }
         elseif ($PanelOnly) { $arguments += ' -PanelOnly' }
         if ($Bundled) { $arguments += ' -Bundled' }
         if ($WizardPipe) { $arguments = "-NonInteractive $arguments -WizardPipe $WizardPipe" }
-        $lockUpgrade = $updateMode -or $InstallAction -eq 'Install' -or [IO.File]::Exists((Join-Path $MachineRoot 'component-update.json'))
-        if ($lockUpgrade) { . (Join-Path $PSScriptRoot 'Prepare-Upgrade.ps1') }
+        # Lock the booth before elevation, including repair.
+        # Updates confined to the panel can leave hosting active.
+        . (Join-Path $PSScriptRoot 'Prepare-Upgrade.ps1')
         do {
             try {
                 $upgrade = $null
                 try {
-                    if ($lockUpgrade) {
-                        $upgrade = Open-HarmoniUpgrade -InstallRoot $registeredProgram -PanelOnly:$PanelOnly
-                        $restartPanel = $PanelOnly
-                    }
+                    $upgrade = Open-HarmoniUpgrade -InstallRoot $registeredProgram -PanelOnly:$PanelOnly
+                    $restartPanel = $PanelOnly
                     Invoke-AuthorizedSetup $arguments
                 } finally {
                     if ($upgrade) { Close-HarmoniUpgrade $upgrade }
@@ -811,17 +806,6 @@ try {
             @{ path = (Join-Path $desktop 'Start Harmoni.lnk') },
             @{ path = (Join-Path $programs 'Harmoni Control Panel.lnk') }
         )
-        if ($InstallAction -eq 'Uninstall') {
-            foreach ($entry in $shortcuts) {
-                Remove-Item -LiteralPath $entry.path -ErrorAction SilentlyContinue
-                if ($WizardPipe -and (Test-Path -LiteralPath $entry.path)) {
-                    throw "Windows could not remove $([IO.Path]::GetFileName($entry.path))."
-                }
-            }
-            if ($WizardPipe) { Write-WizardLine 'DONE' }
-            else { Message 'Harmoni programs were removed. Recordings and preferences were retained.' }
-            return
-        }
         # A previous build's local checks cannot certify the replacement.
         Remove-Item -LiteralPath (Join-Path $OperatorRoot 'local-check.json') -ErrorAction SilentlyContinue
         $launcher = Join-Path $program 'deploy/windows/launcher/Open-Harmoni.exe'
@@ -869,17 +853,27 @@ try {
     if (-not (Is-Administrator) -or -not (Test-ProcessIdentity @{ id = $OperatorPid; started = $Started })) {
         throw 'Setup could not verify the AV process that requested elevation.'
     }
-    $owner = Get-CimInstance Win32_Process -Filter "ProcessId=$OperatorPid" | Invoke-CimMethod -MethodName GetOwnerSid
-    if ($owner.Sid -cne $OperatorSid -or $owner.ReturnValue -ne 0) { throw 'The requesting Windows sign-in changed.' }
+    # Resolve the live caller only for Windows permissions. No account identifier
+    # is passed on the command line or saved as part of the installation.
+    $caller = Get-CimInstance Win32_Process -Filter "ProcessId=$OperatorPid"
+    if ($caller.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId) { throw 'The requesting Windows session changed.' }
+    $owner = $caller | Invoke-CimMethod -MethodName GetOwnerSid
+    if ($owner.ReturnValue -ne 0 -or -not $owner.Sid -or -not (Test-ProcessIdentity @{ id = $OperatorPid; started = $Started })) {
+        throw 'The requesting Windows sign-in changed.'
+    }
+    $OperatorSid = $owner.Sid
     $setupMutex = [Threading.Mutex]::new($false, 'Global\GpbbHarmoniWindowsSetup')
     try { $ownsSetup = $setupMutex.WaitOne(0) }
     catch [Threading.AbandonedMutexException] { $ownsSetup = $true }
     if (-not $ownsSetup) { throw 'Another Harmoni setup is already running.' }
+    if ([Microsoft.Win32.Registry]::GetValue($locationKey, 'RemovalPending', $null)) {
+        throw 'Finish the pending removal in Windows Installed apps before installing or repairing Harmoni.'
+    }
     if ((Get-ProgramLocation) -ine $registeredProgram) { throw 'The installation changed. Reopen setup to continue.' }
     $previousProgram = [Microsoft.Win32.Registry]::GetValue($locationKey, 'PreviousLocation', $null)
     if ($previousProgram) {
         $previousProgram = Resolve-ProgramFolder $previousProgram
-        if ($program -ine $registeredProgram -or $InstallAction -in 'Uninstall', 'Enroll', 'Update', 'RestorePanel') {
+        if ($program -ine $registeredProgram -or $InstallAction -in 'Enroll', 'Update', 'RestorePanel') {
             throw 'Finish the interrupted installation in its current folder before changing it.'
         }
     }
@@ -915,6 +909,7 @@ try {
             . (Join-Path $PSScriptRoot '../launcher/Updates.ps1')
             . (Join-Path $PSScriptRoot 'Stage-Components.ps1')
             Invoke-HarmoniComponentUpgrade $program $MachineRoot $UpdateId $UpdateHash -PanelOnly:$PanelOnly
+            Register-HarmoniRemoval $program
             exit 0
         }
     }
@@ -935,21 +930,6 @@ try {
             else { [IO.File]::Move($pending, $target) }
         } finally { $client.Dispose() }
         Write-EnrollmentStatus
-        exit 0
-    }
-
-    if ($InstallAction -eq 'Uninstall') {
-        Initialize-ProgramFolder $program
-        foreach ($name in $dedicated) {
-            if (Get-ExistingService $name) {
-                Set-SetupStep "Removing the $name service..."
-                Invoke-Checked (Join-Path $program "services/$name.exe") @('uninstall')
-            }
-        }
-        Set-SetupStep 'Removing the cleanup task and program files...'
-        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-        Remove-ProgramFiles
-        Clear-ProgramLocation -Uninstall
         exit 0
     }
 
@@ -1037,6 +1017,8 @@ try {
     Write-EnrollmentStatus
     Set-SetupStep 'Saving the verified repair package...'
     if (-not $installedSetup) { Save-RepairSource $repairReference }
+    Set-SetupStep 'Registering Harmoni in Windows Installed apps...'
+    Register-HarmoniRemoval $program
     Clear-ProgramLocation
     exit 0
 } catch {

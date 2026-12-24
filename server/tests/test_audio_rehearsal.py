@@ -84,7 +84,8 @@ async def test_exports_keep_same_named_recordings_and_pcm_formats_separate(
     monkeypatch.setenv("AUDIO_SAVE_DIR", str(tmp_path))
     monkeypatch.delenv("HARMONI_RECORDINGS_DIR", raising=False)
     monkeypatch.setattr(recording.shutil, "which", lambda executable: None)
-    session = ActiveSession(current_session_name="KU1", audio_device_framerate=44100, audio_device_channels=2)
+    session = ActiveSession(current_session_name="KU1", current_service_id="service",
+                            audio_device_framerate=44100, audio_device_channels=2)
     session.record_audio(b"\x01\x00" * 64)
     session.finish_recording()
     session.audio_device_framerate = 16000

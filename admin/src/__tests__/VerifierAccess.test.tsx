@@ -44,6 +44,11 @@ afterEach(() => {
     vi.clearAllMocks();
 });
 
+async function viewInvitation() {
+    fireEvent.click(await screen.findByRole('button', { name: 'View invitation' }));
+    return screen.findByRole('dialog', { name: 'Invitation for Maya' });
+}
+
 describe('Verifier access', () => {
     it('reopens the same invitation after returning to the dashboard and uses the configured Verifier site', async () => {
         const { mount, request, access } = harness();
@@ -55,8 +60,7 @@ describe('Verifier access', () => {
 
         expect(new URL(window.location.href).searchParams.get('verifier_service')).toBeNull();
         mount();
-        fireEvent.click(await screen.findByRole('button', { name: 'View invitation' }));
-        const handoff = await screen.findByRole('dialog', { name: 'Invitation for Maya' });
+        const handoff = await viewInvitation();
         expect(handoff).toHaveTextContent('200 hours left');
         access.server_time = pending.expires_at - 75 * 60;
         await act(async () => { window.dispatchEvent(new Event('focus')); });
@@ -79,8 +83,7 @@ describe('Verifier access', () => {
     it('clears the private handoff when metadata shows another device accepted the invite', async () => {
         const { access, mount, request } = harness();
         mount();
-        fireEvent.click(await screen.findByRole('button', { name: 'View invitation' }));
-        await screen.findByRole('dialog');
+        await viewInvitation();
 
         access.invitations = [{ ...pending, state: 'accepted', revealable: false, accepted_at: now + 5 }];
         access.assignments = [{
@@ -111,7 +114,6 @@ describe('Verifier access', () => {
         expect(within(details).getByText(/· Active$/)).toBeInTheDocument();
         expect(within(details).getByRole('button', { name: 'Revoke this device' })).toBeEnabled();
     });
-
 
     it('finds existing names on the roster and filters people without selecting a service', async () => {
         const { mount, roster } = harness();
@@ -161,13 +163,14 @@ describe('Verifier access', () => {
         expect(request.mock.calls.some(([path]) => path.includes('/services'))).toBe(false);
     });
 
-    it('withdraws pending invitations and surfaces earlier scoped access under the same person', async () => {
+    it('withdraws pending invitations and revokes earlier service access through the booth', async () => {
         const { access, mount, request, reply } = harness();
         access.invitations = [
             { ...pending, legacy: true, revealable: false, pending_count: 2 },
             { ...pending, invitation_id: 'i0', legacy: true, revealable: false, pending_count: 2 },
         ];
         access.legacy_verifier_ids = ['v1'];
+        const assignment = '/api/admin/services/older-ku2/assignments/a1';
         reply.mockImplementation((path, options) => {
             if (path === accessUrl) return { ...access, verifiers: [maya] };
             if (path.startsWith(`${invitesUrl}/i1?`) && options?.method === 'DELETE') {
@@ -175,8 +178,12 @@ describe('Verifier access', () => {
                 return undefined;
             }
             if (path === `${rosterUrl}/v1/usage`) return { ...maya, can_delete: false, can_archive: false, services: [
-                { service_id: 'older-ku2', name: 'KU2', service_day: '2026-12-06', active_assignment: true },
+                { service_id: 'older-ku2', name: 'KU2', service_day: '2026-12-06', active_assignment: access.legacy_verifier_ids?.includes('v1') },
             ] };
+            if (path === assignment && options?.method === 'DELETE') {
+                access.legacy_verifier_ids = [];
+                return undefined;
+            }
             if (path === '/api/admin/services/older-ku2/invitations') return { ...access, invitations: [], can_invite: false,
                 assignments: [{ ...maya, assignment_id: 'a1', accepted_at: now - 60, devices: [] }] };
             throw new Error(`Unexpected request ${path}`);
@@ -190,10 +197,14 @@ describe('Verifier access', () => {
         fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Withdraw all invitations' }));
         await screen.findByText('Invitations withdrawn for Maya.');
         expect(request).toHaveBeenCalledWith(`${invitesUrl}/i1?expected_version=0&all_pending=true`, { method: 'DELETE' });
-        if (!screen.queryByText('Review earlier access')) fireEvent.click(screen.getByRole('button', { name: 'Manage Maya' }));
         fireEvent.click(await screen.findByRole('button', { name: 'Review earlier access' }));
-        await screen.findByRole('button', { name: 'End earlier access' });
+        const revoke = await screen.findByRole('button', { name: 'End earlier access' });
         expect(screen.queryByRole('button', { name: /delete verifier/i })).not.toBeInTheDocument();
+        fireEvent.click(revoke);
+        fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'End earlier access' }));
+        expect(await screen.findByText('Access updated for Maya.')).toBeInTheDocument();
+        expect(request).toHaveBeenCalledWith(assignment, { method: 'DELETE' });
+        await waitFor(() => expect(screen.queryByText('Earlier service-specific access')).toBeNull());
     });
 
     it('deletes a never-used withdrawn verifier and removes their row after reload', async () => {

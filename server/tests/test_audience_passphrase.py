@@ -10,16 +10,15 @@ import sys
 
 import pytest
 
-from audience_access import AudiencePassphraseUnreadable
 from service_store import DomainError, ServiceStore
 
 
-def test_new_booth_uses_one_private_default_across_concurrent_starts(tmp_path):
+def test_new_booth_uses_one_default_across_concurrent_starts(tmp_path):
     path = tmp_path / "harmoni.sqlite3"
     stores = [ServiceStore(path), ServiceStore(path)]
     with ThreadPoolExecutor(2) as pool:
         a, b = pool.map(lambda store: store.booth_passphrase(), stores)
-    assert a == b and len(a) >= 8
+    assert a == b and a
     assert ServiceStore(tmp_path / "spare.sqlite3").booth_passphrase() != a
     assert ServiceStore(path).booth_passphrase("different initial value") == a
     if os.name != "nt":
@@ -71,36 +70,39 @@ def test_windows_settings_helper_and_dashboard_share_a_single_value(tmp_path):
     assert native_settings(tmp_path, "get-passphrase")["passphrase"] == "dari dasbor"
     assert native_settings(tmp_path, "set-passphrase", "Sukacita é")["passphrase"] == "Sukacita é"
     assert store.booth_passphrase() == "Sukacita é"
-    if os.name == "nt":
-        with store.connection() as db:
-            saved = db.execute("SELECT passphrase FROM booth_audience_access").fetchone()[0]
-            assert "Sukacita".encode() not in saved
+    with store.connection() as db:
+        assert db.execute("SELECT passphrase FROM booth_audience_access").fetchone()[0] == "Sukacita é"
 
 
-def test_restored_unreadable_passphrase_requires_explicit_replacement(tmp_path):
+@pytest.mark.parametrize("value", ["", "   ", "x" * 129])
+def test_entry_code_rejects_empty_or_oversized_input(tmp_path, value):
+    store = ServiceStore(tmp_path / "harmoni.sqlite3")
+    store.set_booth_passphrase("  A  ")
+    assert store.booth_passphrase() == "A"
+    with pytest.raises(ValueError):
+        store.set_booth_passphrase(value)
+    assert store.resolve_reader(store.issue_reader(passphrase="A"))["phase"] == "waiting"
+    store.set_booth_passphrase("é" * 128)
+    assert store.booth_passphrase() == "é" * 128
+
+
+def test_malformed_code_is_never_silently_replaced(tmp_path):
     store = ServiceStore(tmp_path / "harmoni.sqlite3")
     store.booth_passphrase("old booth")
     service_id = store.prepare_service("KU1", run_id="restore-fixture")["service_id"]
     store.start_service(service_id, run_id="restore-fixture", action_id="start")
     token = store.issue_reader(passphrase="old booth")
     assert store.resolve_reader(token, service_id, join=True)["phase"] == "live"
-    # An unreadable ciphertext reproduces the Windows restore state without a second DPAPI identity.
     with store.transaction() as db:
         db.execute("UPDATE booth_audience_access SET passphrase=?", (b"\xff\xfe",))
-
-    with pytest.raises(AudiencePassphraseUnreadable):
-        store.booth_passphrase()
-    assert native_settings(tmp_path, "get-passphrase") == {"state": "unreadable"}
-    assert native_settings(tmp_path, "set-passphrase", "accidental change") == {"state": "unreadable"}
-    assert native_settings(tmp_path, "replace-unreadable-passphrase", "new booth") == {
-        "state": "ready", "passphrase": "new booth",
-    }
+    with pytest.raises(ValueError, match="booth settings"):
+        store.booth_passphrase("unsolicited change")
+    assert native_settings(tmp_path, "get-passphrase") == {"state": "invalid"}
+    assert native_settings(tmp_path, "set-passphrase", "A") == {"state": "ready", "passphrase": "A"}
     with pytest.raises(DomainError):
         store.resolve_reader(token, service_id)
-    updated_token = store.issue_reader(token, passphrase="new booth")
+    updated_token = store.issue_reader(token, passphrase="A")
     assert store.resolve_reader(updated_token, service_id)["service"]["service_id"] == service_id
-    assert native_settings(tmp_path, "replace-unreadable-passphrase", "stale recovery") == {"state": "changed"}
-    assert store.booth_passphrase() == "new booth"
 
 
 def test_real_app_keeps_the_dashboard_change_after_a_process_restart(tmp_path):

@@ -1,5 +1,7 @@
 # Use the actual panel dispatcher with an isolated worker. No host, devices
 # or WinForms event loop are required for these checks.
+param([switch]$DispatcherOnly)
+
 $ErrorActionPreference = 'Stop'
 $path = (Resolve-Path (Join-Path $PSScriptRoot '../../deploy/windows/launcher/ControlPanel.ps1')).Path
 $errors = $null
@@ -87,11 +89,86 @@ if ($mixed.passed -or $mixed.message -notlike '*4 of 6*Admin (public) - awaiting
 if (-not (Get-SiteVerdict $checks -LocalOnly).passed) { throw 'Public status blocked a local-only check.' }
 if ((Get-SiteVerdict $null -LocalOnly).passed) { throw 'Missing results reported success.' }
 
+# Only an explicit stopped request may queue a transfer. Preserve the target
+# through a background poll, but let a queued Start server take priority.
+. (Join-Path $PSScriptRoot '../../deploy/windows/launcher/PanelLayout.ps1')
+. (Join-Path $PSScriptRoot '../../deploy/windows/launcher/Settings.ps1')
+$sent.Clear()
+$archiveFixture = @{
+    enabled = $true; state = 'partial'; target = 'known'; can_sync = $true
+    service_date = '2026-12-20'; scope = 'KU1 and KU2'; total = 2; confirmed = 1
+    last_synced = '2026-12-20T04:24:00Z'
+    details = @(
+        @{ name = '2026-12-20 KU1'; result = 'Synced' }
+        @{ name = '2026-12-20 KU2'; result = 'Pending' }
+        @{ name = '2026-12-20 Handoff'; result = 'Confirmation pending' }
+    )
+}
+$ui = @{ status = @{ phase = 'running'; archive = $archiveFixture }; nextPoll = [DateTime]::MaxValue }
+Request-ArchiveSync 'known'
+$ui.status.phase = 'stopped'
+Request-ArchiveSync 'other'
+if ($sent.Count) { throw 'Live or stale archive actions were accepted.' }
+$ui.job = @{ action = 'status'; background = $true }
+Request-ArchiveSync 'known'
+$archiveFixture.target = 'changed'
+$ui.job = $null
+Start-NextRequest
+if ($sent.Count) { throw 'A stale queued sync was silently retargeted.' }
+$archiveFixture.target = 'known'
+$ui.job = @{ action = 'status'; background = $true }
+Request-ArchiveSync 'known'
+Invoke-Controller 'start'
+$ui.job = $null
+Start-NextRequest
+if ($sent.Count -ne 1 -or $ui.job.action -ne 'start' -or $ui.archiveRequest) { throw 'Sync blocked Start server.' }
+$ui.job = $null
+$sent.Clear()
+Request-ArchiveSync 'known'
+Request-ArchiveSync 'known'
+if ((Get-PanelAction) -or $sent.Count -ne 1 -or $ui.job.action -ne 'sync_archive' -or
+    $ui.job.payload.target -cne 'known' -or $ui.job.payload.command_id -cnotmatch '^[a-f0-9]{32}$') {
+    throw 'Repeated input blocked hosting or sent duplicate sync requests.'
+}
+$worker = [PowerShell]::Create()
+[void]$worker.AddScript({ throw 'Lost reply' })
+$ui.job.worker = $worker
+$ui.job.result = $worker.BeginInvoke()
+Complete-PanelRequest
+Start-NextRequest
+if ($sent.Count -ne 2 -or $ui.job.action -ne 'status' -or (Get-PanelAction) -or (Test-ArchiveReady 'known')) {
+    throw 'A lost sync reply triggered a resubmission or blocked live controls.'
+}
+$display = Get-ArchiveDisplay $archiveFixture
+if ($display.text -notlike 'Partly synced*1 of 2' -or $display.scope -ne '20 Dec KU2 pending' -or
+    $display.stamp -ne 'Last synced 20 Dec, 12:24 PM SGT' -or (Get-ArchiveDisplay @{}).stamp -ne 'No confirmed sync yet') {
+    throw 'Service scope or the last confirmed Singapore time was lost.'
+}
+$unknown = Get-ArchiveDisplay @{ state = 'unconfirmed'; total = 2; confirmed = 0; scope = 'KU1 and KU2' }
+$received = Get-ArchiveDisplay @{ state = 'synced'; last_synced = '2026-12-20T23:05:00Z' }
+if ($unknown.text -cne 'Confirmation pending' -or $unknown.scope -ne 'KU1 and KU2' -or
+    $received.text -ne 'Synced' -or $received.stamp -ne '21 Dec, 7:05 AM SGT') {
+    throw 'An unknown receipt invented coverage or a verified time lost the Singapore date.'
+}
+Write-Output 'Stopped archive requests, lost replies, live priority and confirmed Singapore time passed.'
+if (@(Get-ArchivePages @{}).Count -or @(Get-ArchivePages @{ enabled = $true; details = @() }).Count) {
+    throw 'Empty or disabled archives must not add a page.'
+}
+$entries = @(foreach ($result in 'Synced','Pending','Needs attention','Confirmation pending') {
+    @{ name = '2026-12-20 Christmas & Thanksgiving'; result = $result }
+})
+$pages = @(Get-ArchivePages @{ enabled = $true; details = $entries })
+if ($pages.Count -ne 2 -or $pages[0].items.Count -ne 3 -or $pages[1].items.Count -ne 1 -or
+    $pages[0].items[1].name -cne 'Christmas & Thanksgiving' -or $pages[0].items[2].result -ne 'Needs attention' -or
+    $pages[1].items[0].result -ne 'Confirmation pending' -or $pages[1].id -eq $pages[0].id) {
+    throw 'Named services, duplicate names or extra entries were lost.'
+}
+if ($DispatcherOnly) { return }
+
 # Construct the real controls without running startup, timers, or the message
 # loop. Exercise the same layout functions the panel uses after a status poll.
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-. (Join-Path $PSScriptRoot '../../deploy/windows/launcher/Settings.ps1')
 $iconPath = Join-Path $PSScriptRoot 'fixture-missing-icon.ico'
 $theme = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../../shared/theme.json')) | ConvertFrom-Json
 $appearance = 'Day'
@@ -149,8 +226,16 @@ function Assert-DetailsPage {
     foreach ($child in $summary.Controls) {
         if (Test-VisibleInPanel $child) { Assert-FitsParent $child }
     }
-    foreach ($control in $detailPrev, $detailPage, $detailNext) {
-        if (Test-VisibleInPanel $control) { Assert-FitsParent $control }
+    if (Test-VisibleInPanel $archiveStrip) {
+        $shown = @($archiveStrip.Controls | Where-Object { Test-VisibleInPanel $_ })
+        foreach ($control in $shown) {
+            Assert-FitsParent $control
+            foreach ($other in $shown) {
+                if ($control -ne $other -and $control.Bounds.IntersectsWith([Drawing.Rectangle]::Inflate($other.Bounds,-1,-1))) {
+                    throw "Archive overlap between $($control.Text) and $($other.Text)."
+                }
+            }
+        }
     }
 }
 $panelReference = @{}
@@ -180,7 +265,8 @@ function Assert-DetailsLayout {
     }
     $before = @{}
     foreach ($control in $timeline, $mainPane, $primary, $secondary, $alternate, $openLocal,
-        $startHint, $skipHint, $recoveryLink, $indicators, $detailsToggle, $serverLamp, $publicLinks) {
+        $startHint, $skipHint, $recoveryLink, $indicators, $detailsToggle, $serverLamp, $publicLinks,
+        $archiveButton, $archiveScope, $archiveState, $archiveTime) {
         if (Test-VisibleInPanel $control) {
             Assert-FitsParent $control
             $before[$control] = $control.Bounds
@@ -201,15 +287,15 @@ function Assert-DetailsLayout {
         throw "Details did not show current information after refresh during $($ui.status.phase)."
     }
     Assert-DetailsPage
-    if ((Test-VisibleInPanel $detailNext) -and $detailNext.Enabled) {
-        Invoke-DetailsClick $detailNext
+    if ((Test-VisibleInPanel $detailPager.next) -and $detailPager.next.Enabled) {
+        Invoke-DetailsClick $detailPager.next
         Show-Status
         if ($ui.detailsPage -ne 1 -or (Test-VisibleInPanel $summaryRows[0].value) -or
-            -not (Test-VisibleInPanel $detailPrev) -or -not $detailPrev.Enabled) {
+            -not (Test-VisibleInPanel $detailPager.prev) -or -not $detailPager.prev.Enabled) {
             throw 'Details did not retain its second page on refresh.'
         }
         Assert-DetailsPage
-        Invoke-DetailsClick $detailPrev
+        Invoke-DetailsClick $detailPager.prev
         if ($ui.detailsPage -ne 0 -or -not (Test-VisibleInPanel $summaryRows[0].value)) {
             throw 'Could not return to the first page of Details.'
         }
@@ -332,6 +418,7 @@ try {
     $form.FitDisplay(96,[Drawing.Rectangle]::new(0,0,1366,720),[Drawing.Point]::Empty)
     $form.ClientSize = [Drawing.Size]::new(1024,560)
     $form.PerformLayout()
+    $frameHeight = $form.Height - $form.ClientSize.Height
     $worker = [PowerShell]::Create()
     [void]$worker.AddScript({ throw 'Waiting for pipe' })
     $ui.job = @{ action = 'status'; background = $true; worker = $worker; result = $worker.BeginInvoke() }
@@ -378,7 +465,9 @@ try {
             throw 'A stopped controller blocked first-run setup.'
         }
     }
-    if ($stoppedItems.Count -ne 7 -or ($stoppedItems | Where-Object { -not $_.Enabled })) {
+    $uninstallMenu = @($stoppedItems | Where-Object { $_.Text -eq 'Uninstall Harmoni' })
+    if ($archiveMenu.Text -ne 'Set up online archive' -or $stoppedItems.Count -ne 9 -or
+        $uninstallMenu.Count -ne 1 -or ($stoppedItems | Where-Object { -not $_.Enabled })) {
         throw 'Stopped maintenance actions failed to unlock.'
     }
     Assert-DetailsLayout
@@ -399,7 +488,7 @@ try {
             Assert-StatusOnlyRetry
             if ($ui.reconcile.payload.command_id -cne $id) { throw 'Retry lost the original stop receipt.' }
         }
-        if ((Get-PanelAction) -ne 'reconcile' -or $primary.Enabled -or $tunnelMenu.Enabled -or
+        if ((Get-PanelAction) -ne 'reconcile' -or $primary.Enabled -or $tunnelMenu.Enabled -or $uninstallMenu[0].Enabled -or
             -not (Test-VisibleInPanel $heading) -or $heading.Text -ne $expected) {
             throw 'A real pending command must still block duplicate actions.'
         }
@@ -460,6 +549,162 @@ try {
     }
     $appearance = 'Day'
     $ui.routeVerdict = $null
+    $ui.status = @{ phase = 'stopped'; archive = $archiveFixture }
+    foreach ($width in 350,1024) {
+        $height = if ($width -eq 350) { 590 } else { 560 }
+        $form.ClientSize = [Drawing.Size]::new($width,$height)
+        $form.PerformLayout()
+        foreach ($appearance in 'Day','Night') {
+            $archiveFixture.state = 'partial'
+            Show-Status
+            $mainBounds = $primary.Bounds
+            $syncBounds = $archiveButton.Bounds
+            Assert-DetailsLayout
+            if ($archiveButton.Text -ne 'Sync archive' -or $archiveScope.Text -ne '20 Dec KU2 pending' -or
+                $archiveTime.Text -notlike 'Last synced*SGT' -or $archiveCells[1].value.AccessibleName -ne 'KU2. Pending' -or
+                $archiveState.Bounds.IntersectsWith($indicators.Bounds) -or $archiveButton.Bounds.IntersectsWith($detailsToggle.Bounds)) {
+                throw 'The archive obscured the other checks or lost an outstanding service.'
+            }
+            foreach ($stateName in 'empty','pending','partial','unconfirmed','checking','syncing','synced','attention') {
+                $archiveFixture.state = $stateName
+                Show-Status
+                Assert-StableBounds $primary $mainBounds
+                Assert-StableBounds $archiveButton $syncBounds
+                if (-not (Test-VisibleInPanel $archiveButton) -or -not (Test-VisibleInPanel $archiveState) -or
+                    $archiveButton.Enabled -ne ($stateName -in 'pending','partial','unconfirmed') -or
+                    $archiveMenu.Enabled -eq ($stateName -in 'checking','syncing') -or
+                    $archiveButton.AccessibleDescription -notlike '*20 Dec*SGT*' -or
+                    -not $primary.Enabled -or $primary.Tag -ne 'start' -or $form.DetailsOpen) {
+                    throw "Wrong sync availability or primary action while $stateName in $appearance mode."
+                }
+            }
+        }
+    }
+    $archiveFixture.state = 'pending'
+    $sent.Clear()
+    Show-Status
+    Invoke-DetailsClick $archiveButton
+    Invoke-DetailsClick $archiveButton
+    if ($archiveButton.Enabled -or $sent.Count -ne 1 -or $ui.job.action -ne 'sync_archive' -or
+        $archiveState.Text -notlike '*Checking*' -or -not $primary.Enabled) { throw 'Sync failed to coalesce taps.' }
+    $ui.job = $null
+    $ui.status = @{ phase = 'running'; fresh = $true; archive = $archiveFixture; snapshot = @{ state = 'live'; service_name = 'KU2' } }
+    Show-Status
+    if ($archiveButton.Enabled -or $archiveMenu.Enabled -or $archiveButton.AccessibleDescription -notlike '*after shutdown*' -or
+        $primary.Tag -ne 'admin' -or -not $primary.Enabled -or $secondary.Enabled) { throw 'Archive changed live KU2 controls.' }
+    $ui.status = @{ phase = 'stopped' }
+    Show-Status
+    if ((Test-VisibleInPanel $archiveButton) -or (Test-VisibleInPanel $archiveState) -or
+        (Test-VisibleInPanel $archiveScope) -or (Test-VisibleInPanel $archiveTime)) { throw 'Disabled archive is visible.' }
+    # Archive navigation is local to the strip. Exercise the real controls
+    # with enough room for all six setup checks, including the stacked view.
+    $oldSetup = $ui.setup
+    $ui.setup = @{ complete = $true; canStart = $true; rows = @(foreach ($n in 1..6) {
+        @{ name = "Setup $n"; result = 'Ready'; check = 'passed' }
+    }) }
+    $twoDays = $archiveFixture.Clone()
+    $twoDays.state = 'partial'
+    $twoDays.scope = '2 days'
+    $twoDays.service_date = '2026-12-13'
+    $twoDays.total = 4
+    $twoDays.confirmed = 3
+    $twoDays.details = @(
+        @{ name = '2026-12-13 KU1'; result = 'Synced' }
+        @{ name = '2026-12-13 KU2'; result = 'Synced' }
+        @{ name = '2026-12-13 Handoff'; result = 'Confirmation pending' }
+    ) + $archiveFixture.details
+    $sent.Clear()
+    foreach ($size in @(@(1040,96),@(350,96),@(750,120),@(1040,192))) {
+        $width,$dpi = $size
+        $form.FitDisplay($dpi,[Drawing.Rectangle]::new(0,0,2600,2200),[Drawing.Point]::Empty)
+        $form.ClientSize = [Drawing.Size]::new(($width * $dpi / 96),(590 * $dpi / 96))
+        $form.PerformLayout()
+        foreach ($appearance in 'Day','Night') {
+            $ui.status.archive = $twoDays
+            Show-Status
+            Invoke-DetailsClick $detailsToggle
+            Assert-DetailsPage
+            $open = $form.Bounds
+            if (-not (Test-VisibleInPanel $archiveStrip) -or (Test-VisibleInPanel $detailPager.next) -or
+                $archiveTitle.Text -notlike 'Archive*13 Dec 2026' -or $archiveCells[1].value.AccessibleName -ne 'KU2. Synced' -or
+                $archiveCells[2].value.AccessibleName -ne 'Handoff. Confirmation pending' -or
+                $archivePager.prev.Enabled -or -not $archivePager.next.Enabled -or $archivePager.label.Text -ne '1 / 2' -or
+                [Math]::Abs($summary.Right - $detailsToggle.Right) -gt 1 -or $archiveStrip.Width -ne $summary.Width -or
+                $archivePager.label.AccessibleName -notlike 'Archive*13 Dec 2026*page 1 of 2' -or
+                ($width -eq 1040 -and $form.DetailsHeight -ne 176)) {
+                throw "Wrong archive strip or setup grid at $width, $dpi DPI, $appearance."
+            }
+            $fixed = @{}
+            foreach ($control in @($archiveButton,$detailsToggle,$archiveStrip,$archivePager.next,$archivePager.prev) +
+                @($summaryRows[0..5] | ForEach-Object { $_.key; $_.dot; $_.value })) {
+                $fixed[$control] = $control.Bounds
+            }
+            Invoke-DetailsClick $archivePager.next
+            Show-Status
+            Assert-DetailsPage
+            foreach ($control in $fixed.Keys) {
+                Assert-StableBounds $control $fixed[$control]
+                if (-not (Test-VisibleInPanel $control)) { throw 'Paging hid a fixed control.' }
+            }
+            if ($archiveTitle.Text -notlike '*20 Dec 2026' -or $archiveCells[1].value.AccessibleName -ne 'KU2. Pending' -or
+                $archivePager.next.Enabled -or -not $archivePager.prev.Enabled -or $archivePager.label.Text -ne '2 / 2' -or
+                $archiveState.Text -notlike '*3 of 4' -or $archiveButton.Tag -ne 'known' -or $form.Bounds -ne $open -or $sent.Count) {
+                throw 'Archive navigation lost the selected date, moved the window or affected sync.'
+            }
+            Invoke-DetailsClick $archivePager.prev
+            if ($archiveTitle.Text -notlike '*13 Dec 2026') { throw 'The earlier date is not reachable.' }
+            Invoke-DetailsClick $archivePager.next
+            $ui.status.archive = $archiveFixture
+            Show-Status
+            if ($archiveTitle.Text -notlike '*20 Dec 2026' -or (Test-VisibleInPanel $archivePager.next) -or
+                (Test-VisibleInPanel $archivePager.prev) -or (Test-VisibleInPanel $archivePager.label)) {
+                throw 'A single archive date retained pagination.'
+            }
+            $ui.status.archive = $twoDays
+            Show-Status
+            if ($archiveTitle.Text -notlike '*20 Dec 2026') { throw 'Polling changed the selected archive date.' }
+            Invoke-DetailsClick $detailsToggle
+            $ui.status.archive = $null
+            Show-Status
+            Invoke-DetailsClick $detailsToggle
+            if ((Test-VisibleInPanel $archiveStrip) -or (Test-VisibleInPanel $archivePager.next) -or
+                ($width -eq 1040 -and $form.DetailsHeight -ne 132)) { throw 'Disabled archive reserved space.' }
+            Invoke-DetailsClick $detailsToggle
+        }
+    }
+    # FitDisplay changes the panel DPI, but Windows still draws the native
+    # title bar and borders at the runner's DPI. Give the 96 DPI fixture the
+    # same 680 client pixels (720 minus 40 for the frame) on every runner.
+    $booth = [Drawing.Rectangle]::new(0,0,1366,(680 + $frameHeight))
+    $short = [Drawing.Rectangle]::new(0,0,1366,(649 + $frameHeight))
+    foreach ($work in $booth,$short) {
+        $form.FitDisplay(96,$work,[Drawing.Point]::Empty)
+        $form.ClientSize = [Drawing.Size]::new(1024,560)
+        $form.PerformLayout()
+        $ui.status.archive = $twoDays
+        Show-Status
+        Invoke-DetailsClick $detailsToggle
+        Assert-DetailsPage
+        if (-not $work.Contains($form.Bounds) -or -not (Test-VisibleInPanel $archiveStrip)) {
+            throw 'Archive details did not fit the booth.'
+        }
+        if ($work -eq $booth) {
+            if ((Test-VisibleInPanel $detailPager.next) -or -not (Test-VisibleInPanel $summaryRows[5].value)) {
+                throw 'The standard booth hid setup checks.'
+            }
+        } else {
+            if (-not (Test-VisibleInPanel $detailPager.next)) { throw 'Short booth cannot page setup checks.' }
+            Invoke-DetailsClick $detailPager.next
+            Invoke-DetailsClick $detailPager.next
+            Assert-DetailsPage
+            if (-not (Test-VisibleInPanel $summaryRows[5].value)) { throw 'Last setup check is unreachable.' }
+        }
+        Invoke-DetailsClick $detailsToggle
+    }
+    $ui.status.archive = $null
+    $ui.setup = $oldSetup
+    Write-Output 'Independent archive paging, status refresh and hidden strip checks passed.'
+    $appearance = 'Day'
     $route = @{ local = 'ready'; public = 'ready'; local_checked_at = [DateTimeOffset]::UtcNow; public_checked_at = [DateTimeOffset]::UtcNow.AddMinutes(-4) }
     if ((Get-RouteDisplay $route 'Local').check -ne 'passed' -or (Get-RouteDisplay $route 'Public').check -ne 'pending' -or
         (Get-RouteDisplay $checks.admin 'Public').check -ne 'failed') { throw 'Stale, successful and failed routes must be distinct.' }
@@ -497,7 +742,7 @@ try {
     }
     # With room to grow, toggling should keep every control above the new
     # content in place, even when the panel is taller than its default size.
-    $form.FitDisplay(96,[Drawing.Rectangle]::new(0,0,1366,720),[Drawing.Point]::Empty)
+    $form.FitDisplay(96,$booth,[Drawing.Point]::Empty)
     # Request outer bounds for sizes beyond the runner's native desktop.
     # ClientSize can cache an unattainable width until the next height change.
     $frameSize = [Drawing.Size]::Subtract($form.Size, $form.ClientSize)
@@ -622,11 +867,11 @@ try {
             $height = if ($width -eq 1024) { 560 } else { 590 }
             $form.Size = [Drawing.Size]::Add([Drawing.Size]::new($width,$height), $frameSize)
             $form.PerformLayout()
-            $snapshot = @{ state = 'standby'; handoff = @{ text = 'unavailable' } }
+            $snapshot = @{ state = 'standby' }
             $ui.status = @{ phase = 'running'; fresh = $true; snapshot = $snapshot; routes = @{} }
             Show-Status
             if ($stageList[1].Text -cne 'Before KU1' -or $statusHeading.Text -cne 'Go to the Admin Dashboard' -or
-                $serverLamp.AccessibleName -ne 'Server on' -or $summaryRows[6].value.Text -cne 'Unavailable' -or
+                $serverLamp.AccessibleName -ne 'Server on' -or (Format-PanelStatus 'unavailable') -cne 'Unavailable' -or (Test-VisibleInPanel $archiveButton) -or
                 $summaryRows[0].key.Text -notlike 'Public Viewer*' -or $summaryRows[5].key.Text -notlike 'Local Verifier*') {
                 throw 'Standby lost the KU1 prompt or status capitalization.'
             }

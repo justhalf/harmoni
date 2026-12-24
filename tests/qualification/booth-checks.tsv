@@ -1,0 +1,110 @@
+Suite	Check	Related
+admin	src/__tests__/WebUpdate.test.tsx / Live web releases > keeps draft text and focus, and remembers dismissal for the same asset	R06
+admin	src/__tests__/WebUpdate.test.tsx / Live web releases > tracks CSS-only updates and dismissal per page even when the script URL stays the same	R06
+admin	src/__tests__/WebUpdate.test.tsx / Live web releases > ignores access challenges, transient errors and incorrect roles, then reflects an update and rollback	R06
+admin	src/__tests__/WebUpdate.test.tsx / Live web releases > skips development modules and stops polling when no metadata is available	R06
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > resumes KU1 by ID without starting the suggested next service	R03
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > resumes KU2 by ID without starting the suggested next service	R03
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > offers Resume only for an eligible ended KU confirmed by the booth	R03
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > reviews public audio before Resume and rejects a stale confirmation for the same KU	R03
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > does not fall back to an unscoped feed when resolution returns 404	R05
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > does not fall back to an unscoped feed when resolution returns 405	R05
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > loads the closed booth snapshot once even with old delivery settings and a saved subscription	R05 R08
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > reconnects live KU2 through the booth without fetching an archive or KU1	R05
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > keeps only a matching, unexpired tab snapshot during a booth outage	R05
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > automatically resumes 'KU1' at its saved position without repeating speech	R03 R05
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > automatically resumes 'KU2' at its saved position without repeating speech	R03 R05
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > resumes an ended service after reload with the reader at 0 px	R03 R05
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > resumes an ended service after reload with the reader at 240 px	R03 R05
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > finishes replay across an End and Resume missed by a disconnected reader	R03 R05
+verifier	src/__tests__/App.test.tsx / Closed services > shows a read-only ended transcript without contacting an archive	R03 R08
+verifier	src/__tests__/App.test.tsx / Closed services > shows a read-only interrupted transcript without contacting an archive	R03 R08
+verifier	src/__tests__/App.test.tsx / Closed services > unlocks the existing draft when the same service resumes without automatically publishing it	R03
+server	tests.test_archive_d1 / test_checks_cannot_claim_or_accept_wrong_identity	T08 T09
+server	tests.test_archive_d1 / test_live_deltas_and_day_proof	T02 T05
+server	tests.test_archive_d1 / test_day_after_lost_response_is_not_replayed	T06
+server	tests.test_archive_d1 / test_stopped_sync_finishes_only_missing_day_after_expiry	T05 T06 T09
+server	tests.test_archive_d1 / test_changed_authority_or_review_blocks_staged_data	T09 T10
+server	tests.test_archive_d1 / test_no_receipt_for_wrong_parent_or_changed_bytes	T08 T09
+server	tests.test_archive_d1 / test_untrusted_http_failure[429-body0-pending]	T08
+server	tests.test_archive_d1 / test_untrusted_http_failure[403-body1-attention]	T08
+server	tests.test_archive_d1 / test_untrusted_http_failure[503-body2-pending]	T08
+server	tests.test_archive_d1 / test_untrusted_http_failure[302-body3-pending]	T08
+server	tests.test_archive_d1 / test_untrusted_http_failure[200-body4-pending]	T08
+server	tests.test_archive_d1 / test_untrusted_http_failure[200-body5-pending]	T08
+server	tests.test_archive_d1 / test_rotation_invalidates_stale_session_and_proof	T08 T09
+server	tests.test_archive_d1 / test_live_owner_exclusion_and_single_release_for_two_days	T09 T11
+server	tests.test_archive_d1 / test_oversized_projection_and_cancel_during_upload	T08 T12
+server	tests.test_archive_d1 / test_offline_provisioning_emits_bound_verifier_once	T08
+server	tests.test_archive_d1 / test_complete_day_can_follow_a_skipped_handoff	T11
+server	tests.test_archive_d1 / test_live_release_confirms_only_complete_days[added]	T10 T11
+server	tests.test_archive_d1 / test_live_release_confirms_only_complete_days[held]	T10 T11
+server	tests.test_archive_d1 / test_live_release_confirms_only_complete_days[omitted]	T10 T11
+server	tests.test_archive_d1 / test_live_release_confirms_only_complete_days[revised]	T10 T11
+server	tests.test_archive_journal / test_off_prepared_no_backfill_or_retarget	T01
+server	tests.test_archive_journal / test_pending_bytes_replay_then_followup_and_no_secrets	T05 T06
+server	tests.test_archive_journal / test_partial_day_receipt_and_offline_reopen	T02 T05
+server	tests.test_archive_journal / test_later_day_cannot_hide_old_gap_or_error	T11
+server	tests.test_archive_journal / test_mutation_and_journal_rollback_together	T02
+server	tests.test_archive_journal / test_flags_verifier_revocation_and_interruption	T10
+server	tests.test_archive_journal / test_digest_tampering_rejected	T08
+server	tests.test_archive_journal / test_late_revocation_invalidates_handoff[False]	T10
+server	tests.test_archive_journal / test_late_revocation_invalidates_handoff[True]	T10
+server	tests.test_archive_journal / test_settings_recheck_and_retry_after_survive_restart	T08
+server	tests.test_archive_journal / test_damaged_confirmation_cannot_show_success_or_supply_a_parent	T06 T08
+server	tests.test_archive_journal / test_upgrade_preserves_old_data_without_replaying_it	R08 T01
+server	tests.test_archive_journal / test_single_character_code_works_for_archived_and_live_services	T02
+server	tests.test_archive_sync / test_stopped_partial_and_persistent_confirmation	T02 T05
+server	tests.test_archive_sync / test_lost_day_reply_reconciles_without_writes	T06
+server	tests.test_archive_sync / test_stale_target_yield_and_single_writer	T07 T12
+server	tests.test_archive_sync / test_retry_delay_and_credential_recheck	T08
+server	tests.test_archive_sync / test_public_probe_is_run_specific	T04 T09
+server	tests.test_archive_sync / test_live_handoff	T02 T04
+server	tests.test_archive_sync / test_only_anonymous_viewer_can_check_readiness	T04
+server	tests.test_archive_sync / test_d1_down_during_shutdown_recovers_without_worker	T03 T04
+server	tests.test_archive_sync / test_recover_interruption_after_a_confirmed_day	T10
+server	tests.test_archive_sync / test_stopped_sync_leaves_only_incomplete_date_pending	T11
+server	tests.test_archive_sync / test_resume_keeps_one_archive_service[KU1]	T02 T06
+server	tests.test_archive_sync / test_resume_keeps_one_archive_service[KU2]	T02 T06
+server	tests.test_audience_passphrase / test_real_app_keeps_the_dashboard_change_after_a_process_restart	R05
+server	tests.test_audience_passphrase / test_new_booth_uses_one_default_across_concurrent_starts	R01
+server	tests.test_live_runtime / test_final_archive_failure_does_not_block_local_stop[None]	T03
+server	tests.test_live_runtime / test_final_archive_failure_does_not_block_local_stop[failure1]	T03
+server	tests.test_live_runtime / test_final_archive_failure_does_not_block_local_stop[failure2]	T03
+server	tests.test_live_runtime / test_live_correction_replays_to_same_service_and_local_controls_keep_scope	R03
+server	tests.test_live_runtime / test_retired_archive_and_delivery_endpoints_are_absent	R05 R08
+server	tests.test_main.TestHealth / test_health_returns_status	R02
+server	tests.test_main / test_dotenv_cannot_enable_live_archive	R08
+server	tests.test_private_rehearsal / test_private_mixer_translation_uses_only_the_rehearsal_queue	R03
+server	tests.test_recording_outcomes.RecordingOutcomes / test_missing_segment_prevents_safe_even_with_another_good_export	R04
+server	tests.test_recording_outcomes.RecordingOutcomes / test_new_run_after_skip_starts_on_standby_with_old_recording_intact	R03 R04
+server	tests.test_recording_outcomes.RecordingOutcomes / test_no_file_and_write_gap_survive_next_service_and_restart	R04
+server	tests.test_recording_outcomes.RecordingOutcomes / test_crash_before_first_resumed_frame_keeps_recording_incomplete	R03 R04
+server	tests.test_recording_outcomes.RecordingOutcomes / test_pending_export_retry_cannot_finalize_resumed_audio	R03 R04
+server	tests.test_recording_outcomes.RecordingOutcomes / test_resume_keeps_the_first_recording_and_replaces_sealed_subtitles	R03 R04
+server	tests.test_recording_outcomes.RecordingOutcomes / test_resume_without_new_audio_cannot_mask_a_missing_capture	R03 R04
+server	tests.test_uninstall_export / test_changed_copy_plan_cannot_widen_deletion	R07
+server	tests.test_uninstall_export / test_empty_booth_and_unreadable_database	R07
+server	tests.test_uninstall_export / test_interrupted_copy_resumes	R07
+server	tests.test_uninstall_export / test_read_only_review_and_kept_history	R07
+server	tests.test_uninstall_export / test_retry_after_operator_cleanup	R07
+server	tests.test_uninstall_export / test_same_history_without_our_receipt_is_a_collision	R07
+server	tests.test_uninstall_export / test_unbound_receipt_rechecks_source_folders_and_files[False]	R07
+server	tests.test_uninstall_export / test_unbound_receipt_rechecks_source_folders_and_files[True]	R07
+server	tests.test_uninstall_export / test_unfinished_and_playable_files_move_then_resume	R07
+server	tests.test_uninstall_export / test_unsafe_destination[ancestor]	R07
+server	tests.test_uninstall_export / test_unsafe_destination[collision]	R07
+server	tests.test_uninstall_export / test_unsafe_destination[history]	R07
+server	tests.test_uninstall_export / test_unsafe_destination[inside]	R07
+server	tests.test_uninstall_export / test_unsafe_destination[link]	R07
+server	tests.test_uninstall_export / test_unsafe_destination[program]	R07
+server	tests.test_uninstall_export / test_wal_committed_edits_and_changed_snapshot	R07
+server	tests.test_service_store_api / test_overnight_start_closes_previous_day_atomically[KU1]	R03 R04
+server	tests.test_service_store_api / test_overnight_start_closes_previous_day_atomically[KU2]	R03 R04
+server	tests.test_service_store_api / test_overnight_start_leaves_interrupted_day_pending	R03 R04
+server	tests.test_service_store_api / test_resume_preserves_review_and_attendance_across_cutoff[KU1]	R03
+server	tests.test_service_store_api / test_resume_preserves_review_and_attendance_across_cutoff[KU2]	R03
+server	tests.test_service_store_api / test_resume_marker_counts_draining_and_repeated_stops_before_speech	R03
+server	tests.test_service_store_api / test_resume_rejects_earlier_custom_interrupted_and_closed_services	R03
+server	tests.test_service_store_api / test_resume_and_next_booth_decision_are_mutually_exclusive[start]	R03 R04
+server	tests.test_service_store_api / test_resume_and_next_booth_decision_are_mutually_exclusive[shutdown]	R03 R04

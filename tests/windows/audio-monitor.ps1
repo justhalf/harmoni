@@ -7,6 +7,9 @@ $common = (Resolve-Path (Join-Path $launcher 'Common.ps1')).Path
 $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($common, [ref]$null, [ref]$errors)
 if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
+# Use the same child-process environment filter as the installed audio helper.
+$filter = ($ast.EndBlock.Statements | Where-Object Name -eq 'Clear-BoothArchiveEnvironment').Extent.Text
+. ([scriptblock]::Create($filter))
 $source = ($ast.EndBlock.Statements | Where-Object Name -eq 'Start-AudioHelper').Extent.Text
 $fixtureDir = $PSScriptRoot
 $fixture = (Resolve-Path (Join-Path $fixtureDir 'audio_fixture.py')).Path
@@ -16,7 +19,7 @@ if ($source.Contains('audio_setup.py') -or -not $source.Contains('$fixture,')) {
     throw 'Refusing to run the helper without the synthetic audio fixture.'
 }
 . ([scriptblock]::Create($source))
-$PythonPath = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+$PythonPath = (Get-Command python -CommandType Application | Select-Object -First 1).Source
 $OperatorRoot = $fixtureDir
 
 function Wait-AudioReply($Probe) {
@@ -24,7 +27,11 @@ function Wait-AudioReply($Probe) {
     Receive-InputProbe $Probe
 }
 
-$probe = Start-InputProbe 'list'
+$previousProfile = $env:HARMONI_D1_PROFILE
+try {
+    $env:HARMONI_D1_PROFILE = 'synthetic-archive-profile'
+    $probe = Start-InputProbe 'list'
+} finally { $env:HARMONI_D1_PROFILE = $previousProfile }
 try {
     $devices = (Wait-AudioReply $probe).devices
     if ($devices.Count -ne 3 -or $devices[0].name -cne ('Mixer ' + [char]0x03bb)) {

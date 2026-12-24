@@ -79,7 +79,6 @@ def upstream_runs(monkeypatch: pytest.MonkeyPatch, rehearsal_client: TestClient)
         return AsyncSonioxClient(**options, trust_env=False)
 
     monkeypatch.setattr(soniox_client, "AsyncSonioxClient", connect_to_provider)
-    monkeypatch.setattr(soniox_client, "SONIOX_API_KEY", "local-test-key")
     try:
         yield runs
     finally:
@@ -107,9 +106,20 @@ def get_access_token(client: TestClient) -> str:
     return response.json()["access_token"]
 
 
+def file_request(token: str, sample: str = "test sermon.wav") -> dict:
+    return {"access_token": token, "source": {"type": "file", "sample_id": sample}}
+
+
+def next_caption(socket) -> dict:
+    message = socket.receive_json()
+    while message.get("type") == "meter":
+        message = socket.receive_json()
+    return message
+
+
 def test_public_passphrase_cannot_open_rehearsal(rehearsal_client: TestClient) -> None:
     with rehearsal_client.websocket_connect("/ws/admin/rehearsal") as socket:
-        socket.send_json({"token": main.session_state.admin_token, "filename": "test sermon.wav"})
+        socket.send_json(file_request(main.session_state.admin_token))
         with pytest.raises(WebSocketDisconnect) as disconnect:
             socket.receive_json()
         assert disconnect.value.code == 1008
@@ -125,15 +135,16 @@ def test_rehearsal_runs_from_first_audio_frame_without_publishing_to_listeners(
     token = get_access_token(rehearsal_client)
     before = main.session_state.model_dump()
 
-    with rehearsal_client.websocket_connect("/ws/listen") as audience:
-        audience.send_json({"token": main.session_state.admin_token})
-        assert audience.receive_json()["caption_state"] == "standby"
+    with rehearsal_client.websocket_connect("/ws/admin/captions") as captions:
+        captions.send_json({"token": token})
+        assert captions.receive_json()["caption_state"] == "standby"
+        assert captions.receive_json()["tokens"] == []
         for _ in range(2):
             with rehearsal_client.websocket_connect("/ws/admin/rehearsal") as socket:
-                socket.send_json({"token": token, "filename": "test sermon.wav"})
+                socket.send_json(file_request(token))
                 assert socket.receive_json()["caption_state"] == "starting"
                 assert socket.receive_json()["caption_state"] == "live"
-                assert socket.receive_json()["tokens"][0]["text"] == "Private sample caption"
+                assert next_caption(socket)["tokens"][0]["text"] == "Private sample caption"
                 assert socket.receive_json()["caption_state"] == "ended"
                 with pytest.raises(WebSocketDisconnect) as disconnect:
                     socket.receive_json()
@@ -141,7 +152,7 @@ def test_rehearsal_runs_from_first_audio_frame_without_publishing_to_listeners(
 
         public_caption = {"tokens": [{"text": "Public caption", "is_final": True}]}
         rehearsal_client.portal.call(main.manager.broadcast, public_caption)
-        assert audience.receive_json() == public_caption
+        assert captions.receive_json() == public_caption
 
     assert main.session_state.model_dump() == before
     assert len(upstream_runs) == 2
@@ -159,19 +170,22 @@ def test_an_active_rehearsal_yields_when_a_live_service_starts(
     main.session_state.audio_device_index = None
 
     with rehearsal_client.websocket_connect("/ws/admin/rehearsal") as socket:
-        socket.send_json({"token": token, "filename": "test sermon.wav"})
+        socket.send_json(file_request(token))
         assert socket.receive_json()["caption_state"] == "starting"
         assert socket.receive_json()["caption_state"] == "live"
 
+        headers = {"Authorization": f"Bearer {token}"}
+        status = rehearsal_client.get("/api/admin/service-status", headers=headers).json()
+        service = rehearsal_client.post("/api/admin/services", headers=headers, json={"name": "Sunday service"}).json()
         start = rehearsal_client.post(
-            "/api/admin/session/toggle",
-            headers={"Authorization": f"Bearer {token}"},
-            json={"session_name": "Sunday service", "active": True},
+            "/api/admin/session/toggle", headers=headers,
+            json={"active": True, "service_id": service["service_id"], "run_id": status["run_id"],
+                  "expected_sequence": status["sequence"], "action_id": "start", "allow_end_rehearsal": True},
         )
         assert start.status_code == 200
         assert start.json()["status"] == "started"
         assert upstream_runs[0].sent_final
-        assert socket.receive_json()["tokens"][0]["text"] == "Private sample caption"
+        assert next_caption(socket)["tokens"][0]["text"] == "Private sample caption"
         assert socket.receive_json() == {
             "type": "error", "detail": "Rehearsal stopped so the live service could start.",
         }
@@ -186,18 +200,18 @@ def test_rehearsal_stop_returns_its_final_caption_and_a_second_admin_cannot_join
     contents = write_sample(monkeypatch, tmp_path, frames=10 * 16000)
     token = get_access_token(rehearsal_client)
     with rehearsal_client.websocket_connect("/ws/admin/rehearsal") as primary:
-        primary.send_json({"token": token, "filename": "test sermon.wav"})
+        primary.send_json(file_request(token))
         assert primary.receive_json()["caption_state"] == "starting"
         assert primary.receive_json()["caption_state"] == "live"
 
         with rehearsal_client.websocket_connect("/ws/admin/rehearsal") as second:
-            second.send_json({"token": token, "filename": "test sermon.wav"})
+            second.send_json(file_request(token))
             assert second.receive_json() == {
                 "type": "error", "detail": "Another private rehearsal is already running.",
             }
 
         primary.send_json({"type": "stop"})
-        assert primary.receive_json()["tokens"][0]["text"] == "Private sample caption"
+        assert next_caption(primary)["tokens"][0]["text"] == "Private sample caption"
         assert primary.receive_json()["caption_state"] == "ended"
 
     assert len(upstream_runs) == 1
@@ -214,7 +228,7 @@ def test_rehearsal_reports_an_unavailable_sample_without_opening_soniox(
     monkeypatch.setattr(audio_samples, "AUDIO_SAMPLES_DIR", tmp_path)
     token = get_access_token(rehearsal_client)
     with rehearsal_client.websocket_connect("/ws/admin/rehearsal") as socket:
-        socket.send_json({"token": token, "filename": "missing sample.wav"})
+        socket.send_json(file_request(token, "missing sample.wav"))
         assert socket.receive_json()["caption_state"] == "starting"
         assert socket.receive_json()["detail"] == "Could not open the selected audio sample."
     assert upstream_runs == []
@@ -224,7 +238,7 @@ def test_rehearsal_waits_for_live_provider_to_connect(rehearsal_client: TestClie
     token = get_access_token(rehearsal_client)
     main.session_state.soniox_activated = True
     with rehearsal_client.websocket_connect("/ws/admin/rehearsal") as socket:
-        socket.send_json({"token": token, "filename": "test sermon.wav"})
+        socket.send_json(file_request(token))
         assert socket.receive_json() == {
             "type": "error", "detail": "Wait for the live service to connect before starting a rehearsal.",
         }
@@ -236,7 +250,7 @@ def test_live_production_refuses_new_rehearsal(rehearsal_client: TestClient) -> 
     main.session_state.soniox_activated = True
     main.session_state.soniox_connected = True
     with rehearsal_client.websocket_connect("/ws/admin/rehearsal") as socket:
-        socket.send_json({"token": token, "filename": "test sermon.wav"})
+        socket.send_json(file_request(token))
         assert socket.receive_json() == {
             "type": "error", "detail": "End the live service before starting a private rehearsal.",
         }
@@ -253,9 +267,10 @@ def test_mixer_meter_reports_current_levels_without_starting_a_rehearsal(
         main.session_state.audio_input_levels = levels
         main.session_state.audio_last_received_ts = time.time()
 
-    with rehearsal_client.websocket_connect("/ws/listen") as audience:
-        audience.send_json({"token": main.session_state.admin_token})
-        assert audience.receive_json()["caption_state"] == "standby"
+    with rehearsal_client.websocket_connect("/ws/admin/captions") as captions:
+        captions.send_json({"token": token})
+        assert captions.receive_json()["caption_state"] == "standby"
+        assert captions.receive_json()["tokens"] == []
         with rehearsal_client.websocket_connect("/ws/admin/rehearsal") as meter:
             meter.send_json({"access_token": token, "source": {"type": "mixer"}, "meter_only": True})
             assert meter.receive_json() == {"type": "meter", "signal": "waiting", "level": 0, "levels": []}
@@ -269,12 +284,32 @@ def test_mixer_meter_reports_current_levels_without_starting_a_rehearsal(
             assert disconnect.value.code == 1000
         public_caption = {"tokens": [{"text": "The public stream stayed open", "is_final": True}]}
         rehearsal_client.portal.call(main.manager.broadcast, public_caption)
-        assert audience.receive_json() == public_caption
+        assert captions.receive_json() == public_caption
 
     assert not main.session_state.soniox_activated
     assert main.session_state.rehearsal_queue is None
     assert main.store.services() == services_before
     assert upstream_runs == []
+
+
+def test_private_mixer_translation_uses_only_the_rehearsal_queue(
+    rehearsal_client: TestClient, upstream_runs: list[UpstreamRun],
+) -> None:
+    token = get_access_token(rehearsal_client)
+    main.session_state.audio_device_index = None
+    pcm = b"\x10\x04" * 1024
+    with rehearsal_client.websocket_connect("/ws/admin/rehearsal") as socket:
+        socket.send_json({"access_token": token, "source": {"type": "mixer"}})
+        assert socket.receive_json()["caption_state"] == "starting"
+        assert socket.receive_json()["caption_state"] == "live"
+        rehearsal_client.portal.call(main.session_state.rehearsal_queue.put, pcm)
+        assert socket.receive_json()["signal"] == "moving"
+        socket.send_json({"type": "stop"})
+        assert socket.receive_json()["tokens"][0]["text"] == "Private sample caption"
+        assert socket.receive_json()["caption_state"] == "ended"
+    assert upstream_runs[0].chunks == [pcm]
+    assert main.session_state.rehearsal_queue is None
+    assert not main.store.services()
 
 
 def test_recording_meter_is_private_and_does_not_advance_the_rehearsal_file(
@@ -305,6 +340,7 @@ def test_recording_meter_is_private_and_does_not_advance_the_rehearsal_file(
             except WebSocketDisconnect as disconnect:
                 assert disconnect.code == 1000
                 break
+    assert any(message.get("type") == "meter" for message in captions)
     assert captions[-1]["caption_state"] == "ended"
     assert len(upstream_runs) == 1
     assert b"".join(upstream_runs[0].chunks) == contents

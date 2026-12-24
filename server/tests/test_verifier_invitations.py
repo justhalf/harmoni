@@ -21,9 +21,9 @@ def _legacy_invites(store, service, person):
     for ordinal, code in enumerate(("ABCD-EFGH-JKLM", "MNPQ-RSTU-VWXY")):
         with store.transaction() as db:
             db.execute(
-                """INSERT INTO invitations(invitation_id,service_id,verifier_id,digest,expires_at)
-                   VALUES (?,?,?,?,?)""",
-                (f"legacy-{ordinal}", service, person, _encode_invite(code), _now() + 60),
+                """INSERT INTO invitations(invitation_id,service_id,verifier_id,digest,expires_at,created_at,purpose)
+                   VALUES (?,?,?,?,?,?,'first_access')""",
+                (f"legacy-{ordinal}", service, person, _encode_invite(code), _now() + 60, _now()),
             )
     return ServiceStore(store.path, invitation_keys=KEYS, invitation_key_id="first")
 
@@ -146,33 +146,32 @@ def test_explicit_key_revocation_invalidates_only_that_keys_pending_codes(roster
 
 def test_legacy_issued_codes_can_be_spent_and_first_accept_closes_siblings(roster):
     store, service, person = roster
-    migrated = _legacy_invites(store, service, person)
-    listed = migrated.invitations(service)["invitations"]
+    reopened = _legacy_invites(store, service, person)
+    listed = reopened.invitations(service)["invitations"]
     assert len(listed) == 2
-    assert all(row["created_at"] == row["expires_at"] - 20 * 60 for row in listed)
     assert all(row["legacy"] and row["pending_count"] == 2 and not row["revealable"] for row in listed)
-    same = migrated.invite(service, person, purpose="first_access")
+    same = reopened.invite(service, person, purpose="first_access")
     assert same["invitation_id"] in {"legacy-0", "legacy-1"}
     assert "verification_code" not in same
     with pytest.raises(DomainError, match="multiple pending"):
-        migrated.withdraw_invitation(service, "legacy-0")
-    migrated.accept_invitation("ABCD-EFGH-JKLM")
-    _assert_rejected(migrated, "MNPQ-RSTU-VWXY")
-    assert {row["state"] for row in migrated.invitations(service)["invitations"]} == {"accepted", "closed"}
+        reopened.withdraw_invitation(service, "legacy-0")
+    reopened.accept_invitation("ABCD-EFGH-JKLM")
+    _assert_rejected(reopened, "MNPQ-RSTU-VWXY")
+    assert {row["state"] for row in reopened.invitations(service)["invitations"]} == {"accepted", "closed"}
 
 
 @pytest.mark.parametrize("replace", [False, True])
 def test_legacy_bulk_change_ends_all_pending_credentials(roster, replace):
     store, service, person = roster
-    migrated = _legacy_invites(store, service, person)
+    reopened = _legacy_invites(store, service, person)
     if replace:
-        migrated.replace_invitation(service, "legacy-0", action_id="replace-all", expected_version=0, all_pending=True)
+        reopened.replace_invitation(service, "legacy-0", action_id="replace-all", expected_version=0, all_pending=True)
     else:
-        migrated.withdraw_invitation(service, "legacy-0", expected_version=0, all_pending=True)
-        migrated.withdraw_invitation(service, "legacy-0", expected_version=0, all_pending=True)
+        reopened.withdraw_invitation(service, "legacy-0", expected_version=0, all_pending=True)
+        reopened.withdraw_invitation(service, "legacy-0", expected_version=0, all_pending=True)
     for code in ("ABCD-EFGH-JKLM", "MNPQ-RSTU-VWXY"):
-        _assert_rejected(migrated, code)
-    rows = migrated.invitations(service)["invitations"]
+        _assert_rejected(reopened, code)
+    rows = reopened.invitations(service)["invitations"]
     assert sum(row["state"] == "pending" for row in rows) == int(replace)
     assert {row["state"] for row in rows if row["legacy"]} == {"replaced" if replace else "withdrawn"}
 

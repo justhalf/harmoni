@@ -1,3 +1,38 @@
+# 09A booth qualification
+
+Use the worksheet definitions from the same revision as the installer. Keep previous runs with their original definitions. Use [booth-cases.tsv](booth-cases.tsv) for a fresh run on the candidate. Keep all production credentials and profiles out of the rehearsal. The worksheet tracks evidence only. It does not run the installer or contact the booth.
+
+1. Repeat the [Control Panel and Admin checks](../../docs/service-desk-qualification.md) and applicable [A–H cases](cases.tsv), including A03, B01–B03, G01–G14, H04, H08 and H12. Keep these results separate from RC16.
+2. Run **R01–R08** with archive off and the Worker absent. Repeat with archive traffic blocked. Capture attempted requests in both booth and browsers, including failed calls. Require zero archive attempts. Retain GitHub, the normal tunnel and Soniox. For R01, verify a clean Windows installation with a fresh database. Record pre-release upgrades and migration as out of scope in Observed. Check repair and uninstall on the new installation. Rehearse with the real mixer, recordings and cellular phones. Include KU1 only, both KUs, a custom service and restart.
+3. Run **T01–T12** with intercepted requests and synthetic data only. Fail the test if a request escapes the fixture. Vary D1 and Worker availability independently. Include every sync status in the panel display matrix, a panel restart, recording errors and local shutdown. Keep destructive recovery drills on disposable Windows hosts.
+
+The 09A worksheet instructions use Python 3.12. For the Windows application build, follow the [developer setup](../../README.md#developer-setup) with Python 3.13. Run these commands from the candidate source root in PowerShell. Verify the installer against the trusted release record first. Use the matching build commit and replace the example installer path.
+
+```powershell
+$revision = git rev-parse HEAD
+$setup = '../candidate/GPBB-Harmoni-Setup-VERSION-win-x64.exe'
+New-Item -ItemType Directory -Path ../booth-evidence
+python tests/qualification/booth.py prepare ../booth-evidence/09A.tsv --revision $revision --setup $setup
+```
+
+In the private UTF-8 tab-separated worksheet, edit only the columns from `Result` through `EvidenceFile`. Supply actual observations, tester, date (YYYY-MM-DD), environment, redacted run and operation IDs, owner generation and cutoff. Use `n/a` for inapplicable metadata. Reference a nonempty, redacted screenshot or log by relative path inside the evidence directory. Never include tokens, passphrases or service content.
+
+Use `Pass`, `Fail`, `Blocked` or `Pending`. Blank results are pending. Each A row needs automated proof. Each H row needs separate human observations. Verify all 34 rows against the same build.
+
+```powershell
+python tests/qualification/booth.py check ../booth-evidence/09A.tsv --revision $revision --setup $setup
+```
+
+Exit 0 means all 20 cases have recorded passes. Exit 1 means outstanding results. Exit 2 means an invalid worksheet, build mismatch or file error. Review the evidence and the separate PR #3 checks before sign-off. For the A–H checklist, A means automated evidence, H means human observation and A+H requires both. Check real port contention (A05), shortcut activation (B04) and cancellation of the actual skip dialog (G12) on the installed candidate as well as in fixtures. Repeat T01–T12 separately during 09B before enabling the archive.
+
+## Current test mappings
+
+[checks.tsv](checks.tsv) maps each application JUnit identity to related A–H scenarios in [cases.tsv](cases.tsv). [booth-checks.tsv](booth-checks.tsv) adds the relevant R and T cases from [booth-cases.tsv](booth-cases.tsv) for the subset supporting 09A. Keep those IDs separate because the service-day report accepts only A–H. For example, H08 concerns the local shutdown decision, while T03 exercises the D1 outage during that decision. A related check can cover just one part of a scenario. It cannot supply an installed result or human observation.
+
+To verify a change, collect pytest JUnit XML from the repository root with `python -m pytest server/tests --junitxml=server.xml`. In each app run `npm test -- --reporter=junit --outputFile=results.xml`. Keep these local results out of commits. Compare each suite and exact `classname / name` pair with the map in both directions. Preserve parameter values, punctuation and spaces. Reject duplicates, obsolete entries and unknown scenario IDs. At this revision the application suites comprise 211 server, 68 Admin, 38 Viewer and 38 Verifier checks.
+
+The five tests in `test_booth.py` check the worksheet itself separately. They verify pending status and overwrite protection, distinct human evidence, build identity, complete unique rows and nonempty evidence files. Run them with `python -m unittest discover -s tests/qualification -p test_booth.py`. Use the matching RC16 checkout for historical reporting.
+
 # RC16 booth qualification
 
 For a current build, follow the [Control Panel and Admin checks](../../docs/service-desk-qualification.md) and use [cases.tsv](cases.tsv) for a fresh rehearsal. The worksheet includes the current manual startup and tab handover steps. The collector, probe and historical findings below are pinned to RC16. To reproduce that run, use the matching checkout and its original worksheet.

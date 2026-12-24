@@ -1,10 +1,12 @@
 # Windows setup
 
+Start on a clean Windows installation with a fresh Harmoni database. [Prepare the booth](booth-archive.md) before reusing the tunnel. This pilot does not support in-place upgrades or data migration from earlier test builds. Leave the online archive off.
+
 Sign in to the Windows account the AV team will use. Have the GPBB Cloudflare connector token, Soniox project key and mixer ready. The installer includes nginx and cloudflared.
 
 ## Install Harmoni
 
-1. Download the x64 installer and its SHA-256 checksum from [Windows releases](https://github.com/justhalf/harmoni/releases). Verify the checksum, then double-click **GPBB-Harmoni-Setup-…-win-x64.exe**.
+1. For rehearsal, get the x64 installer and its matching SHA-256 checksum from the candidate’s [Windows workflow](https://github.com/justhalf/harmoni/actions/workflows/windows-package.yml). Use [Windows releases](https://github.com/justhalf/harmoni/releases) for a qualified stable build. Verify the checksum, then double-click **GPBB-Harmoni-Setup-…-win-x64.exe**.
 2. Choose **Next**. Check the Windows account and keep the suggested folder or browse to a dedicated, empty local folder. Choose **Next → Install**. A maintainer can approve the Windows prompt.
 3. At **Installation complete**, leave **Open the Harmoni Control Panel when I finish** selected and choose **Finish**.
 
@@ -41,4 +43,16 @@ The [example profile](../deploy/windows/site-profile.example.json) defines local
 
 ## Audience access and recovery
 
-Harmoni creates an audience passphrase for a new booth. To manage it separately, stop hosting and open **Maintenance → Audience passphrase**. This screen shows the passphrase in plain text. Keep it private. The current passphrase survives restarts. While hosting, use **Admin → Audience passphrase → Change passphrase**. When restoring the database to a different PC or profile, use **Maintenance → Set access** to restore unreadable credentials. If the audience passphrase cannot be read, enter a new one in **Audience passphrase**, choose **Save passphrase**, confirm the replacement and announce it so readers can rejoin.
+Harmoni creates an audience passphrase for a new booth. This entry code deters casual visitors and crawlers. The code stays with the service database across restarts and Windows profiles. To view or change it while hosting is stopped, open **Maintenance → Audience passphrase**. While hosting, use **Admin → Audience passphrase → Change passphrase**. Changing the code signs readers out, so announce the new code. When restoring the database to a different PC or profile, use **Maintenance → Set access** to restore private credentials.
+
+## Uninstall Harmoni
+
+These steps apply to fresh installations with a **GPBB Harmoni** entry in **Installed apps**. Earlier test builds such as Build 27 lack this recovery wizard.
+
+1. Sign in to the booth’s Windows account. Stop hosting, finish recording exports and resolve any recovery prompts. If the wizard reports unsent archive changes you need, cancel and sync them before removing Harmoni.
+2. Choose **Maintenance → Uninstall Harmoni** in the Control Panel. This closes the panel. Alternatively, close it yourself and choose **Windows Settings → Apps → Installed apps → GPBB Harmoni → Uninstall**, or open Setup and choose **Uninstall Harmoni**.
+3. Review the listed folders. **Keep recordings here** leaves recordings in the current and remembered earlier folders. The default is `%ProgramData%\GPBB Harmoni\operator\recordings`. To move the recordings, select **Move recordings and history to** and browse to a separate empty folder outside Harmoni and all recording folders.
+4. Choose **Uninstall** and approve the Windows prompt. Windows may also request approval when you first open the wizard. A different administrator can approve both prompts. If the prompt names Windows PowerShell, check **Show more details** for the Harmoni removal script under `Program Files\GPBB Harmoni Recovery`. The wizard checks recordings and shortcuts on your signed-in desktop. Harmoni verifies the export and any copies before removing originals. If a local database exists, it saves service history and transcripts in `Harmoni history.json` in the current recording folder or the move destination.
+5. On the final screen, select a location and choose **Open folder** or **Copy path**. Removal clears the local database, settings and saved credentials. Cloudflare and Soniox accounts stay unchanged. In each browser used at the booth, open its site data settings and clear the Harmoni Admin, Viewer and Verifier addresses.
+
+If removal stops, choose **View details**. You can resume an incomplete removal from **Installed apps**. See [removal outcomes and recovery](releases-and-migration.md).

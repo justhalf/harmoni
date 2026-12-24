@@ -6,20 +6,16 @@ import logging
 import os
 import time
 
-from dotenv import load_dotenv
 from soniox import AsyncSonioxClient
 from soniox.realtime.async_stt import AsyncRealtimeSTTSession
 from soniox.types import RealtimeSTTConfig, TranslationConfig
 
 from audio_buffer import LIVE_AUDIO_MAX_AGE_SECONDS, QueuedAudio
-from audio_samples import AudioSample, play_audio_sample_once
 from audio_timeline import AudioTimeline
 from models import ActiveSession, ConnectionManager
 
 logger = logging.getLogger("harmoni")
 
-load_dotenv()
-SONIOX_API_KEY = os.getenv("SONIOX_API_KEY", "missing_key")
 RETRY_DELAY_SECONDS = 5
 KEEPALIVE_SECONDS = 5.0
 SEND_TIMEOUT_SECONDS = 2.0
@@ -227,23 +223,9 @@ def _make_soniox_client() -> AsyncSonioxClient:
         raise ValueError("Choose a supported Soniox project region.")
     domain = "soniox.com" if region == "us" else f"{region}.soniox.com"
     return AsyncSonioxClient(
-        api_key=SONIOX_API_KEY,
+        api_key=os.getenv("SONIOX_API_KEY", "missing_key"),
         api_base_url=f"https://api.{domain}/v1",
         websocket_base_url=f"wss://stt-rt.{domain}/transcribe-websocket",
-    )
-
-
-async def translate_rehearsal_sample(
-    sample: AudioSample,
-    publish: Callable[[dict], Awaitable[None]],
-    report_connected: Callable[[], Awaitable[None]],
-    finish_requested: asyncio.Event,
-    chunks: AsyncIterable[bytes] | None = None,
-) -> None:
-    """Translate one sample on its own connection without publishing to the live service."""
-    await translate_rehearsal_audio(
-        chunks if chunks is not None else play_audio_sample_once(sample),
-        sample.stream.getframerate(), sample.stream.getnchannels(), publish, report_connected, finish_requested,
     )
 
 

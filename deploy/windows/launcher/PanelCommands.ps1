@@ -3,14 +3,21 @@
 function Connect-PanelController {
     $originalController = Read-JsonFile $IdentityPath
     if (-not $originalController -or -not (Test-ProcessIdentity $originalController.process)) {
+        # Explain an older owner's lock before starting a hidden process.
+        # Controller.ps1 takes both locks again for its entire lifetime.
+        $previous = Enter-HarmoniMutex "$MutexName-v2"
+        if (-not $previous) {
+            throw 'Another Harmoni controller is still running. Finish any recording, save your work, sign out of Windows and sign back in before reopening Harmoni.'
+        }
+        Exit-HarmoniMutex $previous
         $controller = Join-Path $PSScriptRoot 'Controller.ps1'
-        Start-Process -FilePath $PowerShellPath -WindowStyle Hidden -ArgumentList ('-NoProfile -ExecutionPolicy RemoteSigned -File "{0}"' -f $controller)
+        Start-Process -FilePath $PowerShellPath -WorkingDirectory $PSHOME -WindowStyle Hidden -ArgumentList ('-NoProfile -ExecutionPolicy RemoteSigned -File "{0}"' -f $controller)
     }
 }
 
 function Start-PanelRepair {
     $setup = Join-Path $InstallRoot 'deploy/windows/installer/Install-Harmoni.ps1'
-    Start-Process -FilePath $PowerShellPath -ArgumentList ('-NoProfile -STA -ExecutionPolicy RemoteSigned -File "{0}" -InstallAction Repair' -f $setup)
+    Start-Process -FilePath $PowerShellPath -WorkingDirectory $PSHOME -WindowStyle Hidden -ArgumentList ('-NoProfile -STA -ExecutionPolicy RemoteSigned -File "{0}" -InstallAction Repair -PanelPid {1}' -f $setup, $PID)
 }
 
 function Open-PanelRecordings {
@@ -84,6 +91,7 @@ function Start-PanelRequest($Request) {
             # Keep status-only retries responsive even when a controller
             # accepts a connection and then stops answering.
             if ($Action -eq 'status') { Send-ControlRequest 'status' $null -TimeoutMilliseconds 12000 }
+            elseif ($Action -eq 'sync_archive') { Send-ControlRequest $Action $Payload -TimeoutMilliseconds 5000 }
             else { Send-ControlRequest $Action $Payload -Progress $State }
         }
         if (-not $Request.background) { $Request.progress = [hashtable]::Synchronized(@{ step = '' }) }
@@ -98,13 +106,46 @@ function Start-PanelRequest($Request) {
     }
 }
 
+# The controller owns the transfer. Use the pipe only to submit the request,
+# leaving the primary action available and never resending a lost command.
+function Test-ArchiveRequest {
+    return $ui.archiveRequest -or $ui.syncUncertain -or $ui.job.action -eq 'sync_archive' -or
+        $ui.status.archive.state -in 'checking','syncing'
+}
+
+function Test-ArchiveReady([string]$Target) {
+    $archive = $ui.status.archive
+    return $Target -and $Target -ceq $archive.target -and $archive.enabled -and $archive.can_sync -and
+        $archive.state -in 'pending','partial','unconfirmed' -and
+        (Test-MaintenanceReady) -and -not (Test-ArchiveRequest)
+}
+
+function Request-ArchiveSync([string]$Target) {
+    if (-not (Test-ArchiveReady $Target)) { return }
+    $ui.archiveRequest = @{
+        action = 'sync_archive'; background = $true
+        payload = @{ target = $Target; command_id = [Guid]::NewGuid().ToString('N') }
+    }
+    Start-NextRequest
+    Show-Status
+}
+
 function Start-NextRequest {
     if ($ui.job) { return }
     if ($ui.queued) {
+        $ui.archiveRequest = $null
         $request = $ui.queued
         $ui.queued = $null
         Start-PanelRequest $request
         return
+    }
+    if ($ui.archiveRequest) {
+        $request = $ui.archiveRequest
+        $ui.archiveRequest = $null
+        if (Test-ArchiveReady $request.payload.target) {
+            Start-PanelRequest $request
+            return
+        }
     }
     $now = [DateTime]::UtcNow
     if (-not $ui.reconcile -and -not $ui.transition.retry -and $ui.status.phase -eq 'running' -and $now -ge $ui.nextRoutes) {
@@ -237,6 +278,7 @@ function Complete-PanelRequest {
         if (-not $result) { throw 'The local controller is unavailable.' }
         if ($ui.status.phase -eq 'checking') { $ui.error = '' }
         $ui.status = $result
+        $ui.syncUncertain = $false
         if ($result.fresh) { $ui.statusAt = [DateTimeOffset]::UtcNow }
         if ($siteCheck -and (-not $finished.background -or $ui.routeVerdict)) {
             $ui.routeVerdict = Get-SiteVerdict $result.routes -LocalOnly:($action -eq 'local_routes')
@@ -267,6 +309,11 @@ function Complete-PanelRequest {
             $form.Activate()
         }
     } catch {
+        if ($action -eq 'sync_archive') {
+            $ui.syncUncertain = $true
+            $ui.nextPoll = [DateTime]::MinValue
+            return
+        }
         $ui.status.fresh = $false
         $failure = $_.Exception.GetBaseException().Message
         if ($siteCheck) {

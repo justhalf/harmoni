@@ -208,11 +208,6 @@ function New-HarmoniComponentStage($Plan, [string]$Downloads, [string]$Cache, [s
             try { Add-HarmoniStageFile $state "$role/dist/$relative" $stream $stream.Length }
             finally { $stream.Dispose() }
         }
-        $bytes = $utf8.GetBytes(($release.components | ConvertTo-Json -Depth 12))
-        $stream = [IO.MemoryStream]::new($bytes, $false)
-        try { Add-HarmoniStageFile $state 'deploy/windows/package/components.json' $stream $stream.Length }
-        finally { $stream.Dispose() }
-
         $previous = @(Copy-HarmoniCachedParts $state $Cache $Base $Plan.changed $reuseWeb)
         $files = $state.files.ToArray()
         $parts = Get-HarmoniPartHashes $files

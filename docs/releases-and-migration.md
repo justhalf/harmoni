@@ -7,14 +7,27 @@
 3. Rehearse cancellation before KU1, KU1-only, KU1/KU2, a custom service and a stale skip. Verify recordings and local Admin recovery. Open Viewer and Verifier on external phones. Have a second maintainer restore the stopped test booth without starting a second connector.
 4. Record the revision, Windows and browser versions, audio source and channels, Soniox region, nginx and tunnel profile, observed outcomes and outstanding defects in the private booth record.
 
-For hosted Verifier access, prepare the archive service first. Verify the access acknowledgement and check for duplicate names and the intended access scope in **Verifiers Dashboard**. Replace a pending invitation to give it a fresh 200-hour acceptance window. Check each device’s access and reapply any revocations after a restore.
+For this pilot, use a fresh database on a clean Windows installation. Keep earlier test data separate. The repair, rollback and update procedures below apply to compatible releases on the new installation. They do not migrate a pre-release booth. Before release, [qualify with the archive off](booth-archive.md). Sign in with a test invitation. Check for duplicate names and the intended access scope in **Verifiers Dashboard**. Replace a pending invitation to give it a fresh 200-hour acceptance window. Check each device’s access and reapply any revocations after a restore.
 
 ## Repair and recovery
 
 - **Repair**. With Harmoni stopped, choose **Maintenance → Repair installation**. The cached package restores program files and shortcuts. If the cache is unavailable, run the same version’s verified installer with `-InstallAction Repair`. After either route, open the Control Panel and choose **Test locally** before hosting.
-- **Backup**. Before a host upgrade, stop hosting and keep the working installer, ProgramData site profile, protected operator preferences, recordings and manifests, transcript database, service-day transitions and transfer outbox. Restrict access to maintainers.
+- **Backup**. Before a host upgrade, stop hosting and keep the working installer, ProgramData site profile, protected operator preferences, recordings and manifests, transcript database, service-day transitions, journal, archive settings and sync receipts. Restrict access to maintainers.
 - **Rollback**. Stop hosting and run the previous release’s verified installer. Restore its matching backup. On a different Windows profile, set up the protected credentials again. Check recordings, site routes and access revocations before reopening the booth.
-- **Removal**. Running the installer with `-InstallAction Uninstall` removes Harmoni and its dedicated services while retaining operational data.
+
+Closing the Control Panel can leave a background controller running. Setup asks an idle controller to exit and waits for it to close before changing host files. If setup reports an older controller, finish any recording, save your work, sign out of Windows and sign back in. Retry setup before reopening the panel.
+
+## Removal outcomes and recovery
+
+Fresh installations include a separate uninstaller that stays available during removal, even if the original program folder is gone. See [Windows setup](windows-setup.md) for the recording and history choices. For maintainers, the installed `Open-Harmoni.exe -Uninstall` and the verified setup executable with `-InstallAction Uninstall` open the same wizard. Earlier builds without this registration use their own removal process.
+
+| Wizard result | What to do |
+| --- | --- |
+| **Unable to continue** | Resolve the blocker, then choose **Check again**. Use **Back** to change the destination before removal starts. |
+| **Uninstall incomplete** | Read **View details**, resolve the problem and choose **Retry**. To resume after closing the wizard, use a desktop with access to the booth files and choose **Installed apps → GPBB Harmoni → Uninstall**. Keep the saved files and drives available for verification. |
+| **Restart required** | Save your work. Choose **Restart now** and confirm, or **Restart later**. Windows may ask for administrator approval if your account lacks restart permission. After Windows restarts, reopen removal through **Installed apps** and choose **Retry** to verify completion before reinstalling. |
+| **Uninstalled with leftovers** | An empty folder or another harmless item remains. Choose **Finish**, or close the program holding the folder and choose **Retry cleanup** while the wizard is open. An empty folder alone needs no restart. |
+| **Uninstalled successfully** | Check the reported recording locations and history file, then choose **Finish**. |
 
 ## Windows updates
 
@@ -51,7 +64,7 @@ The Control Panel has its own small ZIP. The panel view, settings and update dia
 
 The panel fingerprint is independent of the host fingerprint used for website compatibility. For a live panel restart, the updater verifies that only this component changed and the target websites match the active content, including any previous website update. The elevated installer checks the archive against the panel file list and the full set of release fingerprints before replacing files. A booth that skipped a host change still needs to shut down.
 
-To publish a qualified build, run **Windows qualification package** on the tested main commit with a new version such as `v1.2.3` and enable **Publish a stable Windows update from main to GitHub Releases**. The workflow publishes the full installer, website ZIP, release record, nine component ZIPs and their checksums. Publish the complete set so even a booth several versions behind can select only the downloads it needs. The website ZIP filename includes the aggregate host fingerprint. Each component ZIP filename identifies the contents of that component. Keep the version tag unique. Development commits, workflow artifacts, draft releases and prereleases are excluded from update checks. Deploy hosted archive changes separately.
+To publish a qualified build, run **Windows qualification package** on the tested main commit with a new version such as `v1.2.3` and enable **Publish a stable Windows update from main to GitHub Releases**. The workflow publishes the full installer, website ZIP, release record, nine component ZIPs and their checksums. Publish the complete set so even a booth several versions behind can select only the downloads it needs. The website ZIP filename includes the aggregate host fingerprint. Each component ZIP filename identifies the contents of that component. Keep the version tag unique. Development commits, workflow artifacts, draft releases and prereleases are excluded from update checks.
 
 ## Website rollback
 

@@ -42,7 +42,11 @@ try {
     . (Join-Path $PSScriptRoot 'Settings.ps1')
     . (Join-Path $PSScriptRoot 'Updates.ps1')
     . (Join-Path $PSScriptRoot 'UpdateView.ps1')
-    Connect-PanelController
+    try { Connect-PanelController }
+    catch {
+        [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'GPBB Harmoni', 'OK', 'Warning')
+        return
+    }
     $initialized = $true
 } finally {
     if (-not $initialized) {
@@ -188,23 +192,59 @@ $secondary = [Harmoni.ActionButton]::new()
 $alternate = [Harmoni.ActionButton]::new()
 $openLocal = [Harmoni.ActionButton]::new()
 $recoveryLink = [Harmoni.ActionButton]::new()
+$archiveButton = [Harmoni.ActionButton]::new()
+$archiveButton.Visible = $false
+$archiveButton.Add_Click({ Request-ArchiveSync $archiveButton.Tag })
+$archiveState = [Windows.Forms.Label]::new()
+$archiveState.AccessibleRole = 'StatusBar'
+$archiveScope = [Windows.Forms.Label]::new()
+$archiveTime = [Windows.Forms.Label]::new()
+foreach ($item in $archiveState,$archiveScope,$archiveTime) {
+    $item.UseMnemonic = $item.Visible = $false
+    $item.AutoEllipsis = $true
+    $item.TextAlign = 'MiddleLeft'
+    $content.Controls.Add($item)
+}
 $detailsToggle = [Harmoni.ActionButton]::new()
 $detailsToggle.Add_Click({ Switch-PanelDetails })
-$detailPrev = [Windows.Forms.Button]::new()
-$detailNext = [Windows.Forms.Button]::new()
-$detailPage = [Windows.Forms.Label]::new()
-$detailPage.TextAlign = 'MiddleCenter'
-$detailPrev.Text = [char]0x2039
-$detailNext.Text = [char]0x203A
-$detailPrev.AccessibleName = 'Previous details page'
-$detailNext.AccessibleName = 'Next details page'
-$detailPrev.Add_Click({ $ui.detailsPage--; Show-Status })
-$detailNext.Add_Click({ $ui.detailsPage++; Show-Status })
-foreach ($item in $detailPrev,$detailNext) {
-    $item.FlatStyle = 'Flat'
-    $item.FlatAppearance.BorderSize = 1
+$detailPager = New-PanelPager $summary 'details page'
+$detailPager.prev.Add_Click({ $ui.detailsPage--; Show-Status })
+$detailPager.next.Add_Click({ $ui.detailsPage++; Show-Status })
+$summaryDivider = [Windows.Forms.Panel]::new()
+$archiveStrip = [Windows.Forms.Panel]::new()
+$archiveStrip.AccessibleName = 'Archive by service date'
+$archiveTitle = [Windows.Forms.Label]::new()
+$archiveTitle.TextAlign = 'MiddleLeft'
+$archiveStrip.Controls.Add($archiveTitle)
+$archiveCells = foreach ($index in 0..2) {
+    $key = [Windows.Forms.Label]::new()
+    $value = [Windows.Forms.Label]::new()
+    $key.TextAlign = $value.TextAlign = 'MiddleLeft'
+    $key.UseMnemonic = $value.UseMnemonic = $false
+    $key.AutoEllipsis = $value.AutoEllipsis = $true
+    $archiveStrip.Controls.AddRange(@($key,$value))
+    @{ key = $key; value = $value }
 }
-$content.Controls.AddRange(@($detailPrev,$detailPage,$detailNext))
+$archivePager = New-PanelPager $archiveStrip 'archive page'
+foreach ($arrow in $archivePager.prev,$archivePager.next) {
+    $arrow.Add_PreviewKeyDown({
+        param($Sender, $Event)
+        if ($Event.KeyCode -in 'Left','Right') { $Event.IsInputKey = $true }
+    })
+    $arrow.Add_KeyDown({
+        param($Sender, $Event)
+        if ($Event.KeyCode -eq 'Left') { $archivePager.prev.PerformClick() }
+        elseif ($Event.KeyCode -eq 'Right') { $archivePager.next.PerformClick() }
+        else { return }
+        $Event.SuppressKeyPress = $true
+    })
+    $arrow.Add_Click({
+        param($Sender, $Event)
+        $ui.archivePage = $Sender.Tag
+        Show-Status
+    })
+}
+$summary.Controls.AddRange(@($summaryDivider,$archiveStrip))
 $indicators = [Windows.Forms.Panel]::new()
 $content.Controls.Add($indicators)
 $indicatorList = foreach ($index in 0..2) {
@@ -215,7 +255,7 @@ $indicatorList = foreach ($index in 0..2) {
     $indicators.Controls.AddRange(@($key,$value))
     @{ key = $key; value = $value }
 }
-foreach ($button in @($primary, $secondary, $alternate, $openLocal, $recoveryLink, $detailsToggle)) {
+foreach ($button in @($primary, $secondary, $alternate, $openLocal, $recoveryLink, $archiveButton, $detailsToggle)) {
     $button.FlatStyle = 'Flat'
     $button.UseMnemonic = $false
     $content.Controls.Add($button)
@@ -241,13 +281,12 @@ function Set-PanelDisplay {
     $script:boothScale = $form.LayoutScale
     $form.Font = $form.Typeface('Segoe UI', 12)
     $menu.Font = $form.Typeface('Segoe UI', 10)
-    $detailPage.Font = $form.Typeface('Segoe UI', 10)
     $operationHint.Font = $form.Typeface('Segoe UI Semibold', 12)
     $operationRetry.Font = $form.Typeface('Segoe UI Semibold', 13)
     $operationMessage.Font = $form.Typeface('Segoe UI', 13)
     $operationTime.Font = $form.Typeface('Segoe UI', 11)
     foreach ($stage in $stageList) { $stage.ScaleFactor = $boothScale }
-    foreach ($item in $primary,$secondary,$alternate,$openLocal,$recoveryLink,$detailsToggle) { $item.ScaleFactor = $boothScale }
+    foreach ($item in $primary,$secondary,$alternate,$openLocal,$recoveryLink,$archiveButton,$detailsToggle) { $item.ScaleFactor = $boothScale }
 }
 Set-PanelDisplay
 $form.Add_LayoutScaleChanged({ Set-PanelDisplay; Show-Status })
@@ -759,8 +798,19 @@ Add-MenuAction $maintenance 'Audience passphrase' { Show-BoothSettings -Audience
 Add-MenuAction $maintenance 'Configure audio input' { Show-AudioSetup; $ui.setup = $null; Show-Status } -StoppedOnly
 Add-MenuAction $maintenance 'Configure tunnel' { Show-ConnectorSetup; $ui.setup = $null; Show-Status } -StoppedOnly
 $tunnelMenu = $stoppedItems[$stoppedItems.Count - 1]
+Add-MenuAction $maintenance 'Set up online archive' {
+    if (Test-ArchiveRequest) { return }
+    Show-BoothSettings -Archive
+    $ui.nextPoll = [DateTime]::MinValue
+} -StoppedOnly
+$archiveMenu = $stoppedItems[$stoppedItems.Count - 1]
 Add-MenuAction $maintenance 'Repair installation' {
     Start-PanelRepair
+    $form.Close()
+} -StoppedOnly
+Add-MenuAction $maintenance 'Uninstall Harmoni' {
+    Start-Process -FilePath (Join-Path $PSScriptRoot 'Open-Harmoni.exe') -ArgumentList '-Uninstall' -WorkingDirectory $PSHOME -ErrorAction Stop
+    $form.Close()
 } -StoppedOnly
 [void]$maintenance.DropDownItems.Add([Windows.Forms.ToolStripSeparator]::new())
 Add-MenuAction $maintenance 'Test locally' { Invoke-Controller 'local_routes' } -Exclusive
@@ -814,6 +864,24 @@ function Measure-PanelText([string]$Text, $TextFont, [int]$Width) {
 }
 
 function Set-PanelSummary($Rows, $Palette, [int]$X, [int]$Y, [int]$Width, [string]$Stamp = '') {
+    $stampHeight = if ($Stamp) { 20 } else { 0 }
+    $days = @(Get-ArchivePages $ui.status.archive)
+    $stripHeight = 0
+    if ($days.Count) {
+        # Set the height from the largest day, never the selected page.
+        $stripHeight = if ($Width -lt 650) {
+            $most = ($days | ForEach-Object { $_.items.Count } | Measure-Object -Maximum).Maximum
+            38 + 22 * $most
+        } elseif ($Width -lt 900) { 82 } else { 44 }
+        # A height-constrained window, or a window resized while open, can
+        # have only one check's worth of room. Keep every receipt reachable.
+        if ($form.DetailsOpen -and $form.DetailsHeight -lt $stripHeight + 32 + $stampHeight) {
+            $stripHeight = 0
+            foreach ($entry in $ui.status.archive.details) {
+                $Rows += @{ name = $entry.name; result = $entry.result; issue = ($entry.result -eq 'Needs attention') }
+            }
+        }
+    } else { $ui.archivePage = $null }
     while ($summaryRows.Count -lt $Rows.Count) {
         $key = [Windows.Forms.Label]::new()
         $dot = [Windows.Forms.Label]::new()
@@ -828,25 +896,37 @@ function Set-PanelSummary($Rows, $Palette, [int]$X, [int]$Y, [int]$Width, [strin
         $summary.Controls.Add($value)
         $summaryRows.Add(@{ key = $key; dot = $dot; value = $value })
     }
-    $stampHeight = if ($Stamp) { 20 } else { 0 }
+    $setupChecks = $phase -eq 'stopped' -and -not $ui.transition
+    $columns = if ($setupChecks -and $Width -ge 688) { 2 }
+        elseif ($setupChecks) { 1 }
+        else { [Math]::Max(1, [int][Math]::Floor($Width / 275)) }
+    $cell = [int][Math]::Floor($Width / $columns)
+    # Measure the current checks for the next explicit expansion. While open,
+    # fit new results into the existing area so polls and paging never resize it.
+    $rowHeight = if ($narrow -or $setupChecks) { 44 } else { 26 }
+    $needed = [int][Math]::Ceiling($Rows.Count / $columns)
+    $maxRows = if ($setupChecks) { 6 } else { 4 }
+    $ui.detailsRequest = [Math]::Max(52, $stampHeight + [Math]::Min($maxRows, $needed) * $rowHeight + $stripHeight)
+    $height = if ($form.DetailsOpen) { $form.DetailsHeight } else { $ui.detailsRequest }
+    $gridHeight = $height - $stripHeight - $stampHeight
+    # On a short landscape screen, the six setup checks fit on single
+    # lines at full width. Keep the second line available in narrow cells.
+    $minimumRow = if ($setupChecks -and $cell -ge 480) { 24 } else { [Math]::Min($rowHeight, 36) }
+    # Keep the two pagers apart. Give overflow checks a header when it fits.
+    $pageHeader = $gridHeight -lt $needed * $minimumRow -and $gridHeight -ge 76 -and -not $Stamp
+    if ($pageHeader) {
+        $Stamp = 'Checks'
+        $stampHeight = 34
+        $gridHeight -= $stampHeight
+    }
     $summaryStamp.Visible = [bool]$Stamp
+    $summaryStamp.TextAlign = 'MiddleLeft'
     $summaryStamp.Font = $form.Typeface('Segoe UI', $(if ($narrow) { 9 } else { 10 }))
     $summaryStamp.Text = $Stamp
     $summaryStamp.ForeColor = $Palette.secondary
     $summaryStamp.AutoEllipsis = $true
-    Set-BoothBounds $summaryStamp 6 0 ($Width - 10) $stampHeight
-    $columns = [Math]::Max(1, [int][Math]::Floor($Width / 275))
-    if ($phase -eq 'stopped' -and -not $ui.transition) {
-        $columns = [Math]::Max(1, [int][Math]::Floor($Width / 400))
-    }
-    $cell = [int][Math]::Floor($Width / $columns)
-    # Measure the current checks for the next explicit expansion. While open,
-    # fit new results into the existing area so polls and paging never resize it.
-    $rowHeight = if ($narrow -or ($phase -eq 'stopped' -and -not $ui.transition)) { 44 } else { 26 }
-    $needed = [int][Math]::Ceiling($Rows.Count / $columns)
-    $ui.detailsRequest = [Math]::Max(52, $stampHeight + [Math]::Min(4, $needed) * $rowHeight)
-    $height = if ($form.DetailsOpen) { $form.DetailsHeight } else { $ui.detailsRequest }
-    $lines = [Math]::Max(1, [int][Math]::Floor(($height - $stampHeight) / $rowHeight))
+    Set-BoothBounds $summaryStamp 10 0 $(if ($pageHeader) { $Width - 130 } else { $Width - 16 }) $stampHeight
+    $lines = [Math]::Max(1, [int][Math]::Floor($gridHeight / $minimumRow))
     $perPage = $columns * $lines
     $pages = [int][Math]::Ceiling($Rows.Count / $perPage)
     $section = if ($ui.transition) { $ui.transition.action } else { $phase }
@@ -856,27 +936,17 @@ function Set-PanelSummary($Rows, $Palette, [int]$X, [int]$Y, [int]$Width, [strin
     }
     $ui.detailsPage = [Math]::Max(0, [Math]::Min([int]$ui.detailsPage, $pages - 1))
     $first = $ui.detailsPage * $perPage
-    $lineHeight = [Math]::Min(52, [int][Math]::Floor(($height - $stampHeight) / [Math]::Min($lines, $needed)))
+    $lineHeight = [Math]::Min(52, [int][Math]::Floor($gridHeight / [Math]::Min($lines, $needed)))
     $summary.Visible = $form.DetailsOpen
     $summary.BackColor = $palette.field
     Set-BoothBounds $summary $X $Y $Width $height
-    $detailPage.Text = "$($ui.detailsPage + 1)/$pages"
-    $detailPage.AccessibleName = "Page $($ui.detailsPage + 1) of $pages"
-    $detailPage.ForeColor = $palette.text
-    $detailPrev.Enabled = $ui.detailsPage -gt 0
-    $detailNext.Enabled = $ui.detailsPage -lt $pages - 1
-    $size = if ($narrow) { 32 } else { 38 }
-    $top = $Y + [int](($height - $size) / 2)
-    $right = $X + $availableWidth
-    foreach ($button in $detailPrev,$detailNext) {
-        $button.Font = $form.Typeface('Segoe UI', $(if ($narrow) { 10 } else { 12 }))
-        $button.BackColor = $palette.field
-        $button.ForeColor = $button.FlatAppearance.BorderColor = $palette.link
-    }
-    $detailPrev.Visible = $detailPage.Visible = $detailNext.Visible = $form.DetailsOpen -and $pages -gt 1
-    Set-BoothBounds $detailPrev ($X + $Width + 4) $top $size $size
-    Set-BoothBounds $detailPage ($X + $Width + 4 + $size) $top ($availableWidth - $Width - 4 - 2 * $size) $size
-    Set-BoothBounds $detailNext ($right - $size) $top $size $size
+    $summaryDivider.Visible = $columns -eq 2
+    $summaryDivider.BackColor = if ($palette.divider) { $palette.divider } else { $palette.text }
+    Set-BoothBounds $summaryDivider $cell ($stampHeight + 7) 1 ($gridHeight - 14)
+    Set-ArchiveStrip $days $Width ($height - $stripHeight) $stripHeight
+    $size = if ($pageHeader) { 30 } else { [Math]::Min(32, $lineHeight - 2) }
+    $pagerTop = if ($pageHeader) { 2 } else { $stampHeight + [int](($lineHeight - $size) / 2) }
+    Set-PanelPager $detailPager $ui.detailsPage $pages ($Width - 6) $pagerTop $size
     for ($i = 0; $i -lt $summaryRows.Count; $i++) {
         $line = $summaryRows[$i]
         if ($i -ge $Rows.Count) {
@@ -896,7 +966,7 @@ function Set-PanelSummary($Rows, $Palette, [int]$X, [int]$Y, [int]$Width, [strin
             Set-BoothCheck $line.dot $row.check $row.name -MarkOnly -Dark:($Palette.surface.GetBrightness() -lt 0.5)
             if ($row.check -eq 'passed') { $line.dot.Text = [string][char]0x25CF }
         } else {
-            $pending = $row.result -in @('Pending','Awaiting start','Skipped','Saving','Starting','Stopping','Unconfirmed','Checking','Reconnecting','Waiting') -or ($row.issue -and $row.action)
+            $pending = $row.result -in @('Pending','Confirmation pending','Awaiting start','Skipped','Saving','Starting','Stopping','Unconfirmed','Checking','Reconnecting','Waiting') -or ($row.issue -and $row.action)
             $line.dot.Text = if ($pending) { [string][char]0x25CB } else { [string][char]0x25CF }
             $line.dot.AccessibleName = if ($pending) { 'Pending' } elseif ($row.issue) { 'Needs attention' } elseif ($row.informational) { 'Information' } else { 'OK' }
             $line.dot.ForeColor = if ($pending) { $Palette.caution } elseif ($row.issue) { $Palette.fault } elseif ($row.informational) { $Palette.secondary } else { $Palette.live }
@@ -905,16 +975,17 @@ function Set-PanelSummary($Rows, $Palette, [int]$X, [int]$Y, [int]$Width, [strin
         $slot = $i % $perPage
         $left = ($slot % $columns) * $cell
         $top = $stampHeight + [int][Math]::Floor($slot / $columns) * $lineHeight
-        $split = [int]($cell * 0.46)
+        $space = if ($pages -gt 1 -and -not $pageHeader -and $slot -eq $columns - 1) { $cell - 116 } else { $cell }
+        $split = [int]($space * 0.405)
         $line.key.Text = $row.name -replace '[\r\n]+', ' '
         $line.value.Text = $result
         $line.key.Font = $form.Typeface('Segoe UI', 10)
         $line.value.Font = $form.Typeface('Segoe UI Semibold', 10)
         $line.dot.Font = $form.Typeface('Segoe UI Symbol', 10)
         $line.key.Visible = $line.dot.Visible = $line.value.Visible = $i -ge $first -and $i -lt $first + $perPage
-        Set-BoothBounds $line.key ($left + 5) $top ($split - 6) $lineHeight
+        Set-BoothBounds $line.key ($left + 10) $top ($split - 11) $lineHeight
         Set-BoothBounds $line.dot ($left + $split) $top 18 $lineHeight
-        Set-BoothBounds $line.value ($left + $split + 20) $top ($cell - $split - 22) $lineHeight
+        Set-BoothBounds $line.value ($left + $split + 20) $top ($space - $split - 24) $lineHeight
     }
 }
 
@@ -994,15 +1065,6 @@ function Get-TransitionRows([bool]$Starting, [bool]$Unconfirmed) {
         $result = $ui.status.routes.$role.public
         if ($Starting -or -not $result -or $result -eq 'not probed') { $result = 'Unchecked' }
         @{ name = "Public $role"; result = $result; cached = $true }
-    }
-    foreach ($item in @(
-        @{ name = 'Hosted transcript'; key = 'text' }
-        @{ name = 'Hosted reader access'; key = 'eligibility' }
-        @{ name = 'Hosted verifier clips'; key = 'audio' }
-    )) {
-        $result = $ui.status.snapshot.handoff.($item.key)
-        if ($Starting -or -not $result) { $result = 'Unchecked' }
-        @{ name = $item.name; result = $result; cached = $true }
     }
     if (-not $Starting) {
         foreach ($recording in $ui.status.snapshot.recording_outcomes) {
@@ -1145,7 +1207,7 @@ function Update-PanelLayout {
     if ($phase -eq 'complete') {
         $current = $stages.Count
         $head = 'Safe to shut down the PC'
-        $next = 'Harmoni has stopped. Check the recordings and archive status before leaving.'
+        $next = 'Harmoni has stopped. Check the recordings before leaving.'
         if ($ui.status.completed_command -eq 'emergency_end') {
             $next = "$name was interrupted and its recording was checked. Reconcile the service day separately."
         }
@@ -1308,9 +1370,6 @@ function Update-PanelLayout {
         } else {
             $rows += @{ name = 'Host'; result = $phase; issue = ($phase -in @('recovery','interrupted')) }
         }
-        if ($state.handoff.text) { $rows += @{ name = 'Hosted transcript'; result = $state.handoff.text; informational = $true } }
-        if ($state.handoff.eligibility) { $rows += @{ name = 'Hosted reader access'; result = $state.handoff.eligibility; informational = $true } }
-        if ($state.handoff.audio) { $rows += @{ name = 'Hosted verifier clips'; result = $state.handoff.audio; informational = $true } }
     }
     Set-PanelFooter $rows
 }
@@ -1440,7 +1499,7 @@ $form.Add_Resize({ Show-Status })
 $form.Add_Shown({ Show-Status; Start-NextRequest; $poll.Start() })
 $form.Add_FormClosing({
     param($Sender, $Event)
-    if ($ui.queued -and $Event.CloseReason -eq 'UserClosing') {
+    if (($ui.queued -or $ui.archiveRequest) -and $Event.CloseReason -eq 'UserClosing') {
         $ui.notice = 'Wait until your request reaches the controller before closing.'
         $Event.Cancel = $true
         Show-Status

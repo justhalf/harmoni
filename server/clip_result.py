@@ -1,4 +1,4 @@
-"""Playback metadata shared by the booth and archive, without a capture dependency."""
+"""Playback metadata for private verifier clips."""
 
 from dataclasses import dataclass
 
@@ -12,7 +12,7 @@ class PassageClip:
     reason: str | None = None
 
     def __iter__(self):
-        # Existing capture and upload callers unpack the WAV and state.
+        # The private clip route unpacks the WAV and its playback state.
         yield self.data
         yield self.state
 

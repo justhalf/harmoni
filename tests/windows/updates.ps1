@@ -69,12 +69,14 @@ function Receive-TestResult($Mode, $Result) {
     Receive-UpdateTask
     if ($updates.error) { throw $updates.error }
 }
-function Start-Process($FilePath, $ArgumentList) { $script:arguments = $ArgumentList }
+function Start-Process($FilePath, $ArgumentList) { $script:arguments = $ArgumentList; $script:launched = $FilePath }
 function Start-UpdateTask { $script:downloadRequested = $true }
 $MachineRoot = Join-Path ([IO.Path]::GetTempPath()) ('harmoni-test-' + [guid]::NewGuid().ToString('N'))
 $InstallRoot = $MachineRoot
 $folder = Join-Path $MachineRoot "operator/Updates/$($found.hash.Substring(0,32))"
 $file = Join-Path $folder 'panel.zip'
+$setup = Join-Path $folder $filename
+$linked = Join-Path $MachineRoot 'other'
 try {
     [void][IO.Directory]::CreateDirectory($folder)
     [IO.File]::WriteAllText($file, 'abc')
@@ -133,9 +135,35 @@ try {
     if (Invoke-UpdateAction) { throw 'Ordinary update inherited panel permission.' }
     $ui.status.phase = 'stopped'
     if (-not (Invoke-UpdateAction) -or $arguments -like '* -PanelOnly*') { throw 'Expected normal installer handoff.' }
+
+    $updates.info = $found
+    $updates.file = $setup
+    [IO.File]::WriteAllText($setup, 'abc')
+    if (-not (Invoke-UpdateAction) -or $launched -cne $setup) { throw 'Verified setup did not reach the launcher.' }
+    $script:launched = $null
+    [IO.File]::WriteAllText($setup, 'bad')
+    if ((Invoke-UpdateAction) -or $launched -or $updates.file) { throw 'Launched a modified installer.' }
+
+    # Refuse a redirected cache both during download and just before launch,
+    # even when the redirected file would pass the digest check.
+    [IO.File]::Delete($setup)
+    [IO.Directory]::Delete($folder)
+    [void][IO.Directory]::CreateDirectory($linked)
+    [IO.File]::WriteAllText((Join-Path $linked $filename), 'abc')
+    [void](New-Item -ItemType Junction -Path $folder -Target $linked)
+    try {
+        $rejected = $false
+        try { [void](Get-HarmoniUpdateFolder $MachineRoot $found.hash -Create) }
+        catch { $rejected = $_.Exception.Message -like '*Unexpected link*' }
+        if (-not $rejected) { throw 'Accepted a linked update folder.' }
+        $updates.file = $setup
+        if ((Invoke-UpdateAction) -or $launched) { throw 'Launched a redirected installer.' }
+    } finally { [IO.Directory]::Delete($folder,$false) }
 } finally {
-    [IO.File]::Delete($file)
-    foreach ($dir in $folder, "$MachineRoot/operator/Updates", "$MachineRoot/operator", $MachineRoot) {
+    foreach ($item in $file, $setup, (Join-Path $linked $filename)) {
+        if ([IO.File]::Exists($item)) { [IO.File]::Delete($item) }
+    }
+    foreach ($dir in $linked, $folder, "$MachineRoot/operator/Updates", "$MachineRoot/operator", $MachineRoot) {
         if ([IO.Directory]::Exists($dir)) { [IO.Directory]::Delete($dir) }
     }
 }

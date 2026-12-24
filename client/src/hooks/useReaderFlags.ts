@@ -6,7 +6,6 @@ interface FlagAction {
     action_id: string;
     observed_revision: number;
     language: FlagLanguage;
-    edition_id?: string;
 }
 
 export interface Receipt {
@@ -25,12 +24,11 @@ export interface FlagState {
 export interface FlagTarget {
     serviceId: string;
     passage: Passage;
-    editionId: string | null;
 }
 
-// Each revision of the live or published passage has its own contribution.
-export function flagKey(serviceId: string, passage: Passage, editionId: string | null) {
-    return `${serviceId}:${editionId ?? 'live'}:${passage.passage_id}:${passage.revision}`;
+// Preserve pending live reports across refresh and service closure.
+export function flagKey(serviceId: string, passage: Passage) {
+    return `${serviceId}:live:${passage.passage_id}:${passage.revision}`;
 }
 
 const pendingKey = (key: string) => `harmoni-flag-v2:${key}`;
@@ -49,13 +47,12 @@ export default function useReaderFlags(online: boolean) {
     const inFlight = useRef(new Set<string>());
     const lookup = (key: string) => flags[key] ?? restore(key);
 
-    const send = async ({ serviceId, passage, editionId }: FlagTarget, language: FlagLanguage) => {
-        const key = flagKey(serviceId, passage, editionId);
+    const send = async ({ serviceId, passage }: FlagTarget, language: FlagLanguage) => {
+        const key = flagKey(serviceId, passage);
         const previous = lookup(key);
         if (inFlight.current.has(key) || previous.receipt || previous.refused) return;
         const action = previous.action ?? {
             action_id: actionId(), observed_revision: passage.revision, language,
-            ...(editionId ? { edition_id: editionId } : {}),
         };
         const update = (state: FlagState) => setFlags(current => ({ ...current, [key]: state }));
         const refuse = () => {

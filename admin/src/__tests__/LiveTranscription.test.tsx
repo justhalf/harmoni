@@ -23,11 +23,9 @@ describe('SRT generation', () => {
         expect(srt).toContain('00:00:01,500 --> 00:00:02,500');
     });
 
-    it('skips paragraph breaks, archive labels and empty captions', () => {
+    it('skips captions without text in the selected language', () => {
         const spans: CaptionSpan[] = [
             { id: '1', orig: 'Halo', en: 'Hello', start_ms: 0, end_ms: 1000 },
-            { id: 'br', orig: '', en: '', isLineBreak: true },
-            { id: 'archive', en: 'Loaded earlier captions', orig: '', isSystemMessage: true },
             { id: 'empty', orig: 'Baik', en: ' ' },
             { id: '2', orig: 'Ya', en: 'Yes', start_ms: 2000, end_ms: 3000 },
         ];
@@ -84,7 +82,7 @@ describe('live caption batches', () => {
 
         expect(finish.spans[0].id).toBe(indonesia.spans[0].id);
         expect(finish.spans[0].orig).toBe(source.text);
-        expect(finish.spans[1].isLineBreak).toBe(true);
+        expect(finish.spans).toHaveLength(1);
         expect(finish.openSpan).toBeNull();
         expect(generateSrt(finish.spans, 'en')).toContain(
             '00:00:09,500 --> 00:00:11,700\nDear brothers and sisters in Christ.',
@@ -111,7 +109,8 @@ describe('live caption batches', () => {
             createId,
         );
 
-        expect(batch.spans.filter(span => span.orig === 'Amin.')).toHaveLength(2);
+        expect(batch.spans.map(span => span.orig)).toEqual(['Amin.', 'Amin.']);
+        expect(batch.spans[0].id).not.toBe(batch.spans[1].id);
         expect(batch.draftEn).toBe('Next');
         expect(batch.openSpan).toBeNull();
     });

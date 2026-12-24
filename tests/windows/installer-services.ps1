@@ -14,7 +14,7 @@ foreach ($action in 'Install','Repair','Uninstall','Enroll','Update') {
     if ($accepted -ne ($action -eq 'Update')) { throw "Invalid panel-only setup action policy for $action." }
 }
 $functions = @('Get-ExistingService', 'Assert-Stopped', 'Install-Service', 'Resolve-ProgramFolder',
-    'Save-ProgramInventory', 'Remove-ProgramFiles', 'Assert-ProgramAccess',
+    'Save-ProgramInventory', 'Assert-ProgramAccess',
     'Initialize-ProgramFolder', 'Assert-ProgramTree', 'Test-ProgramInstallation', 'Get-RepairArchivePath', 'Get-RepairFileHashes')
 foreach ($node in $ast.FindAll({
     param($item)
@@ -70,9 +70,36 @@ $registeredProgram = $program
 $previousProgram = $null
 $package = Join-Path $root 'package'
 $MachineRoot = Join-Path $root 'ProgramData'
+$OperatorRoot = Join-Path $MachineRoot 'operator'
+$JournalPath = Join-Path $OperatorRoot 'resources.json'
 $wrapper = Join-Path $program 'tools/WinSW.exe'
 $nginx, $connector = $dedicated
 try {
+    # Simulate a surviving helper with this test process. No controller or
+    # archive is started, and a reused PID must not prevent future repair.
+    & {
+        $common = Join-Path $PSScriptRoot '../../deploy/windows/launcher/Common.ps1'
+        $scriptAst = [Management.Automation.Language.Parser]::ParseFile($common, [ref]$null, [ref]$null)
+        foreach ($node in $scriptAst.FindAll({
+            param($item)
+            $item -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                $item.Name -in 'Current-ProcessIdentity','Test-ProcessIdentity'
+        }, $true)) { . ([scriptblock]::Create($node.Extent.Text)) }
+        [void][IO.Directory]::CreateDirectory($OperatorRoot)
+        $file = Join-Path $OperatorRoot 'archive-operation.json'
+        $operation = @{ id = [Guid]::NewGuid().ToString('N'); identity = Current-ProcessIdentity }
+        Write-JsonFile $file $operation
+        foreach ($InstallAction in 'Install','Update','Repair','Uninstall') {
+            try { Assert-Stopped; throw "Allowed $InstallAction during archive sync." }
+            catch { if ($_.Exception.Message -notlike 'Wait for archive sync*') { throw } }
+        }
+        $operation.identity.started = '1'
+        Write-JsonFile $file $operation
+        Assert-Stopped
+        [IO.File]::WriteAllText($file, '{')
+        Assert-Stopped
+        [IO.File]::Delete($file)
+    }
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $wrapper))
     [IO.File]::WriteAllText($wrapper, 'fixture')
     foreach ($scenario in @('fresh', 'repeat', 'repair', 'partial')) {
@@ -224,16 +251,16 @@ try {
     $components = @('tools', 'server')
     [void][IO.Directory]::CreateDirectory($package)
     $manifest = Join-Path $package 'checksums.json'
-    Write-JsonFile $manifest @{ files = @(@{ path = 'tools/WinSW.exe' }, @{ path = 'Install Harmoni.cmd' }) }
+    Write-JsonFile $manifest @{ files = @(@{ path = 'tools/WinSW.exe' }, @{ path = 'wheel-manifest.json' }) }
     Save-ProgramInventory
     Write-JsonFile $manifest @{ files = @(@{ path = 'server/new.py' }) }
     Save-ProgramInventory
     $unrelated = Join-Path $program 'tools/unrelated.txt'
     [IO.File]::WriteAllText($unrelated, 'keep')
-    Remove-ProgramFiles
-    if ([IO.File]::Exists($target) -or [IO.File]::Exists((Join-Path $program 'tools/WinSW.exe')) -or
-        [IO.File]::ReadAllText($unrelated) -ne 'keep' -or -not [IO.File]::Exists($wrapper)) {
-        throw 'Uninstall must remove only tracked program files in the active installation.'
+    $tracked = Read-JsonFile (Join-Path $program 'harmoni-install.json')
+    if ($tracked.installation_id -cnotmatch '^[a-f0-9]{32}$' -or 'tools/WinSW.exe' -notin $tracked.files -or
+        'server/new.py' -notin $tracked.files -or 'tools/unrelated.txt' -in $tracked.files) {
+        throw 'The removal inventory must cover only installed program files.'
     }
 } finally {
     if ((Test-Path -LiteralPath $root) -and (Resolve-Path -LiteralPath $root).Path -eq [IO.Path]::GetFullPath($root)) {

@@ -1,4 +1,4 @@
-export type Language = 'id' | 'en';
+type Language = 'id' | 'en';
 export type Bilingual = Record<Language, string>;
 export type Changes = Partial<Bilingual>;
 export const languages = ['id', 'en'] as const;
@@ -42,6 +42,7 @@ export interface Passage extends Bilingual {
     changed?: Language[];
     origin?: 'machine' | 'verifier';
     gap?: boolean;
+    resume_seconds?: number;
 }
 
 export interface FeedSnapshot {
@@ -50,14 +51,13 @@ export interface FeedSnapshot {
     service: Service;
 }
 
-export type FeedEvent = { cursor: number; service_id: string } & (
+type FeedEvent = { cursor: number; service_id: string } & (
     | { type: 'passage.added' | 'passage.replaced'; passage: Passage }
     | { type: 'service.changed'; service: Service }
 );
 
 export interface FeedEvents {
     events: FeedEvent[];
-    gap?: boolean;
 }
 
 export interface LiveStatus {
@@ -87,7 +87,6 @@ export interface ReviewCase {
     passage_id: string;
     source: 'audience' | 'verifier';
     observed_revision: number;
-    edition_id?: string | null;
     version: number;
     state: 'open' | 'resolved' | 'dismissed';
     counts?: { passage: number; id: number; en: number; both: number };
@@ -106,34 +105,8 @@ export interface Suggestion {
     passage_id: string;
     base_revision: number;
     changes: Changes;
-    rationale?: string;
-    state: string;
+    rationale?: string | null;
     created_at?: number;
-}
-
-export interface EditorialDraft {
-    draft_id: string;
-    base_edition_id: string | null;
-    revision: number;
-    passages: Passage[];
-}
-
-export interface EditorialState {
-    current_edition_id: string | null;
-    draft: EditorialDraft | null;
-    suggestions: Suggestion[];
-    ready?: boolean;
-    handoff?: 'unavailable' | 'pending' | 'received';
-    receipts?: Record<string, number>;
-    delivery?: ReleaseReceipt['delivery'] | null;
-}
-
-export interface ReleaseReceipt {
-    edition_id: string;
-    service_id: string;
-    published_at: number;
-    number?: number;
-    delivery: { queued: number; sent: number; failed: number; uncertain: number; canceled: number };
 }
 
 export class ApiError extends Error {
@@ -160,7 +133,7 @@ export function passagePath(serviceId: string, passageId: string): string {
     return `${servicePath(serviceId)}/passages/${encodeURIComponent(passageId)}`;
 }
 
-export async function request<T>(path: string, options: { method?: 'POST' | 'PUT'; body?: unknown; signal?: AbortSignal } = {}): Promise<T> {
+export async function request<T>(path: string, options: { method?: 'POST'; body?: unknown; signal?: AbortSignal } = {}): Promise<T> {
     const response = await fetch(path, {
         method: options.method ?? 'GET',
         credentials: 'same-origin',
@@ -178,11 +151,11 @@ export async function request<T>(path: string, options: { method?: 'POST' | 'PUT
     return payload as T;
 }
 
-export async function mutation<T>(path: string, body: unknown, method: 'POST' | 'PUT' = 'POST'): Promise<T> {
+export async function mutation<T>(path: string, body: unknown): Promise<T> {
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 12_000);
     try {
-        return await request<T>(path, { method, body, signal: controller.signal });
+        return await request<T>(path, { method: 'POST', body, signal: controller.signal });
     } finally {
         window.clearTimeout(timeout);
     }

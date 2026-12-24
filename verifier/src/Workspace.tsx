@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react';
-import { changedFields, formatPosition, languageLabels, languages, mutation, type Assignment, type EditorialState, type Service, type Passage, type ReviewCase, type Suggestion } from './api';
+import { changedFields, formatPosition, languageLabels, languages, mutation, type Assignment, type Service, type Passage, type ReviewCase, type Suggestion } from './api';
 import type { Appearance } from './appearance';
 import { AppearanceSelect, Brand, UpdateNotice } from './Identity';
-import EditorialRelease from './EditorialRelease';
 import PassageEditor, { BilingualText } from './PassageEditor';
 import ReviewQueue from './ReviewQueue';
-import { card, primary, quiet, secondary } from './ui';
+import { card, quiet, secondary } from './ui';
 import { usePassageScroll } from './usePassageScroll';
 import { useServiceFeed } from './useServiceFeed';
 import { hasOtherDrafts, useVerifierWork } from './useVerifierWork';
@@ -35,16 +34,6 @@ function stateLabel(feed: ReturnType<typeof useServiceFeed>) {
     return statuses[feed.live?.status ?? 'unconfirmed'];
 }
 
-function reviewStatus(editorial: EditorialState | undefined, failed: boolean, offline: boolean): string {
-    if (offline) return 'You can read the last confirmed passages offline.';
-    if (failed) return 'Post-service editing status could not be checked. Retrying automatically.';
-    if (!editorial) return 'Checking post-service editing availability…';
-    if (editorial.ready) return 'Post-service editing is available.';
-    if (editorial.handoff === 'pending') return 'Waiting for the archive to receive the transcript and reader access details.';
-    if (editorial.handoff === 'received') return 'The archive received this service. Post-service editing is available only on the archive.';
-    return 'Post-service editing is unavailable for this service.';
-}
-
 export default function Workspace({ assignment, services, onSwitch, appearance, onAppearance, onLeave }: {
     assignment: Assignment;
     services?: Service[];
@@ -59,7 +48,6 @@ export default function Workspace({ assignment, services, onSwitch, appearance, 
     const feed = useServiceFeed(assignment.service, revoke);
     const work = useVerifierWork({ assignment, onAuthorizedPassage: feed.applyReceipt, onRevoked: revoke });
     const service = feed.service;
-    const [mode, setMode] = useState<'live' | 'editorial'>(service.state === 'ended' ? 'editorial' : 'live');
     const [view, setView] = useState<'passages' | 'queue'>('passages');
     const [selectedId, setSelectedId] = useState<string>();
     const [reportId, setReportId] = useState<string>();
@@ -75,45 +63,39 @@ export default function Workspace({ assignment, services, onSwitch, appearance, 
     const queueTab = useRef<HTMLButtonElement>(null);
     const selectionVersion = useRef(0);
 
-    const inEditorial = mode === 'editorial';
     const inQueue = view === 'queue';
-    const passages = inEditorial ? work.editorial?.draft?.passages ?? feed.passages : feed.passages;
+    const passages = feed.passages;
     const selectedDraft = selectedId ? work.drafts[selectedId] : undefined;
     const report = work.reports.find((item) => item.case_id === (reportId ?? selectedDraft?.caseTarget?.case_id));
-    const suggestion = work.editorial?.suggestions?.find((item) => item.suggestion_id === suggestionId && (item.state === 'open' || item.state === 'pending'));
     const selected = passages.find((item) => item.passage_id === selectedId) ?? report?.current;
     const ready = feed.state === 'ready';
     const hasEnded = service.state === 'ended' || service.state === 'interrupted';
-    const editorialReady = hasEnded && ready && !work.suggestionError && work.editorial?.ready;
-    const endMessage = hasEnded && <p role="status" className="text-sm">
-        Live editing has ended. {reviewStatus(work.editorial, work.suggestionError, feed.state === 'offline')}
-    </p>;
-    const liveWritable = service.state === 'live' && Boolean(feed.live) && !feed.live?.storage_pending;
-    const canWrite = inEditorial ? Boolean(editorialReady && work.editorial?.draft) : ready && liveWritable;
-    const canAdjudicate = inEditorial ? Boolean(editorialReady) : ready && liveWritable;
-    const latestOrder = feed.passages[feed.passages.length - 1]?.order ?? 0;
-    const { attachList, follow, pausedAt, pause, resume } = usePassageScroll(latestOrder, inEditorial, inQueue);
-    const unread = pausedAt === undefined ? 0 : feed.passages.filter((passage) => passage.order > pausedAt).length;
+    const live = service.state === 'live';
+    const suggestions = live ? work.suggestions ?? [] : [];
+    const suggestion = suggestions.find(item => item.suggestion_id === suggestionId);
+    const canWrite = ready && live && Boolean(feed.live) && !feed.live?.storage_pending;
+    const latestOrder = passages[passages.length - 1]?.order ?? 0;
+    const { attachList, follow, pausedAt, pause, resume } = usePassageScroll(latestOrder, hasEnded, inQueue);
+    const unread = pausedAt === undefined ? 0 : passages.filter((passage) => passage.order > pausedAt).length;
     const publication = work.published?.receipt.passage.passage_id === selectedId ? work.published : undefined;
     const nextReport = work.reports.find((item) => item.state === 'open' && item.case_id !== report?.case_id);
     const openFlagCount = work.flagsChecked ? work.reports.filter((item) => item.state === 'open').length : undefined;
     const flagsStale = Boolean(work.queueMessage || !ready);
     const flagWarning = ready ? work.queueMessage : 'Waiting for a connection to check flags.';
-    const liveText = inEditorial ? feed.passages.find((passage) => passage.passage_id === selectedId) : undefined;
     const [status, explanation] = stateLabel(feed);
 
-    const refreshPrivate = useEffectEvent((signal: AbortSignal) => work.refreshPrivate(true, signal, hasEnded || inEditorial || inQueue));
+    const refreshPrivate = useEffectEvent((signal: AbortSignal) => work.refreshPrivate({ signal, withSuggestions: live && inQueue }));
     useEffect(() => {
         if (!ready) return;
         const controller = new AbortController();
         let timer = 0;
         async function update() {
             await refreshPrivate(controller.signal);
-            if (!controller.signal.aborted) timer = window.setTimeout(() => void update(), 4500);
+            if (!hasEnded && !controller.signal.aborted) timer = window.setTimeout(() => void update(), 4500);
         }
         void update();
         return () => { controller.abort(); window.clearTimeout(timer); };
-    }, [ready, inEditorial, view, service.state]);
+    }, [ready, hasEnded, view, service.state]);
 
     useLayoutEffect(() => {
         if (!selectedId || !panel.current) return;
@@ -170,12 +152,6 @@ export default function Workspace({ assignment, services, onSwitch, appearance, 
         if (next === view) return;
         clearViewFeedback();
         setView(next);
-    }
-
-    function changeMode(next: typeof mode) {
-        if (next === mode) return;
-        clearViewFeedback();
-        setMode(next);
     }
 
     function backToLive() {
@@ -258,26 +234,23 @@ export default function Workspace({ assignment, services, onSwitch, appearance, 
             edited: proposed ? { ...passage, ...proposed.changes } : { id: passage.id, en: passage.en },
             caseTarget: report?.state === 'open' ? { case_id: report.case_id, version: report.version } : undefined,
             suggestionId: proposed?.suggestion_id,
-            editorialRevision: inEditorial ? work.editorial?.draft?.revision : undefined,
         });
         if (proposed && proposed.base_revision !== passage.revision) work.setNotice('This suggestion is based on older wording. Review both fields before publishing.');
     }
 
     function save() {
         if (!selectedDraft || !selected) return;
-        if (inEditorial && !selectedDraft.pending) work.saveEditorial(selectedDraft);
-        else work.publish(selectedDraft, { canPublish: canWrite && !inEditorial });
+        work.publish(selectedDraft, { canPublish: canWrite });
     }
 
     const editor = selected && (!inQueue || (reportId && report) || suggestion) && (
         <PassageEditor key={reportId ?? suggestionId ?? selected.passage_id} inline={inQueue} serviceId={service.service_id}
-                passage={selected} liveText={liveText} draft={selectedDraft} ready={ready} canWrite={canWrite} canAdjudicate={canAdjudicate}
-                livePaused={service.state === 'live' && !inEditorial}
-                editorial={inEditorial} editorialRevision={inEditorial ? work.editorial?.draft?.revision : undefined} busy={work.busy} panel={panel} notice={work.notice}
+                passage={selected} draft={selectedDraft} ready={ready} canWrite={canWrite} live={live}
+                busy={work.busy} panel={panel} notice={work.notice}
                 report={report?.state === 'open' ? report : undefined} suggestion={suggestion}
                 onNextReport={view === 'queue' && nextReport ? () => chooseReport(nextReport) : undefined}
-                receipt={publication?.text} undoAvailable={Boolean(!inEditorial && publication && selected.revision === publication.receipt.passage.revision)}
-                backToLive={!inEditorial && !hasEnded ? { unread, follow: backToLive } : undefined}
+                receipt={publication?.text} undoAvailable={Boolean(live && publication && selected.revision === publication.receipt.passage.revision)}
+                backToLive={!hasEnded ? { unread, follow: backToLive } : undefined}
                 onClose={() => close()} onEdit={() => edit(selected)} onUpdate={work.putDraft}
                 onReconcileReport={(keep) => {
                     if (!selectedDraft) return;
@@ -286,18 +259,18 @@ export default function Workspace({ assignment, services, onSwitch, appearance, 
                 onReapply={() => {
                     if (!selectedDraft) return;
                     work.putDraft({ ...selectedDraft, base: selected,
-                        edited: { ...selected, ...changedFields(selectedDraft.base, selectedDraft.edited) }, editorialRevision: work.editorial?.draft?.revision });
+                        edited: { ...selected, ...changedFields(selectedDraft.base, selectedDraft.edited) } });
                     work.setNotice('Draft reapplied to the current wording. Review before publishing.');
                 }}
                 onDiscard={() => { work.discardDraft(selected.passage_id); work.setNotice(''); }} onSave={save}
                 onFlag={() => work.flag(selected)}
                 onDisposition={(state) => {
                     if (report) work.disposition(report, state, reviewFeedback());
-                    else if (suggestion && state === 'dismissed') work.decideSuggestion(suggestion, selected, 'dismiss', inEditorial, reviewFeedback());
+                    else if (suggestion && state === 'dismissed') work.decideSuggestion(suggestion, selected, 'dismiss', reviewFeedback());
                 }}
                 onUseSuggestion={(publish) => {
                     if (!suggestion) return;
-                    if (publish) work.decideSuggestion(suggestion, selected, 'accept', inEditorial);
+                    if (publish) work.decideSuggestion(suggestion, selected, 'accept');
                     else edit(selected, suggestion);
                 }}
                 onUndo={() => {
@@ -306,7 +279,7 @@ export default function Workspace({ assignment, services, onSwitch, appearance, 
                     for (const language of languages) {
                         if (publication.receipt.changed.includes(language)) prior[language] = publication.before[language];
                     }
-                    work.publish({ base: selected, edited: prior }, { canPublish: canWrite && !inEditorial, undo: true });
+                    work.publish({ base: selected, edited: prior }, { canPublish: canWrite, undo: true });
                 }} />
     );
 
@@ -337,7 +310,7 @@ export default function Workspace({ assignment, services, onSwitch, appearance, 
                     <button className="verifier-switch" type="button" aria-pressed={view === 'passages'} onClick={() => changeView('passages')}>All passages</button>
                     <button ref={queueTab} className="verifier-switch" type="button" aria-pressed={view === 'queue'} onClick={() => changeView('queue')}>Review queue ({openFlagCount ?? '—'}){flagsStale && (work.flagsChecked ? ' · Stale' : work.queueMessage ? ' · Unavailable' : '')}</button>
                 </div>
-                {!inEditorial && !hasEnded && !selected && pausedAt !== undefined && <button type="button" className={secondary} onClick={backToLive}>
+                {!hasEnded && !selected && pausedAt !== undefined && <button type="button" className={secondary} onClick={backToLive}>
                     Back to live{unread > 0 && ` · ${unread} new`}
                 </button>}
                 <button type="button" className={quiet} aria-expanded={workspaceExpanded} aria-controls="workspace-options" onClick={() => setWorkspaceExpanded(!workspaceExpanded)}>Workspace</button>
@@ -346,37 +319,22 @@ export default function Workspace({ assignment, services, onSwitch, appearance, 
                 <p className="font-semibold">Signed in as {assignment.name} · {service.name}</p>
                 <p className="text-sm text-[var(--harmoni-secondary)]">{service.day} · Singapore</p>
                 <div className="flex flex-wrap gap-2">
-                    <button type="button" className="verifier-switch" aria-pressed={!inEditorial} onClick={() => changeMode('live')}>Live errata</button>
-                    <button type="button" className="verifier-switch" aria-pressed={inEditorial} onClick={() => changeMode('editorial')}>Post-service errata</button>
                     <button type="button" className={secondary} aria-expanded={accessExpanded} onClick={() => setAccessExpanded(!accessExpanded)}>Verifier access</button>
                     <button type="button" className={secondary} disabled={leaving} onClick={() => void signOut()}>Sign out</button>
                 </div>
                 {accessExpanded && <p className="text-sm">{services ? 'Your invitation covers current and future services.' : `Your accepted assignment is for ${service.name}.`} Live corrections are available only during the service. Ask AV for a new code to sign in on another device. AV can revoke your assignment.</p>}
                 <AppearanceSelect value={appearance} onChange={onAppearance} />
             </section>}
-            {!inEditorial && hasEnded && <div className={`${card} flex shrink-0 flex-wrap items-center justify-between gap-2 p-3`}>
-                {endMessage}
-                {editorialReady && <button type="button" className={secondary} onClick={() => changeMode('editorial')}>Review after service</button>}
-            </div>}
-            {inEditorial && <section className={`${card} grid max-h-[40dvh] shrink-0 gap-2 overflow-y-auto p-3`} aria-label="Post-service errata">
-                <h1 className="font-semibold">Post-service errata · {service.name}</h1>
-                <p className="text-sm text-[var(--harmoni-secondary)]">{service.day} · Singapore</p>
-                {!hasEnded && <p className="text-sm">Post-service editing requires an archived service. You can make live corrections during the service.</p>}
-                {endMessage}
-                {editorialReady && work.editorial && <>
-                    <p className="text-sm text-[var(--harmoni-secondary)]">{work.editorial.receipts?.audio ? 'Transcript and audio received.' : 'Transcript received. Audio may still be pending.'}</p>
-                    {!work.editorial.draft && <button type="button" className={`${primary} justify-self-start`} disabled={work.busy} onClick={work.startEditorial}>Open private draft</button>}
-                </>}
-                {hasEnded && work.editorial?.ready && <EditorialRelease service={service} editorial={work.editorial}
-                    enabled={Boolean(editorialReady) && !work.busy} onReleased={() => void work.refreshPrivate(true)} />}
-            </section>}
+            {hasEnded && <p role="status" className={`${card} shrink-0 p-3 text-sm`}>
+                Live editing has ended. This transcript is read-only.
+            </p>}
             {inQueue && reviewNotice && <p role="status" className="shrink-0 px-2 text-sm">{reviewNotice.text}</p>}
             {work.notice && !editor && <p role="status" className="shrink-0 px-2 text-sm">{work.notice}</p>}
             <div className={`grid min-h-0 min-w-0 flex-1 grid-rows-[minmax(0,1fr)] gap-3 ${!inQueue && selected ? 'lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]' : ''}`}>
                 {inQueue ? <div data-review-list="" className="min-h-0 min-w-0 overflow-y-auto overscroll-contain">
                     <ReviewQueue reports={work.reports} openFlagCount={openFlagCount}
-                        checkingSuggestions={!work.editorial && !work.suggestionError} suggestionError={work.suggestionError}
-                        onRetry={ready ? () => void work.refreshPrivate(true) : undefined} suggestions={work.editorial?.suggestions ?? []}
+                        checkingSuggestions={live && !work.suggestions && !work.suggestionError} suggestionError={live && work.suggestionError}
+                        onRetry={ready ? () => void work.refreshPrivate({ withSuggestions: live }) : undefined} suggestions={suggestions}
                         passages={passages} message={flagWarning} reportId={reportId} suggestionId={suggestionId}
                         editor={editor} onReport={chooseReport} onSuggestion={chooseSuggestion} />
                 </div> :
@@ -394,10 +352,12 @@ export default function Workspace({ assignment, services, onSwitch, appearance, 
                                 <span aria-label={languageLabels[language]} className="text-xs font-semibold text-[var(--harmoni-secondary)] lg:sr-only">{language.toUpperCase()}</span>
                                 <span lang={language} className="min-w-0 whitespace-pre-wrap break-words">{passage[language] || (language === 'en' ? <span lang="en" className="text-[var(--harmoni-secondary)]">English pending</span> : '—')}</span>
                             </span>)}
-                            {passage.gap && <span className="col-start-2 text-xs font-semibold text-[var(--harmoni-caution)] lg:col-span-2">Caption gap</span>}
+                            {passage.gap && <span className="col-start-2 text-xs font-semibold text-[var(--harmoni-caution)] lg:col-span-2">
+                                {passage.resume_seconds === undefined ? 'Caption gap' : 'Captions resumed'}
+                            </span>}
                             {(work.drafts[passage.passage_id] || (passage.origin === 'verifier' && passage.changed?.length)) && <span className="col-start-2 text-xs font-semibold text-[var(--harmoni-gold-text)] lg:col-span-2">{work.drafts[passage.passage_id] ? 'Draft in this tab' : 'Edited'}</span>}
                         </button>)}
-                        {!inEditorial && feed.live && (feed.live.interim.id || feed.live.interim.en) && <section className="grid gap-1 p-3 text-sm text-[var(--harmoni-secondary)]" aria-label="Transcribing">
+                        {live && feed.live && (feed.live.interim.id || feed.live.interim.en) && <section className="grid gap-1 p-3 text-sm text-[var(--harmoni-secondary)]" aria-label="Transcribing">
                             <h2 className="font-semibold">Transcribing</h2><BilingualText text={feed.live.interim} />
                         </section>}
                     </div>}

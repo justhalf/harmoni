@@ -30,7 +30,7 @@ function mockServer(overrides: (path: string, options?: RequestInit) => Response
         if (path.startsWith(`${rootPath}/events?`)) return json({ events: [] });
         if (path === `${rootPath}/live-status`) return json({ status: 'live', interim: { id: '', en: '' } });
         if (path === `${rootPath}/flags`) return json({ cases: [] });
-        if (path === `${rootPath}/editorial`) return json({ suggestions: [], draft: null, current_edition_id: null, ready: false });
+        if (path === `${rootPath}/suggestions`) return json({ suggestions: [] });
         return json({ detail: 'Not found' }, 404);
     });
 }
@@ -44,8 +44,28 @@ function receipt(request: Correction, current = passage) {
     };
 }
 
+// Wait for the text before checking the accessible button once.
+async function findPassageButton() {
+    const text = await screen.findByText(passage.id, { selector: 'button [lang="id"]' });
+    const row = screen.getByRole('button', { name: /Paulus menulis/ });
+    expect(row).toContainElement(text);
+    return row;
+}
+
+async function findViewButton(name: string) {
+    const button = await screen.findByText(name, { selector: 'button' });
+    expect(screen.getByRole('button', { name })).toBe(button);
+    return button;
+}
+
+async function switchView(name: string) {
+    const button = await findViewButton(name);
+    // Switching views refreshes flags and suggestions.
+    await act(async () => { fireEvent.click(button); });
+}
+
 async function openEditor() {
-    fireEvent.click(await screen.findByRole('button', { name: /Paulus menulis/ }));
+    fireEvent.click(await findPassageButton());
     fireEvent.click(screen.getByRole('button', { name: 'Edit passage' }));
 }
 
@@ -72,10 +92,11 @@ describe('Verifier assignment', () => {
         fireEvent.click(await screen.findByRole('button', { name: 'Accept as Maya · All services' }));
         await screen.findByRole('heading', { name: 'Signed in as Maya' });
         fireEvent.click(screen.getByRole('button', { name: 'Refresh services' }));
-        await screen.findByRole('button', { name: /Paulus menulis/ });
+        await findPassageButton();
         fireEvent.change(screen.getByRole('combobox', { name: 'Switch service' }), { target: { value: ku2.service_id } });
         await screen.findByText('Waiting for the assigned service to start.');
-        expect(screen.queryByRole('button', { name: /Paulus menulis/ })).not.toBeInTheDocument();
+        expect(screen.queryByText(passage.id)).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: /Paulus menulis/ })).toBeNull();
         expect(fetcher.mock.calls.filter(([path]) => path === acceptPath)).toHaveLength(1);
         fireEvent.click(screen.getByRole('button', { name: 'Workspace' }));
         fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
@@ -99,7 +120,7 @@ describe('Verifier assignment', () => {
             'You stay signed in on this device until you sign out or AV revokes your access.',
         );
         fireEvent.click(accept);
-        expect(await screen.findByRole('button', { name: /Paulus menulis/ })).toBeInTheDocument();
+        expect(await findPassageButton()).toBeInTheDocument();
         const acceptRequest = fetcher.mock.calls.find(([path]) => path === acceptPath);
         expect(acceptRequest?.[1]).toMatchObject({ method: 'POST', credentials: 'same-origin', body: '{"code":"private-code"}' });
         expect(fetcher.mock.calls.map(([path]) => path)).not.toContain('/api/verify-token');
@@ -125,7 +146,7 @@ describe('Verifier assignment', () => {
         expect(fetcher.mock.calls.map(([path]) => path)).toEqual([previewPath]);
 
         fireEvent.click(screen.getByRole('button', { name: 'Return to my existing session' }));
-        expect(await screen.findByRole('button', { name: /Paulus menulis/ })).toBeVisible();
+        expect(await findPassageButton()).toBeVisible();
     });
 
     it('uses the server clock to clear a preview whose deadline has elapsed', async () => {
@@ -169,7 +190,7 @@ describe('Verifier assignment', () => {
 
         fireEvent.click(await screen.findByRole('button', { name: 'Accept as Maya · KU1' }));
         if (matches) {
-            expect(await screen.findByRole('button', { name: /Paulus menulis/ })).toBeVisible();
+            expect(await findPassageButton()).toBeVisible();
         } else {
             expect(await screen.findByRole('alert')).toHaveTextContent('could not confirm acceptance');
             expect(screen.getByRole('button', { name: 'Accept as Maya · KU1' })).toBeEnabled();
@@ -196,7 +217,7 @@ describe('Following a live service', () => {
     it.each([60, 2, 1])('keeps the visible passage through %i px scroll steps and rows growing above it', async (step) => {
         mockServer();
         render(<App />);
-        const row = await screen.findByRole('button', { name: /Paulus menulis/ });
+        const row = await findPassageButton();
         const pane = screen.getByLabelText('Settled passages');
         let above = 0;
         let below = 0;
@@ -227,59 +248,95 @@ describe('Following a live service', () => {
     });
 });
 
-describe('Post-service editing', () => {
-    const ended = { ...service, state: 'ended' };
-    const unavailable = 'Live editing has ended. Post-service editing is unavailable for this service.';
-    const editorialPath = `${rootPath}/editorial`;
+describe('Closed services', () => {
+    it('unlocks the existing draft when the same service resumes without automatically publishing it', async () => {
+        vi.useFakeTimers();
+        try {
+            const transition = (cursor: number, state: string) => ({
+                type: 'service.changed', service_id: service.service_id, cursor, service: { ...service, state },
+            });
+            const fetcher = mockServer(path => {
+                if (path === `${rootPath}/events?after=1`) return json({ events: [transition(2, 'ended')] });
+                if (path === `${rootPath}/events?after=2`) return json({ events: [
+                    transition(3, 'live'),
+                    { type: 'passage.added', service_id: service.service_id, cursor: 4, passage: {
+                        ...passage, passage_id: 'more', order: 2, id: 'Salam.', en: 'Greetings.', gap: true, resume_seconds: 23,
+                    } },
+                ] });
+            });
+            render(<App />);
+            await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+            fireEvent.click(screen.getByRole('button', { name: /Paulus menulis/ }));
+            fireEvent.click(screen.getByRole('button', { name: 'Edit passage' }));
+            const field = screen.getByRole('textbox', { name: 'English (EN)' });
+            fireEvent.change(field, { target: { value: 'Keep my wording.' } });
+            await act(async () => { await vi.advanceTimersByTimeAsync(1300); });
+            expect(screen.getByText(/This transcript is read-only/)).toBeVisible();
+            expect(field).toHaveAttribute('readonly');
+            await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+            expect(screen.queryByText(/This transcript is read-only/)).toBeNull();
+            expect(field).not.toHaveAttribute('readonly');
+            expect(field).toHaveValue('Keep my wording.');
+            expect(screen.getByRole('button', { name: 'Publish correction' })).toBeEnabled();
+            expect(screen.getByText('Captions resumed')).toBeInTheDocument();
+            expect(fetcher.mock.calls.every(([, options]) => options?.method === 'GET')).toBe(true);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
 
-    function openEnded(editorial: Response) {
-        mockServer(path => {
-            if (path === '/api/verifier/session') return json({ ...assignment, service: ended });
-            if (path === `${rootPath}/snapshot`) return json({ service: ended, cursor: 1, passages: [passage] });
-            if (path === editorialPath) return editorial.clone();
+    it.each(['ended', 'interrupted'])('shows a read-only %s transcript without contacting an archive', async state => {
+        const closed = { ...service, state };
+        const fetcher = mockServer(path => {
+            if (path === '/api/verifier/session') return json({ ...assignment, service: closed });
+            if (path === `${rootPath}/snapshot`) return json({ service: closed, cursor: 1, passages: [passage] });
         });
         render(<App />);
-    }
-
-    it.each(['unavailable', undefined])('keeps an ended booth read-only with handoff %s', async handoff => {
-        openEnded(json({ ready: false, handoff, receipts: {}, draft: null, suggestions: [] }));
-        expect(await screen.findByText(unavailable)).toBeVisible();
-        expect(screen.queryByText(/pending|private draft/i)).not.toBeInTheDocument();
-        expect(screen.queryByRole('region', { name: 'Reader edition' })).not.toBeInTheDocument();
-        fireEvent.click(screen.getByRole('button', { name: /Paulus menulis/ }));
+        expect(await screen.findByText('Live editing has ended. This transcript is read-only.')).toBeVisible();
+        const workspace = screen.getByRole('button', { name: 'Workspace' });
+        fireEvent.click(workspace);
+        expect(screen.queryByRole('button', { name: 'Post-service errata' })).not.toBeInTheDocument();
+        fireEvent.click(workspace);
+        fireEvent.click(await findPassageButton());
         expect(screen.queryByRole('button', { name: 'Edit passage' })).not.toBeInTheDocument();
         expect(screen.queryByRole('button', { name: 'Back to live' })).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Flag for later' })).not.toBeInTheDocument();
+        await switchView('Review queue (0)');
+        await screen.findByText('No open review items.');
+        const permittedPaths = ['/api/verifier/session', `${rootPath}/snapshot`, `${rootPath}/flags`, `${rootPath}/events?after=1`];
+        expect(fetcher.mock.calls.every(([path, options]) =>
+            permittedPaths.includes(String(path)) && options?.method === 'GET')).toBe(true);
     });
 
-    it('explains the closure when an open live tab receives the ended snapshot', async () => {
-        mockServer(path => path === `${rootPath}/snapshot` ? json({ service: ended, cursor: 2, passages: [passage] }) : undefined);
+    it('checks an unconfirmed live correction after End without ever resubmitting it', async () => {
+        const key = `harmoni-verifier-draft-v1:${service.service_id}:${assignment.assignment_id}`;
+        const edited = { id: passage.id, en: 'Keep my change.' };
+        const pending = { action_id: 'unconfirmed', changes: { en: edited.en }, base_revision: 1 };
+        sessionStorage.setItem(key, JSON.stringify({ [passage.passage_id]: { base: passage, edited, pending } }));
+        const fetcher = mockServer(path => path === `${rootPath}/snapshot`
+            ? json({ service: { ...service, state: 'ended' }, cursor: 2, passages: [passage] }) : undefined);
         render(<App />);
-        expect(await screen.findByText(unavailable)).toBeVisible();
-        expect(screen.queryByRole('button', { name: 'Open private draft' })).not.toBeInTheDocument();
+        fireEvent.click(await findPassageButton());
+        fireEvent.click(await screen.findByRole('button', { name: 'Check publication' }));
+        await screen.findByText(/Publication was not recorded/);
+        expect(screen.getByRole('textbox', { name: 'English (EN)' })).toHaveValue(edited.en);
+        expect(fetcher.mock.calls.some(([path]) => path === `${rootPath}/actions/unconfirmed`)).toBe(true);
+        expect(fetcher.mock.calls.every(([, options]) => options?.method === 'GET')).toBe(true);
     });
 
-    it('distinguishes a pending transfer from a ready archive', async () => {
-        openEnded(json({ ready: false, handoff: 'pending', draft: null, suggestions: [] }));
-        expect(await screen.findByText(/Waiting for the archive/)).toBeVisible();
-        expect(screen.queryByText(/private draft/i)).not.toBeInTheDocument();
-    });
-
-    it('does not authorize a draft on an acknowledged booth', async () => {
-        openEnded(json({ ready: false, handoff: 'received', draft: null, suggestions: [] }));
-        expect(await screen.findByText(/The archive received this service/)).toBeVisible();
-        expect(screen.queryByText(/private draft/i)).not.toBeInTheDocument();
-    });
-
-    it('offers drafts when this archive confirms review is ready', async () => {
-        openEnded(json({ ready: true, receipts: { transcript: 1, eligibility: 1 }, draft: null, suggestions: [] }));
-        expect(await screen.findByRole('button', { name: 'Open private draft' })).toBeEnabled();
-        expect(screen.getByRole('region', { name: 'Reader edition' })).toBeVisible();
-    });
-
-    it('distinguishes a failed review check from a pending transfer', async () => {
-        openEnded(json({}, 503));
-        expect(await screen.findByText(/could not be checked/)).toBeVisible();
-        expect(screen.queryByText(/pending|private draft/i)).not.toBeInTheDocument();
+    it('retains unsent wording without offering publication when an open tab receives a closed service', async () => {
+        const key = `harmoni-verifier-draft-v1:${service.service_id}:${assignment.assignment_id}`;
+        const edited = { id: passage.id, en: 'Keep my change.' };
+        sessionStorage.setItem(key, JSON.stringify({ [passage.passage_id]: { base: passage, edited } }));
+        mockServer(path => path === `${rootPath}/snapshot`
+            ? json({ service: { ...service, state: 'ended' }, cursor: 2, passages: [passage] }) : undefined);
+        render(<App />);
+        expect(await screen.findByText(/This transcript is read-only/)).toBeVisible();
+        fireEvent.click(await findPassageButton());
+        const field = screen.getByRole('textbox', { name: 'English (EN)' });
+        expect(field).toHaveValue(edited.en);
+        expect(field).toHaveAttribute('readonly');
+        expect(screen.queryByRole('button', { name: 'Publish correction' })).not.toBeInTheDocument();
     });
 });
 
@@ -370,21 +427,76 @@ describe('Private review', () => {
         observed_revision: 1, created_at: 1_797_000_000, counts: { passage: 1, id: 1, en: 1, both: 1 }, current: passage,
     };
 
+    const suggestion = {
+        suggestion_id: 's1', passage_id: passage.passage_id, base_revision: 1,
+        state: 'open', changes: { en: 'Paul wrote to the church in Philippi.' },
+    };
+
+    it.each(['accept', 'dismiss'])('uses only the live suggestion API to %s a proposal', async decision => {
+        const path = `${rootPath}/suggestions`;
+        const decisionPath = `${path}/s1/${decision}`;
+        let decided = false;
+        const fetcher = mockServer(url => {
+            if (url === path) return json({ suggestions: decided ? [] : [suggestion] });
+            if (url === decisionPath) {
+                decided = true;
+                return json(decision === 'accept' ? { passage: { ...passage, ...suggestion.changes, revision: 2 } } : {});
+            }
+        });
+        render(<App />);
+        await switchView('Review queue (0)');
+        fireEvent.click(await screen.findByRole('button', { name: 'Open suggestion' }));
+        const name = decision === 'accept' ? 'Accept and publish' : 'Dismiss suggestion';
+        fireEvent.click(screen.getByRole('button', { name }));
+        await screen.findByText('No open review items.');
+        const writes = fetcher.mock.calls.filter(([, options]) => options?.method === 'POST');
+        expect(writes).toHaveLength(1);
+        expect(writes[0][0]).toBe(decisionPath);
+        expect(JSON.parse(String(writes[0][1]?.body))).toEqual({ action_id: expect.any(String) });
+        await switchView('All passages');
+        expect(screen.getByText(decision === 'accept' ? suggestion.changes.en : passage.en)).toBeVisible();
+    });
+
+    it('links an edited live suggestion to its correction', async () => {
+        let edited: Correction | undefined;
+        mockServer((path, options) => {
+            if (path === `${rootPath}/suggestions`) return json({ suggestions: edited ? [] : [suggestion] });
+            if (path === correctionPath) {
+                edited = JSON.parse(String(options?.body)) as Correction;
+                return json(receipt(edited));
+            }
+        });
+        render(<App />);
+        await switchView('Review queue (0)');
+        fireEvent.click(await screen.findByRole('button', { name: 'Open suggestion' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Edit first' }));
+        const input = screen.getByRole('textbox', { name: 'English (EN)' });
+        expect(input).toHaveValue(suggestion.changes.en);
+        expect(screen.queryByRole('button', { name: 'Accept and publish' })).not.toBeInTheDocument();
+        const en = 'Paul wrote to the Philippians.';
+        fireEvent.change(input, { target: { value: en } });
+        fireEvent.click(screen.getByRole('button', { name: 'Publish correction' }));
+        await screen.findByText('No open review items.');
+        expect(edited).toMatchObject({ base_revision: 1, suggestion_id: suggestion.suggestion_id, changes: { en } });
+    });
+
     it('keeps an unknown or stale count distinct from a verified empty queue', async () => {
         let failing = true;
         mockServer(path => {
             if (path === `${rootPath}/flags`) return failing ? json({}, 503) : json({ cases: [openFlag] });
         });
         render(<App />);
-        fireEvent.click(await screen.findByRole('button', { name: 'Review queue (—) · Unavailable' }));
-        const retry = await screen.findByRole('button', { name: 'Try again' });
+        await switchView('Review queue (—) · Unavailable');
+        const retry = screen.getByRole('button', { name: 'Try again' });
         expect(screen.queryByText('No open review items.')).not.toBeInTheDocument();
+
         failing = false;
         fireEvent.click(retry);
-        expect(await screen.findByRole('button', { name: 'Review queue (1)' })).toHaveAttribute('aria-pressed', 'true');
+        expect(await findViewButton('Review queue (1)')).toHaveAttribute('aria-pressed', 'true');
+
         failing = true;
         fireEvent.click(screen.getByRole('button', { name: 'All passages' }));
-        expect(await screen.findByRole('button', { name: 'Review queue (1) · Stale' })).toBeVisible();
+        expect(await findViewButton('Review queue (1) · Stale')).toBeVisible();
     });
 
     it.each([
@@ -395,7 +507,7 @@ describe('Private review', () => {
         const report = { ...openFlag, counts: { passage: 0, id, en, both } };
         mockServer(path => path === `${rootPath}/flags` ? json({ cases: [report] }) : undefined);
         render(<App />);
-        fireEvent.click(await screen.findByRole('button', { name: 'Review queue (1)' }));
+        await switchView('Review queue (1)');
         expect(within(screen.getByRole('article')).getByText(language)).toBeVisible();
         fireEvent.click(screen.getByRole('button', { name: 'Open flag' }));
         fireEvent.click(screen.getByRole('button', { name: 'Edit passage' }));
@@ -437,7 +549,7 @@ describe('Private review', () => {
         } }) : undefined);
         const { container, unmount } = render(<App />);
         try {
-            fireEvent.click(await screen.findByRole('button', { name: /Paulus menulis/ }));
+            fireEvent.click(await findPassageButton());
             fireEvent.click(screen.getByRole('button', { name: 'Play Indonesian clip' }));
             expect(await screen.findByText(/first 21.85 of 25.00 seconds/)).toBeVisible();
             expect(screen.queryByRole('button', { name: 'More context' })).not.toBeInTheDocument();
@@ -464,10 +576,12 @@ describe('Private review', () => {
             return json({ cases: poll === 1 ? [openFlag] : [newFlag] });
         });
         render(<App />);
-        fireEvent.click(await screen.findByRole('button', { name: 'Review queue (1)' }));
+        await switchView('Review queue (1)');
         await waitFor(() => expect(pending).toBeDefined());
         fireEvent.click(screen.getByRole('button', { name: 'All passages' }));
-        fireEvent.click(screen.getByRole('button', { name: 'Review queue (1)' }));
+        const queue = screen.getByRole('button', { name: 'Review queue (1)' });
+        expect(queue).toHaveAttribute('aria-pressed', 'false');
+        fireEvent.click(queue);
         await screen.findByText('English');
         fireEvent.click(screen.getByRole('button', { name: 'Open flag' }));
         await act(async () => { pending?.(json({ cases: [] })); });
@@ -486,8 +600,8 @@ describe('Private review', () => {
             }
         });
         render(<App />);
-        await screen.findByRole('button', { name: /Paulus menulis/ });
-        fireEvent.click(await screen.findByRole('button', { name: 'Review queue (1)' }));
+        await findPassageButton();
+        await switchView('Review queue (1)');
         fireEvent.click(await screen.findByRole('button', { name: 'Open flag' }));
         const details = within(screen.getByRole('region', { name: 'Private flag details' }));
         expect(details.getByText('4 reporting browsers')).toBeInTheDocument();
@@ -507,14 +621,10 @@ describe('Private review', () => {
         const resolved: ReviewCase = { ...openFlag, case_id: 'closed', state: 'resolved' };
         mockServer((path) => {
             if (path === `${rootPath}/flags`) return json({ cases: [openFlag, second, resolved] });
-            if (path === `${rootPath}/editorial`) {
-                return json({ draft: null, suggestions: [{ suggestion_id: 's1', passage_id: passage.passage_id,
-                    base_revision: 1, state: 'open', changes: { en: 'Peace.' } }] });
-            }
+            if (path === `${rootPath}/suggestions`) return json({ suggestions: [suggestion] });
         });
         render(<App />);
-        expect(await screen.findByRole('button', { name: 'Review queue (2)' })).toBeInTheDocument();
-        fireEvent.click(screen.getByRole('button', { name: 'Review queue (2)' }));
+        await switchView('Review queue (2)');
         expect(await screen.findByRole('button', { name: 'Open suggestion' })).toBeInTheDocument();
         const [firstCard, secondCard] = screen.getAllByRole('article');
         const open = within(secondCard).getByRole('button', { name: 'Open flag' });
@@ -540,7 +650,7 @@ describe('Private review', () => {
             }
         });
         render(<App />);
-        fireEvent.click(await screen.findByRole('button', { name: 'Review queue (1)' }));
+        await switchView('Review queue (1)');
         fireEvent.click(screen.getByRole('button', { name: 'Open flag' }));
         fireEvent.click(screen.getByText('Other flag actions'));
         const dismiss = await screen.findByRole('button', { name: 'Dismiss flag' });
@@ -556,7 +666,7 @@ describe('Private review', () => {
             fireEvent.click(screen.getByRole('button', { name: 'All passages' }));
         }
         expect(screen.queryByText('Flag dismissed.')).not.toBeInTheDocument();
-        fireEvent.click(await screen.findByRole('button', { name: 'Review queue (0)' }));
+        await switchView('Review queue (0)');
         expect(screen.queryByText('Flag dismissed.')).not.toBeInTheDocument();
     });
 });

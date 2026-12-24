@@ -1,5 +1,5 @@
-export type ReaderPhase = 'auth' | 'waiting' | 'live' | 'ended' | 'pending';
-export type Language = 'id' | 'en';
+type ReaderPhase = 'auth' | 'waiting' | 'live' | 'ended' | 'pending';
+type Language = 'id' | 'en';
 export type FlagLanguage = Language | 'both' | null;
 
 export interface Service {
@@ -7,8 +7,7 @@ export interface Service {
     name: string;
     day: string;
     state: 'prepared' | 'live' | 'ending' | 'ended' | 'interrupted';
-    edition_id: string | null;
-    email_delivery?: 'disabled' | 'pending' | 'ready';
+    cursor?: number;
 }
 
 export interface Resolution {
@@ -35,19 +34,13 @@ export interface Passage {
     changed?: Language[];
     origin?: 'machine' | 'verifier';
     gap?: boolean;
+    resume_seconds?: number;
 }
 
 export interface Snapshot {
     service: Service;
     passages: Passage[];
     cursor: number;
-}
-
-export interface Edition {
-    edition_id: string;
-    service_id: string;
-    passages: Passage[];
-    published_at: string;
 }
 
 export type CaptionState = 'starting' | 'live' | 'reconnecting' | 'standby' | 'ended';
@@ -61,11 +54,9 @@ export interface StreamMessage {
     cursor?: number;
     id?: string;
     en?: string;
-    caption_state?: CaptionState;
     status?: CaptionState;
     storage_pending?: boolean;
     replay?: boolean;
-    gap?: boolean;
 }
 
 export class ReaderRequestError extends Error {
@@ -75,7 +66,7 @@ export class ReaderRequestError extends Error {
 }
 
 export async function readerRequest<T>(path: string, init?: RequestInit): Promise<T> {
-    const response = await fetch(path, { credentials: 'same-origin', cache: 'no-store', ...init });
+    const response = await fetch(path, { credentials: 'same-origin', cache: 'no-store', redirect: 'error', ...init });
     if (!response.ok) throw new ReaderRequestError(response.status, response.headers.get('Retry-After'));
     return response.json() as Promise<T>;
 }
@@ -129,7 +120,7 @@ export function passageTime(milliseconds: number | null | undefined) {
     return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 }
 
-export interface ChangedWord {
+interface ChangedWord {
     text: string;
     changed: boolean;
 }
@@ -174,10 +165,9 @@ export function readPreference(key: string) {
     }
 }
 
-export function savePreference(key: string, value: string | null) {
+export function savePreference(key: string, value: string) {
     try {
-        if (value === null) localStorage.removeItem(key);
-        else localStorage.setItem(key, value);
+        localStorage.setItem(key, value);
     } catch {
         // A private browser can deny persistent device preferences.
     }

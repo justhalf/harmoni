@@ -1,7 +1,6 @@
 import '@testing-library/jest-dom';
 
-// jsdom doesn't implement window.matchMedia — mock it for components
-// that check prefers-color-scheme (e.g., App.tsx dark mode initializer).
+// Simulate the system appearance preference in jsdom.
 Object.defineProperty(window, 'matchMedia', {
     writable: true,
     value: (query: string) => ({

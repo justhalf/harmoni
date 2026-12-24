@@ -108,9 +108,10 @@ try {
         if (-not $rejected -or (Get-ActiveWebRelease $release $web).version -ne 'v1.0.3') { throw "Failed to isolate $failure." }
     }
     if ($release.version -ne 'v1.0.0' -or (Test-WebBuild $active $release)) { throw 'The installed host was modified.' }
-    # Use the production background worker, replacing only the two network calls.
+    # Use the production background worker with a local feed and seeded cache.
     # The simulated running session must survive a website release and a host release.
     $InstallRoot = $program
+    $MachineRoot = $root
     $ui = @{status=@{phase='running';snapshot=@{state='live';run_id='same-session'}}}
     function Get-PanelAction { return '' }
     $updateMenu = @{ Image=$null }
@@ -118,18 +119,15 @@ try {
     $updates = @{path=$mock;root=$web;web=$active;badge='blue'}
     $nextRelease = New-TestWebRelease 'v1.1.9' 8
     $fakeFeed = Join-Path $root 'feed.json'
+    $nextRelease.update.url = 'offline://fixture'
+    $webCache = Join-Path $root "operator/Updates/$($nextRelease.update.hash.Substring(0,32))"
+    [void][IO.Directory]::CreateDirectory($webCache)
+    [IO.File]::Copy($nextRelease.file, (Join-Path $webCache $nextRelease.update.filename))
     Write-TestSite $fakeFeed ($nextRelease.update | ConvertTo-Json)
     $network = @'
 function Request-HarmoniUpdate($Active,$Base) {
     if ($Base.host_hash -ne ('0' * 64)) { throw 'No installed host identity.' }
     [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'feed.json')) | ConvertFrom-Json
-}
-function Save-HarmoniUpdate($Update,$Progress) {
-    $out = Join-Path $PSScriptRoot 'download'
-    [void][IO.Directory]::CreateDirectory($out)
-    $file = Join-Path $out $Update.filename
-    [IO.File]::Copy((Join-Path $PSScriptRoot $Update.filename),$file)
-    return $file
 }
 '@
     Write-TestSite $mock ('. (Join-Path $PSScriptRoot "Updates.ps1")' + [Environment]::NewLine + $network)
@@ -148,15 +146,20 @@ function Save-HarmoniUpdate($Update,$Progress) {
     Wait-TestWorker
     if ($updates.web.version -ne 'v1.1.9' -or $updates.info.state -ne 'current' -or $updateMenu.Image -or
         $updates.file -or $ui.status.snapshot.run_id -ne 'same-session') { throw 'Automatic live update failed.' }
-    $download = @{version='v1.2.0';state='available';kind='host';hash='fake';filename='setup.exe'}
+    if ([IO.Directory]::Exists($webCache)) { throw 'The website update did not consume its cached ZIP.' }
+    $name = 'GPBB-Harmoni-Setup-v1.2.0-win-x64.exe'
+    $download = @{version='v1.2.0';state='available';kind='host';filename=$name;size=3;url='offline://fixture'
+        hash='ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'}
+    $cachedSetup = Join-Path $root "operator/Updates/$($download.hash.Substring(0,32))/$name"
+    Write-TestSite $cachedSetup 'abc'
     Write-TestSite $fakeFeed ($download | ConvertTo-Json)
-    Write-TestSite (Join-Path $root 'setup.exe') 'test fixture only'
     Start-UpdateTask
     Wait-TestWorker
-    if (-not [IO.File]::Exists($updates.file) -or $updates.info.kind -ne 'host' -or -not $updateMenu.Image) {
+    if ($updates.file -cne $cachedSetup -or -not [IO.File]::Exists($updates.file) -or
+        $updates.info.kind -ne 'host' -or -not $updateMenu.Image) {
         throw 'The host installer should download automatically and wait for permission to install.'
     }
-    # The mock refuses to overwrite an existing download if polled again.
+    # A second check must keep the verified installer ready.
     Start-UpdateTask
     Wait-TestWorker
     if (-not $updates.file -or (Test-UpdateIdle) -or $updates.web.version -ne 'v1.1.9') { throw 'Server update gate failed.' }

@@ -1,8 +1,7 @@
-import { useLayoutEffect, useId, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
-import type { FontSize } from './DisplaySettings';
 import { focusRing, Icon } from './HarmoniUi';
-import { actionId, changedWords, flagLanguage, passageTime, readerPost, ReaderRequestError, readPreference, savePreference, serviceDate, servicePath } from '../readerProtocol';
+import { changedWords, flagLanguage, passageTime, serviceDate } from '../readerProtocol';
 import type { FlagState, Receipt } from '../hooks/useReaderFlags';
 import type { FlagLanguage, Passage, Service } from '../readerProtocol';
 
@@ -63,6 +62,7 @@ export function ReaderPanel({ id, title, titleAction, children, onClose, modal =
     );
 }
 
+export type FontSize = 'small' | 'regular' | 'large';
 export type Appearance = 'system' | 'day' | 'night';
 
 const sizes: { value: FontSize; label: string }[] = [
@@ -242,129 +242,10 @@ export function FlagComposer({ service, passage, state, onCancel, onSend }: {
     );
 }
 
-interface SubscriptionResult {
-    status: 'subscribed' | 'canceled';
-    cancel_token?: string;
-    email_delivery?: Service['email_delivery'];
-}
-
-function SubscriptionForm({ service, released }: { service: Service; released: boolean }) {
-    const subscriptionKey = `harmoni-pdf-subscription:${service.service_id}`;
-    const emailId = useId();
-    const [token, setToken] = useState(() => readPreference(subscriptionKey));
-    const [email, setEmail] = useState('');
-    const [confirmedDelivery, setConfirmedDelivery] = useState<{ service: Service; status: Service['email_delivery'] }>();
-    // The receipt covers the immediate response. A newer service poll can confirm synchronization.
-    const latestDelivery = confirmedDelivery && confirmedDelivery.service === service ? confirmedDelivery.status : service.email_delivery;
-    const delivery = latestDelivery === 'pending' || latestDelivery === 'ready'
-        ? latestDelivery : 'disabled';
-    const requestedFor = `${service.name} on ${serviceDate(service)}`;
-    const [consent, setConsent] = useState(false);
-    const [result, setResult] = useState<'subscribed' | 'canceled' | null>(token ? 'subscribed' : null);
-    const [error, setError] = useState('');
-    const [busy, setBusy] = useState(false);
-    const request = useRef<{ email: string; id: string } | null>(null);
-    const inFlight = useRef(false);
-
-    const send = async (event: FormEvent) => {
-        event.preventDefault();
-        if (inFlight.current || !consent || released || delivery === 'disabled') return;
-        inFlight.current = true;
-        setBusy(true);
-        setError('');
-        const address = email.trim();
-        if (request.current?.email !== address) request.current = { email: address, id: actionId() };
-        try {
-            const response = await readerPost<SubscriptionResult>(servicePath(service.service_id, 'subscriptions'), {
-                email: address, consent: true, action_id: request.current.id,
-            });
-            setConfirmedDelivery({ service, status: response.email_delivery ?? delivery });
-            setResult(response.status);
-            setToken(response.cancel_token ?? null);
-            savePreference(subscriptionKey, response.cancel_token ?? null);
-        } catch (failure) {
-            if (failure instanceof ReaderRequestError && failure.status === 422) {
-                setError('Enter a valid email address.');
-            } else if (failure instanceof ReaderRequestError && [404, 405, 501].includes(failure.status)) {
-                setError('Email delivery is unavailable for this service.');
-            } else if (failure instanceof ReaderRequestError && failure.status === 409) {
-                setError('Email enrollment is unavailable. Check Your services for a released PDF.');
-            } else {
-                setError('Email delivery could not be saved. Try again.');
-            }
-        } finally {
-            inFlight.current = false;
-            setBusy(false);
-        }
-    };
-
-    const cancel = async () => {
-        if (!token || inFlight.current) return;
-        inFlight.current = true;
-        setBusy(true);
-        setError('');
-        try {
-            await readerPost<SubscriptionResult>(servicePath(service.service_id, 'subscriptions/cancel'), { cancel_token: token });
-            setResult('canceled');
-            savePreference(subscriptionKey, null);
-            setToken(null);
-            setConfirmedDelivery(undefined);
-            setConsent(false);
-            request.current = null;
-        } catch {
-            setError('Email delivery could not be canceled. Try again.');
-        } finally {
-            inFlight.current = false;
-            setBusy(false);
-        }
-    };
-
-    if (result === 'subscribed') {
-        return (
-            <div className="space-y-2 text-sm">
-                <p role="status">
-                    {delivery === 'disabled'
-                        ? `Email delivery is unavailable for ${requestedFor}. You can still cancel your earlier request.`
-                        : released
-                            ? `The bilingual PDF for ${requestedFor} has been released.`
-                            : delivery === 'pending'
-                                ? `Request saved for ${requestedFor}. Waiting for the archive.`
-                                : `You’ll receive one bilingual PDF when ${requestedFor} is released.`}
-                </p>
-                {token && <button className={secondaryButton} type="button" disabled={busy} onClick={() => void cancel()}>Cancel email delivery</button>}
-                {error && <p role="alert" className="text-[var(--harmoni-fault)]">{error}</p>}
-            </div>
-        );
-    }
-    if (released) return <div className="space-y-2 text-sm">
-        {result === 'canceled' && <p role="status">Future email delivery canceled for {service.name} on {serviceDate(service)}.</p>}
-        {delivery !== 'disabled' && <p>Email enrollment has closed for this edition. You can download the bilingual PDF.</p>}
-    </div>;
-    if (delivery === 'disabled') {
-        return result === 'canceled' ? <p role="status" className="text-sm">Email delivery canceled for {requestedFor}.</p> : null;
-    }
-    return (
-        <form onSubmit={send} className="space-y-3 text-sm">
-            {result === 'canceled' && <p role="status">Email delivery canceled for {service.name} on {serviceDate(service)}.</p>}
-            <p>Get one email for {service.name} on {serviceDate(service)} with one PDF containing the complete Indonesian transcript and English translation.</p>
-            {delivery === 'pending' && <p>Requests are saved here until the archive connects.</p>}
-            <label htmlFor={emailId} className="block font-semibold">Email address</label>
-            <input id={emailId} className={readerField} type="email" autoComplete="email" value={email} required onChange={event => setEmail(event.target.value)} />
-            <label className={`flex min-h-11 items-center gap-3 rounded ${focusRing}`}>
-                <input type="checkbox" required checked={consent} onChange={event => setConsent(event.target.checked)} className="size-4 accent-[var(--harmoni-primary)]" />
-                Send me this service’s bilingual PDF when it is released.
-            </label>
-            {error && <p role="alert" className="text-[var(--harmoni-fault)]">{error}</p>}
-            <button className={primaryButton} type="submit" disabled={busy}>{busy ? 'Saving…' : 'Save email delivery'}</button>
-        </form>
-    );
-}
-
-export function ReaderServices({ service, services, current, editionId, busy, error, onOpen, onJoin }: {
+export function ReaderServices({ service, services, current, busy, error, onOpen, onJoin }: {
     service: Service | null;
     services: Service[];
     current: Service | null;
-    editionId: string | null;
     busy: boolean;
     error: string;
     onOpen: (service: Service) => void;
@@ -373,8 +254,6 @@ export function ReaderServices({ service, services, current, editionId, busy, er
     const join = current?.state === 'live' && current.service_id !== service?.service_id &&
         !services.some(item => item.service_id === current.service_id);
     const others = services.filter(item => item.service_id !== service?.service_id);
-    const showPdf = service && (editionId || service.email_delivery === 'pending' || service.email_delivery === 'ready' ||
-        readPreference(`harmoni-pdf-subscription:${service.service_id}`));
     return (
         <div className="space-y-4">
             {service
@@ -394,13 +273,6 @@ export function ReaderServices({ service, services, current, editionId, busy, er
             )}
             {join && current && <button className={primaryButton} type="button" disabled={busy} onClick={() => onJoin(current)}>Join {current.name}</button>}
             {error && <p role="alert" className="text-sm text-[var(--harmoni-fault)]">{error}</p>}
-            {service && showPdf && (
-                <section className="space-y-2 border-t border-[var(--harmoni-divider)] pt-3" aria-label="Bilingual PDF">
-                    <h3 className="text-sm font-semibold">Bilingual PDF</h3>
-                    {editionId && <a className={`${secondaryButton} inline-flex items-center`} href={servicePath(service.service_id, `editions/${encodeURIComponent(editionId)}/pdf`)} download>Download the bilingual PDF</a>}
-                    <SubscriptionForm key={service.service_id} service={service} released={Boolean(editionId)} />
-                </section>
-            )}
         </div>
     );
 }

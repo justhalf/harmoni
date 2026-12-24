@@ -6,13 +6,14 @@ function Get-HarmoniHostHash {
     $ErrorActionPreference = 'Stop'
     $root = (Get-Item -LiteralPath $Repository).FullName
     $inputs = @(
-        # These are the files copied by Build-Package.ps1 and build_help.py.
-        foreach ($file in 'server/main.py','server/requirements.txt','server/hosted_requirements.txt',
+        # Check source inputs for changes during the build. Only the final
+        # staged files determine installed component fingerprints.
+        foreach ($file in 'server/main.py','server/requirements.txt',
             'deploy/windows/package/components.json','deploy/windows/package/requirements-win-x64.txt') {
             if (-not [IO.File]::Exists((Join-Path $root $file))) { throw "Missing host input $file." }
         }
         Get-ChildItem -LiteralPath (Join-Path $root 'server') -File -Filter '*.py' | Where-Object Name -NotLike 'test_*'
-        foreach ($file in 'server/requirements.txt','server/hosted_requirements.txt','shared/theme.json',
+        foreach ($file in 'server/requirements.txt','shared/theme.json',
             'shared/theme.css','README.md','LICENSE') {
             Get-Item -LiteralPath (Join-Path $root $file)
         }

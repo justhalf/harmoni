@@ -184,9 +184,7 @@ function Get-HarmoniLatestRelease {
 }
 $cached = (Get-Command Save-HarmoniUpdate).ScriptBlock
 function Save-HarmoniUpdate($Asset, $Progress, $Destination) {
-    if ($Asset.kind -eq 'web') {
-        $Destination = [IO.Directory]::CreateDirectory((Join-Path $PSScriptRoot 'web-download')).FullName
-    } elseif ($Asset.part -notin 'release','web','panel') { throw 'Unexpected host component.' }
+    if ($Asset.kind -ne 'web' -and $Asset.part -notin 'release','web','panel') { throw 'Unexpected host component.' }
     $path = Join-Path $Destination $Asset.filename
     if (-not [IO.File]::Exists($path)) { [IO.File]::Copy((Join-Path $PSScriptRoot "Assets/$($Asset.filename)"),$path) }
     $local = $Asset.Clone()
