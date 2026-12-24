@@ -152,8 +152,7 @@ describe('AdminApp Login', () => {
         });
         render(<AdminApp />);
         fireEvent.change(screen.getByLabelText('Admin password'), { target: { value: 'fixture' } });
-        fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
-        await screen.findByRole('button', { name: 'More' });
+        fireEvent.click(screen.getByText('Sign in', { selector: 'button' }));
         await screen.findByText('first-week');
         current = 'next-week';
         fireEvent(document, new Event('visibilitychange'));
@@ -162,8 +161,8 @@ describe('AdminApp Login', () => {
         const draft = screen.getByLabelText('New passphrase');
         expect(draft).toHaveValue('next-week');
         fireEvent.change(draft, { target: { value: 'updated' } });
-        fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
-        fireEvent.click(screen.getByRole('button', { name: 'Apply passphrase' }));
+        fireEvent.click(screen.getByText('Apply', { selector: 'button' }));
+        fireEvent.click(screen.getByText('Apply passphrase', { selector: 'button' }));
         expect(await screen.findByText('Passphrase updated.')).toBeVisible();
         expect(screen.getByText('updated')).toBeVisible();
     });

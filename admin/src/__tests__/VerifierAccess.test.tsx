@@ -48,15 +48,15 @@ describe('Verifier access', () => {
     it('reopens the same invitation after returning to the dashboard and uses the configured Verifier site', async () => {
         const { mount, request, access } = harness();
         const first = mount();
-        await within(await screen.findByRole('table')).findByText('Invited');
+        await screen.findByText('Invited', { selector: 'table *' });
         expect(within(screen.getByRole('region', { name: 'Verifiers' })).getByRole('link', { name: 'Open verifier view' }))
             .toHaveAttribute('href', 'https://verifier.example.test');
         first.unmount();
 
         expect(new URL(window.location.href).searchParams.get('verifier_service')).toBeNull();
         mount();
-        fireEvent.click(await screen.findByRole('button', { name: 'View invitation' }));
-        const handoff = await screen.findByRole('dialog', { name: 'Invitation for Maya' });
+        fireEvent.click(await screen.findByText('View invitation', { selector: 'button' }));
+        const handoff = await screen.findByLabelText('Invitation for Maya', { selector: 'dialog' });
         expect(handoff).toHaveTextContent('200 hours left');
         access.server_time = pending.expires_at - 75 * 60;
         await act(async () => { window.dispatchEvent(new Event('focus')); });
@@ -71,7 +71,7 @@ describe('Verifier access', () => {
         expect(request).not.toHaveBeenCalledWith(invitesUrl, expect.objectContaining({ method: 'POST' }));
         expect(window.location.href).not.toContain(privateCode);
 
-        fireEvent.click(within(handoff).getByRole('button', { name: 'Copy code' }));
+        fireEvent.click(within(handoff).getByText('Copy code', { selector: 'button' }));
         expect(await within(handoff).findByText(/select it to copy manually/i)).toBeInTheDocument();
         expect(request.mock.calls.filter(([path]) => path === revealUrl)).toHaveLength(2);
     });
@@ -79,8 +79,8 @@ describe('Verifier access', () => {
     it('clears the private handoff when metadata shows another device accepted the invite', async () => {
         const { access, mount, request } = harness();
         mount();
-        fireEvent.click(await screen.findByRole('button', { name: 'View invitation' }));
-        await screen.findByRole('dialog');
+        fireEvent.click(await screen.findByText('View invitation', { selector: 'button' }));
+        await screen.findByLabelText('Invitation for Maya', { selector: 'dialog' });
 
         access.invitations = [{ ...pending, state: 'accepted', revealable: false, accepted_at: now + 5 }];
         access.assignments = [{
@@ -187,17 +187,17 @@ describe('Verifier access', () => {
             throw new Error(`Unexpected request ${path}`);
         });
         mount();
-        fireEvent.click(await screen.findByRole('button', { name: 'Manage Maya' }));
-        const withdraw = await screen.findByRole('button', { name: 'Withdraw all invitations' });
-        expect(screen.getAllByRole('button', { name: 'Replace all invitations' })).toHaveLength(1);
+        fireEvent.click(await screen.findByLabelText('Manage Maya', { selector: 'button' }));
+        const withdraw = await screen.findByText('Withdraw all invitations', { selector: 'button' });
+        expect(screen.getAllByText('Replace all invitations', { selector: 'button' })).toHaveLength(1);
         expect(screen.queryByRole('button', { name: 'Copy link' })).not.toBeInTheDocument();
         fireEvent.click(withdraw);
         fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Withdraw all invitations' }));
         await screen.findByText('Invitations withdrawn for Maya.');
         expect(request).toHaveBeenCalledWith(`${invitesUrl}/i1?expected_version=0&all_pending=true`, { method: 'DELETE' });
-        if (!screen.queryByText('Review earlier access')) fireEvent.click(screen.getByRole('button', { name: 'Manage Maya' }));
-        fireEvent.click(await screen.findByRole('button', { name: 'Review earlier access' }));
-        const revoke = await screen.findByRole('button', { name: 'End earlier access' });
+        if (!screen.queryByText('Review earlier access')) fireEvent.click(screen.getByLabelText('Manage Maya', { selector: 'button' }));
+        fireEvent.click(await screen.findByText('Review earlier access', { selector: 'button' }));
+        const revoke = await screen.findByText('End earlier access', { selector: 'button' });
         expect(screen.queryByRole('button', { name: /delete verifier/i })).not.toBeInTheDocument();
         fireEvent.click(revoke);
         fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'End earlier access' }));

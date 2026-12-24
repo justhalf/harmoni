@@ -87,25 +87,37 @@ describe('Private rehearsal', () => {
         render(<AdminApp />);
         const password = screen.getByLabelText('Admin password');
         fireEvent.change(password, { target: { value: 'test-password' } });
-        fireEvent.submit(password.closest('form')!);
-        await screen.findByRole('heading', { name: 'Caption preview' });
+        await act(async () => { fireEvent.submit(password.closest('form')!); });
+        // The caption socket mounts only after the initial service status resolves.
         await waitFor(() => expect(TestSocket.connections).toHaveLength(1));
+        expect(screen.getByText('Caption preview', { selector: 'h2' })).toHaveRole('heading');
         return TestSocket.connections[0];
     };
 
+    const button = (label: string) => screen.getByText(label, { selector: 'button' });
+
+    const openServiceMenu = (desk: 'Live service' | 'Private rehearsal') => {
+        fireEvent.click(button('More'));
+        const group = screen.getByLabelText('Service', { selector: '[role="group"]' });
+        const item = within(group).getByText(desk).closest('button')!;
+        expect(item).toHaveRole('button');
+        return item;
+    };
+
     const enterRehearsal = async () => {
-        fireEvent.click(screen.getByRole('button', { name: 'More' }));
-        fireEvent.click(screen.getByRole('button', { name: 'Private rehearsal' }));
-        const preview = await screen.findByRole('region', { name: 'Rehearsal captions' });
-        const start = await screen.findByRole('button', { name: 'Start rehearsal' });
-        expect(screen.getByRole('option', { name: 'Same as Live' })).toHaveValue('mixer');
+        fireEvent.click(openServiceMenu('Private rehearsal'));
+        const preview = await screen.findByLabelText('Rehearsal captions', { selector: 'section' });
+        expect(preview).toHaveRole('region');
+        const start = button('Start rehearsal');
+        const source = screen.getByLabelText('Source');
+        expect(source).toHaveDisplayValue('Same as Live');
+        expect(source).toHaveValue('mixer');
         await waitFor(() => expect(start).toBeEnabled());
-        return { preview, start };
+        return { start };
     };
 
     const returnToLive = async () => {
-        fireEvent.click(screen.getByRole('button', { name: 'More' }));
-        fireEvent.click(screen.getByRole('button', { name: 'Live service' }));
+        fireEvent.click(openServiceMenu('Live service'));
         expect(await screen.findByText('public-passphrase')).toBeVisible();
     };
 
@@ -121,11 +133,11 @@ describe('Private rehearsal', () => {
 
         const { start } = await enterRehearsal();
         expect(TestSocket.connections).toHaveLength(2);
-        expect(screen.getByRole('button', { name: 'Start session' })).toBeInTheDocument();
+        expect(button('Start session')).toBeInTheDocument();
         fireEvent.change(screen.getByLabelText('Source'), { target: { value: 'file' } });
         fireEvent.change(screen.getByLabelText('Sample recording'), { target: { value: 'Sermon.mp3' } });
         const meter = TestSocket.connections[TestSocket.connections.length - 1];
-        fireEvent.click(start);
+        await act(async () => { fireEvent.click(start); });
         expect(meter.close).toHaveBeenCalledOnce();
         await waitFor(() => expect(TestSocket.connections).toHaveLength(5));
 
@@ -138,26 +150,28 @@ describe('Private rehearsal', () => {
             rehearsal.deliver({ tokens: [{ text: 'Practice only', is_final: true, translation_status: 'translation' }] });
         });
         expect(rehearsal.send).toHaveBeenCalledWith(JSON.stringify({ access_token: 'admin-renewed', source: { type: 'file', sample_id: 'Sermon.mp3' } }));
-        const preview = screen.getByRole('region', { name: 'Rehearsal captions' });
+        // Starting a run replaces the preview, so query the new labelled section.
+        const preview = screen.getByLabelText('Rehearsal captions', { selector: 'section' });
+        expect(preview).toHaveRole('region');
         expect(within(preview).getByText('Practice only')).toBeVisible();
         expect(within(preview).queryByText('Public broadcast')).not.toBeInTheDocument();
         expect(localStorage.getItem('harmoni-transcription-v1')).toBe(savedLiveArchive);
-        const workspace = screen.getByRole('heading', { name: 'Private rehearsal' }).closest('[data-in-session]');
+        const workspace = screen.getByText('Private rehearsal', { selector: 'h1' }).closest('[data-in-session]');
         expect(workspace).toHaveAttribute('data-in-session', 'true');
-        fireEvent.click(screen.getByRole('button', { name: 'More' }));
-        const activeDesk = screen.getByRole('button', { name: /Private rehearsal/ });
+        const activeDesk = openServiceMenu('Private rehearsal');
+        expect(activeDesk).toHaveAccessibleName(/Private rehearsal/);
         expect(activeDesk).toHaveAttribute('data-in-session', 'true');
         expect(activeDesk).toHaveAttribute('aria-current', 'page');
-        fireEvent.click(screen.getByRole('button', { name: 'More' }));
+        fireEvent.click(button('More'));
 
-        fireEvent.click(screen.getByRole('button', { name: 'End rehearsal' }));
+        fireEvent.click(button('End rehearsal'));
         expect(workspace).toHaveAttribute('data-in-session', 'true');
         expect(rehearsal.send).toHaveBeenCalledWith(JSON.stringify({ type: 'stop' }));
         act(() => {
             rehearsal.deliver(streamStatus('ended', 2));
             rehearsal.finish();
         });
-        expect(within(preview).getByRole('status')).toHaveTextContent('Rehearsal ended');
+        expect(within(preview).getByText('Rehearsal ended')).toHaveRole('status');
         expect(workspace).toHaveAttribute('data-in-session', 'false');
         await returnToLive();
         expect(rehearsal.close).toHaveBeenCalled();
@@ -183,7 +197,7 @@ describe('Private rehearsal', () => {
             rejected.finish(1008);
         });
         expect(screen.getByRole('alert')).toHaveTextContent(detail ?? 'Rehearsal access expired.');
-        expect(screen.getByRole('button', { name: 'Start rehearsal' })).toBeEnabled();
+        expect(button('Start rehearsal')).toBeEnabled();
     });
 
     it('allows a deliberate retry after a server error and closes an active rehearsal on exit', async () => {
@@ -200,7 +214,7 @@ describe('Private rehearsal', () => {
         expect(screen.getByRole('alert')).toHaveTextContent('A rehearsal is already running.');
         expect(TestSocket.connections).toHaveLength(4);
 
-        fireEvent.click(screen.getByRole('button', { name: 'Start rehearsal' }));
+        fireEvent.click(button('Start rehearsal'));
         await waitFor(() => expect(TestSocket.connections).toHaveLength(5));
         const active = TestSocket.connections[4];
         act(() => active.open());
@@ -273,7 +287,7 @@ describe('Private rehearsal', () => {
         expect(active.close).toHaveBeenCalledOnce();
         TestSocket.connections = [];
         render(<AdminApp />);
-        expect(await screen.findByRole('button', { name: 'Start rehearsal' })).toBeVisible();
+        expect(await screen.findByText('Start rehearsal', { selector: 'button' })).toBeVisible();
         expect(screen.queryByRole('button', { name: 'End rehearsal' })).toBeNull();
         // The restored screen can render before the audio source has loaded.
         const meter = await waitFor(() => {
@@ -289,11 +303,10 @@ describe('Private rehearsal', () => {
     it('refuses to start a private run when production is already active', async () => {
         production = true;
         await login();
-        await screen.findByRole('button', { name: 'End session' });
-        fireEvent.click(screen.getByRole('button', { name: 'More' }));
-        fireEvent.click(screen.getByRole('button', { name: 'Private rehearsal' }));
+        expect(button('End session')).toBeVisible();
+        fireEvent.click(openServiceMenu('Private rehearsal'));
 
-        const start = screen.getByRole('button', { name: 'Start rehearsal' });
+        const start = button('Start rehearsal');
         expect(start).toBeDisabled();
         expect(screen.getByText('KU1 is live. End the live session before starting a rehearsal.')).toBeVisible();
         expect(TestSocket.connections).toHaveLength(1);
