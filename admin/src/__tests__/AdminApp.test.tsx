@@ -405,6 +405,75 @@ describe('AdminApp Login', () => {
         expect(screen.queryByText(/Waiting for KU2/)).toBeNull();
     });
 
+    it.each(['KU1', 'KU2'])('resumes %s by ID without starting the suggested next service', async name => {
+        const service = { name, service_id: 'ended-service', state: 'ended', day: '2026-12-12' };
+        const { more } = await openWorkspace(false, { service, sequence: 6, can_resume: true });
+        fireEvent.click(more);
+        expect(screen.getByRole('combobox', { name: 'Service' })).toHaveValue(name === 'KU1' ? 'KU2' : 'KU1');
+        const resume = screen.getByRole('button', { name: `Resume ${name}` });
+        mockFetch.mockImplementation(async path => ({
+            ok: true, json: async () => path === '/api/admin/service-status'
+                ? { run_id: 'booth-run', sequence: 7, service: { ...service, state: 'live' }, can_resume: false }
+                : {},
+        }));
+        fireEvent.click(resume);
+        expect(resume).toBeDisabled();
+        expect(await screen.findByRole('heading', { name })).toBeVisible();
+        expect(screen.queryByRole('button', { name: /Resume/ })).toBeNull();
+        expect(mockFetch.mock.calls.some(([url]) => url === '/api/admin/services')).toBe(false);
+        const commands = mockFetch.mock.calls.filter(([url]) => url === '/api/admin/session/toggle');
+        expect(commands).toHaveLength(1);
+        expect(JSON.parse(commands[0][1].body)).toEqual({
+            active: true, resume: true, run_id: 'booth-run', service_id: service.service_id, expected_sequence: 6,
+            action_id: expect.any(String), expected_input: null, allow_end_rehearsal: false,
+        });
+    });
+
+    it('offers Resume only for an eligible ended KU confirmed by the booth', async () => {
+        const service = { name: 'KU1', service_id: 'first', state: 'ended', day: '2026-12-12' };
+        await openWorkspace(false, { service, can_resume: false });
+        expect(screen.queryByRole('button', { name: /Resume/ })).toBeNull();
+        cleanup();
+        await openWorkspace(false, { service: { ...service, state: 'interrupted' }, can_resume: true });
+        expect(screen.queryByRole('button', { name: /Resume/ })).toBeNull();
+    });
+
+    it('reviews public audio before Resume and rejects a stale confirmation for the same KU', async () => {
+        const source = 'file:Reading.wav';
+        const ended = {
+            run_id: 'booth-run', sequence: 6, can_resume: true, rehearsal_active: true,
+            service: { name: 'KU2', service_id: 'current', state: 'ended', day: '2026-12-12' },
+            input: { index: source }, active_device_index: source, audio_files: ['Reading.wav'],
+        };
+        const timers = vi.spyOn(window, 'setInterval');
+        try {
+            const { more } = await openWorkspace(false, ended);
+            fireEvent.click(more);
+            const resume = screen.getByRole('button', { name: 'Resume KU2' });
+            fireEvent.click(resume);
+            const dialog = await screen.findByRole('dialog', { name: 'Resume KU2 publicly with Reading.wav?' });
+            expect(dialog).toHaveTextContent('private rehearsal will end');
+            fireEvent.click(within(dialog).getByRole('button', { name: 'Keep rehearsing' }));
+            fireEvent.click(resume);
+            const poll = timers.mock.calls.find(([, delay]) => delay === 2500)?.[0];
+            if (typeof poll !== 'function') throw new Error('Missing status poll');
+            mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ ...ended, sequence: 9 }) });
+            await act(async () => { poll(); });
+            fireEvent.click(screen.getByRole('button', { name: 'Resume KU2 publicly' }));
+            expect(screen.getByText(/The service or audio input changed/)).toBeVisible();
+            expect(mockFetch.mock.calls.some(([url]) => url === '/api/admin/session/toggle')).toBe(false);
+            fireEvent.click(resume);
+            fireEvent.click(screen.getByRole('button', { name: 'Resume KU2 publicly' }));
+            await waitFor(() => expect(resume).toBeEnabled());
+            const sent = mockFetch.mock.calls.find(([url]) => url === '/api/admin/session/toggle');
+            expect(JSON.parse(String(sent?.[1].body))).toMatchObject({
+                resume: true, service_id: 'current', expected_sequence: 9, expected_input: source, allow_end_rehearsal: true,
+            });
+        } finally {
+            timers.mockRestore();
+        }
+    });
+
     it('only suggests KU2 on the same day and keeps a manual selection across status polls', async () => {
         const service = { name: 'KU1', service_id: 'first', state: 'ended', day: '2026-12-12' };
         const timers = vi.spyOn(window, 'setInterval');

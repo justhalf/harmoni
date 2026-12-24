@@ -1,4 +1,5 @@
 """Exercise controller commands, local booth data and the production D1 SQL together."""
+import hmac
 import json
 import os
 from pathlib import Path
@@ -193,6 +194,52 @@ def test_live_handoff(booth: ServiceStore, tmp_path: Path, monkeypatch: pytest.M
     assert archive.journal.status()["state"] == "synced"
     assert db.execute("SELECT mode FROM authority").fetchone()[0] == "ARCHIVE"
     assert db.execute("SELECT stopped FROM booth_transfers").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("name", ["KU1", "KU2"])
+def test_resume_keeps_one_archive_service(booth: ServiceStore, tmp_path: Path,
+                                         monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    db = install_d1(monkeypatch)
+    sync = ArchiveSync(tmp_path, PROFILE)
+    sync.remote.claim()
+    run = booth.today()
+    sid = start(booth, name, day=run)
+    booth.append_passage(sid, "Satu", "One")
+    booth.begin_end(sid, action_id="early")
+    booth.end_service(sid, action_id="early")
+
+    # The first End reached D1, but the booth missed its receipt.
+    early, = sync.journal.pending()
+    sync.remote.upload(early, stopped=False)
+    sync.journal.mark_uncertain(early)
+    booth.set_booth_passphrase("B")
+    verifier = booth.add_verifier("Maya")
+    invite = booth.invite(None, verifier["verifier_id"])
+    _, assignment = booth.accept_invitation(invite["verification_code"])
+    booth.resume_service(sid, run_id=run, expected_sequence=booth.status(run)["sequence"], action_id="resume")
+    assert sync.journal.pending() == [early]
+    sync.transfer(stopped=False, final=False, yield_now=lambda: False)
+    resumed, = sync.journal.pending()
+    assert resumed["sid"] == sid and resumed["parent"] == early["digest"]
+    payload = json.loads(resumed["payload"])
+    service = payload["service"]
+    assert service["state"] == "live" and service["held"] and service["ended_at"] is None
+    data = json.dumps(["viewer1", sid, service["salt"], "B"], separators=(",", ":")).encode()
+    assert service["phrase_hash"] == hmac.digest(bytes.fromhex(PROFILE["PHRASE_KEY"]), data, "sha256").hex()
+    assert [row["assignment_id"] for row in payload["assignments"]] == [assignment["assignment_id"]]
+
+    sync.transfer(stopped=False, final=False, yield_now=lambda: False)
+    booth.append_passage(sid, "Dua", "Two")
+    end(booth, sid, close=True)
+    final, = sync.journal.pending()
+    assert final["parent"] == resumed["digest"]
+    saved = json.loads(final["payload"])
+    assert not saved["service"]["held"] and saved["service"]["state"] == "ended"
+    assert [row["translation"] for row in saved["passages"]] == ["One", "Two"]
+    sync.transfer(stopped=False, final=True, yield_now=lambda: False)
+    assert sync.journal.status()["state"] == "synced"
+    handoff, = db.execute("SELECT members FROM booth_confirmations JOIN booth_receipts USING(op)")
+    assert json.loads(handoff["members"]) == [{"sid": sid, "digest": final["digest"]}]
 
 
 def test_only_anonymous_viewer_can_check_readiness(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -56,6 +56,9 @@ export function usePassageScroll(latestOrder: number, hasEnded: boolean, inQueue
             if (node.scrollTop !== position.current) {
                 position.current = node.scrollTop;
                 anchor.current = firstVisible(node);
+                // A verifier can start reading earlier rows during an accidental
+                // stop. Preserve that position if this same service resumes.
+                if (hasEnded && pausedAt === undefined && node.scrollTop < bottom(node) - 1) setPausedAt(latestOrder);
             }
         } else if (node.scrollTop < Math.min(position.current, bottom(node)) - 1) {
             pause();

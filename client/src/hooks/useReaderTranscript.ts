@@ -72,11 +72,15 @@ export default function useReaderTranscript(options: Options) {
     const { service, available, live, offline } = options;
     const serviceId = available ? service?.service_id : undefined;
     const callbacks = useRef(options);
+    const latest = useRef<SavedSnapshot | null>(null);
     const [transcript, setTranscript] = useState(() => emptyTranscript(''));
 
     useEffect(() => { callbacks.current = options; }, [options]);
 
     useEffect(() => {
+        // Keep the same reading position and cursor across End and Resume even
+        // when the browser can't fit the transcript in session storage.
+        if (latest.current?.service.service_id !== serviceId) latest.current = null;
         if (!serviceId) return;
         let disposed = false;
         let socket: WebSocket | undefined;
@@ -86,8 +90,9 @@ export default function useReaderTranscript(options: Options) {
         let recovering = true;
         let current = emptyTranscript(serviceId);
         let currentService = callbacks.current.service;
+        let replayedService: Service | undefined;
         const abortController = new AbortController();
-        const cache = cachedReaderSnapshot(serviceId);
+        const cache = latest.current ?? cachedReaderSnapshot(serviceId);
 
         const publish = (next: ReaderTranscript) => {
             if (disposed) return;
@@ -97,11 +102,12 @@ export default function useReaderTranscript(options: Options) {
 
         const persist = () => {
             if (!currentService || cursor === null || disposed || offline || currentService.state === 'interrupted') return;
-            saveTabValue(readerCacheKey(serviceId), {
+            latest.current = {
                 service: currentService, cursor, passages: current.passages,
                 savedAt: current.lastReceived ?? Date.now(),
                 previous: current.previous, corrections: current.corrections,
-            } satisfies SavedSnapshot);
+            };
+            saveTabValue(readerCacheKey(serviceId), latest.current);
         };
 
         if (cache) {
@@ -123,6 +129,14 @@ export default function useReaderTranscript(options: Options) {
         const notifyService = (next: Service) => {
             currentService = next;
             callbacks.current.onService(next);
+        };
+
+        const applyTransition = (next: Service) => {
+            notifyService(next);
+            if (next.state === 'ended' || next.state === 'interrupted') {
+                callbacks.current.onInterruption();
+                publish({ ...current, status: 'ended', draft: emptyDraft, lastReceived: Date.now() });
+            }
         };
 
         const acceptSnapshot = (snapshot: Snapshot, resetCursor = false) => {
@@ -170,6 +184,11 @@ export default function useReaderTranscript(options: Options) {
             }
             if (event.type === 'ready') {
                 recovering = false;
+                if (replayedService) {
+                    applyTransition(replayedService);
+                    replayedService = undefined;
+                    persist();
+                }
                 return;
             }
             if (event.cursor === undefined || !Number.isSafeInteger(event.cursor)) return;
@@ -181,11 +200,10 @@ export default function useReaderTranscript(options: Options) {
             }
             cursor = event.cursor;
             if (event.service) {
-                notifyService(event.service);
-                if (event.service.state === 'ended' || event.service.state === 'interrupted') {
-                    callbacks.current.onInterruption();
-                    publish({ ...current, status: 'ended', draft: emptyDraft, lastReceived: Date.now() });
-                }
+                // A reconnect may replay End and Resume together. Closing the
+                // socket at the historical End would discard the rest of replay.
+                if (event.replay && event.service.state !== 'interrupted') replayedService = event.service;
+                else applyTransition(event.service);
             }
             const passage = event.passage;
             if (passage) {
@@ -223,6 +241,7 @@ export default function useReaderTranscript(options: Options) {
                 if (disposed || !live || currentService?.state === 'ended' || currentService?.state === 'interrupted') return;
 
                 recovering = true;
+                replayedService = undefined;
                 const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
                 const connection = new WebSocket(`${scheme}//${location.host}/ws/listen`);
                 socket = connection;

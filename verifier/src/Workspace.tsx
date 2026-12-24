@@ -352,7 +352,9 @@ export default function Workspace({ assignment, services, onSwitch, appearance, 
                                 <span aria-label={languageLabels[language]} className="text-xs font-semibold text-[var(--harmoni-secondary)] lg:sr-only">{language.toUpperCase()}</span>
                                 <span lang={language} className="min-w-0 whitespace-pre-wrap break-words">{passage[language] || (language === 'en' ? <span lang="en" className="text-[var(--harmoni-secondary)]">English pending</span> : '—')}</span>
                             </span>)}
-                            {passage.gap && <span className="col-start-2 text-xs font-semibold text-[var(--harmoni-caution)] lg:col-span-2">Caption gap</span>}
+                            {passage.gap && <span className="col-start-2 text-xs font-semibold text-[var(--harmoni-caution)] lg:col-span-2">
+                                {passage.resume_seconds === undefined ? 'Caption gap' : 'Captions resumed'}
+                            </span>}
                             {(work.drafts[passage.passage_id] || (passage.origin === 'verifier' && passage.changed?.length)) && <span className="col-start-2 text-xs font-semibold text-[var(--harmoni-gold-text)] lg:col-span-2">{work.drafts[passage.passage_id] ? 'Draft in this tab' : 'Edited'}</span>}
                         </button>)}
                         {live && feed.live && (feed.live.interim.id || feed.live.interim.en) && <section className="grid gap-1 p-3 text-sm text-[var(--harmoni-secondary)]" aria-label="Transcribing">

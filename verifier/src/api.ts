@@ -42,6 +42,7 @@ export interface Passage extends Bilingual {
     changed?: Language[];
     origin?: 'machine' | 'verifier';
     gap?: boolean;
+    resume_seconds?: number;
 }
 
 export interface FeedSnapshot {

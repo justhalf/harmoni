@@ -19,6 +19,16 @@ Follow the highlighted step in **KU workflow**. During hosting, the server contr
 1. In Admin, select **KU1** and choose **Start session** when the service begins. Confirm that English appears on the phone. Turn on **Original** to follow the Indonesian alongside it.
 2. Check **Audio input**, **Captions** and **Recording** below the buttons. Shutdown stays locked while the service is running. Choose **End session** in Admin when KU1 finishes, confirm the service name and check the recording result.
 
+### Ended KU1 or KU2 too soon?
+
+If the confirmation is still open, choose **Keep live**. If you already confirmed, keep the server running. Cancel any shutdown prompt with **Keep hosting**.
+
+1. In Admin, find **Session ended** under the service selector. Check the mixer and choose **Resume KU1** or **Resume KU2** beside that message. Leave the selector alone. **Start session** creates a separate service.
+2. Check **Captions** and **Recording** and confirm on a phone that new words follow the previous transcript. The Control Panel returns to the live step automatically.
+3. Choose **End session** again when the service finishes. Check every recording segment. Harmoni cannot recover words spoken while stopped.
+
+Resume stays available for the last normally ended KU until another service starts or shutdown is confirmed. You can reopen Admin during the same run. A server restart or emergency stop needs separate [recovery](troubleshooting.md).
+
 ## 4 · Before KU2
 
 **Wait for KU2** with the server running. Choose **Go to Admin Dashboard** to check the input. Opening Admin leaves captions on standby.

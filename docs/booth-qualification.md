@@ -4,7 +4,7 @@ Use this guide to plan the 09A rehearsal. Use the matching source checkout and v
 
 ## What to exercise
 
-Run the [Control Panel and Admin checks](service-desk-qualification.md) and applicable A–H cases in `tests/qualification/cases.tsv`. Include A03, B01–B03, G01–G11, H04, H08 and H12. Keep the historical RC16 results separate.
+Run the [Control Panel and Admin checks](service-desk-qualification.md) and applicable A–H cases in `tests/qualification/cases.tsv`. Include A03, B01–B03, G01–G14, H04, H08 and H12. Keep the historical RC16 results separate.
 
 Use `tests/qualification/booth-cases.tsv` for the exact steps and expected results.
 

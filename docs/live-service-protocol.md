@@ -12,6 +12,7 @@ The booth owns live service transitions and settled passage revisions. Send brow
 | Viewer | Same route with `{"service_id":"service-ku2","join":true}` | Explicitly joins KU2 if it is still admitting readers. This advances the browser's latest live join. |
 | Admin | `POST /api/admin/services` with `{"name":"KU1","expected_sequence":0}` | Creates or reuses a prepared service and its durable ID. |
 | Admin | `POST /api/admin/session/toggle` with `active`, `service_id`, `run_id`, `expected_sequence` and `action_id` | Applies the transition once at the given run and sequence. A stale sequence returns 409. |
+| Admin | Same route with `active: true`, `resume: true`, the ended service ID, run, sequence, a fresh action ID, `expected_input` and `allow_end_rehearsal` | Resumes the last normally ended KU1 or KU2 in this open run. Retry a lost response with the same action ID. |
 | Admin | `POST /api/admin/verifiers`, then `POST /api/admin/verifier-access/invitations` with `verifier_id`, `purpose` and `action_id` | Creates or reuses a pending invitation for all current and future services. First access and device sign-in use explicit purposes. |
 | Admin | `GET /api/admin/verifier-access` | Returns the entire roster, invitation and assignment metadata, active device information, deadlines and identifiers of people with earlier service-specific access. |
 | Admin | `POST /api/admin/verifier-access/invitations/{invitation_id}/reveal` | Returns the original unused code after checking current state. Put the code in the Verifier URL fragment to build the private link and QR. |
@@ -25,6 +26,12 @@ New invitations for first access and additional devices are single use and expir
 New device sessions have `expires_at: null` and no server time limit. Each device stays signed in independently until sign-out or revocation. A successful `GET /api/verifier/session` renews its persistent cookie. If the browser discards that cookie, the verifier needs another invitation. For all-service access, this endpoint includes `services` and a suggested `service`, which is null while no services are available. The verifier chooses which service to view or edit.
 
 Earlier invitations and assignments retain their original limits. Manage them under `/api/admin/services/{service_id}`. These routes and the roster-wide routes reject one another's invitation and assignment IDs. [KU quick guide](ku-quick-guide.md) · [Audience and verifier guide](audience-and-verifier.md)
+
+## Resuming a KU
+
+Use `can_resume` and the current service from `GET /api/admin/service-status`. The selection for a new Start is independent. The booth rechecks the run, sequence, service, audio input and rehearsal under the same lock as Start and shutdown. Another start, confirmed closure, a server restart or an interruption prevents resuming the previous KU.
+
+Resume sends `service.changed` with state `live` on the existing cursor sequence. It keeps attendance, the original start time, edition, earlier corrections and current permissions. It opens a new recording segment and provider stream. The first new passage includes `gap: true` and an integer `resume_seconds` for the interruption. After the next End, subtitle downloads cover the complete service on the original clock. Only the latest sealed export is available.
 
 ## Snapshot and replay
 

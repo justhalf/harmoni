@@ -7,6 +7,7 @@ export interface Service {
     name: string;
     day: string;
     state: 'prepared' | 'live' | 'ending' | 'ended' | 'interrupted';
+    cursor?: number;
 }
 
 export interface Resolution {
@@ -33,6 +34,7 @@ export interface Passage {
     changed?: Language[];
     origin?: 'machine' | 'verifier';
     gap?: boolean;
+    resume_seconds?: number;
 }
 
 export interface Snapshot {

@@ -22,6 +22,10 @@ admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > includes waiting listen
 admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > keeps controls unavailable without a valid service status (200, { run_id: 'run', sequence: 1, …(1) })	D12 F11
 admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > keeps controls unavailable without a valid service status (200, { status: 'online' })	D12 F11
 admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > keeps controls unavailable without a valid service status (404, {})	D12 F11
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > resumes KU1 by ID without starting the suggested next service	G14
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > resumes KU2 by ID without starting the suggested next service	G14
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > offers Resume only for an eligible ended KU confirmed by the booth	G14
+admin	src/__tests__/AdminApp.test.tsx / AdminApp Login > reviews public audio before Resume and rejects a stale confirmation for the same KU	G14
 admin	src/__tests__/AdminTab.test.ts / Admin reload reservation > does not reserve a place for malformed, stale or future markers	C01 D11
 admin	src/__tests__/AdminTab.test.ts / Admin reload reservation > ignores unavailable storage and allows ordinary browser ordering	C01 D11
 admin	src/__tests__/AdminTab.test.ts / Admin reload reservation > uses only the remaining time and expires without an owner heartbeat	C01 D11
@@ -96,6 +100,11 @@ client	src/__tests__/Viewer.test.tsx / service-aware Viewer > keeps the receipt 
 client	src/__tests__/Viewer.test.tsx / service-aware Viewer > revalidates the service and retries the same action after a lost report reply	E09
 client	src/__tests__/Viewer.test.tsx / service-aware Viewer > reads only new live machine translations and keeps just the latest waiting sentence	D06
 client	src/__tests__/Viewer.test.tsx / service-aware Viewer > applies an atomic bilingual revision to the selected passage and ignores duplicate events	E08
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > automatically resumes 'KU1' at its saved position without repeating speech	D06 D07 G14
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > automatically resumes 'KU2' at its saved position without repeating speech	D06 D07 G14
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > resumes an ended service after reload with the reader at 0 px	D07 G14
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > resumes an ended service after reload with the reader at 240 px	D07 G14
+client	src/__tests__/Viewer.test.tsx / service-aware Viewer > finishes replay across an End and Resume missed by a disconnected reader	G14
 verifier	src/__tests__/App.test.tsx / Verifier assignment > accepts a personal invite before the first service, then switches services on the same sign-in	C09 G08
 verifier	src/__tests__/App.test.tsx / Verifier assignment > does not admit an audience passphrase and waits for explicit named confirmation	C10
 verifier	src/__tests__/App.test.tsx / Verifier assignment > opens a code link as a preview and removes the credential from the address	C10
@@ -133,6 +142,7 @@ verifier	src/__tests__/App.test.tsx / Private review > shows exclusive reporting
 verifier	src/__tests__/App.test.tsx / Private review > counts open flag cases and focuses the editor inside the flag chosen	E03
 verifier	src/__tests__/App.test.tsx / Private review > clears a dismissal when changing views before the response	E10
 verifier	src/__tests__/App.test.tsx / Private review > clears a dismissal when changing views after the response	E10
+verifier	src/__tests__/App.test.tsx / Closed services > unlocks the existing draft when the same service resumes without automatically publishing it	G14 H03
 server	tests.test_archive_d1 / test_checks_cannot_claim_or_accept_wrong_identity	A04 H04
 server	tests.test_archive_d1 / test_live_deltas_and_day_proof	H04 H08
 server	tests.test_archive_d1 / test_day_after_lost_response_is_not_replayed	H04
@@ -177,6 +187,8 @@ server	tests.test_archive_sync / test_only_anonymous_viewer_can_check_readiness	
 server	tests.test_archive_sync / test_d1_down_during_shutdown_recovers_without_worker	H04 H08
 server	tests.test_archive_sync / test_recover_interruption_after_a_confirmed_day	H04 H08
 server	tests.test_archive_sync / test_stopped_sync_leaves_only_incomplete_date_pending	H04 H08
+server	tests.test_archive_sync / test_resume_keeps_one_archive_service[KU1]	G14
+server	tests.test_archive_sync / test_resume_keeps_one_archive_service[KU2]	G14
 server	tests.test_audience_passphrase / test_rotation_and_revocation_are_atomic_across_booth_restarts	C06
 server	tests.test_audience_passphrase / test_windows_settings_helper_and_dashboard_share_a_single_value	C06
 server	tests.test_audience_passphrase / test_real_app_keeps_the_dashboard_change_after_a_process_restart	C06
@@ -271,6 +283,10 @@ server	tests.test_recording_outcomes.RecordingOutcomes / test_new_run_after_skip
 server	tests.test_recording_outcomes.RecordingOutcomes / test_no_file_and_write_gap_survive_next_service_and_restart	F07 H07
 server	tests.test_recording_outcomes.RecordingOutcomes / test_online_retry_is_scoped_idempotent_and_does_not_block_ku2	G10
 server	tests.test_recording_outcomes.RecordingOutcomes / test_stale_finish_does_not_close_ku2	G12
+server	tests.test_recording_outcomes.RecordingOutcomes / test_crash_before_first_resumed_frame_keeps_recording_incomplete	G14 H07
+server	tests.test_recording_outcomes.RecordingOutcomes / test_pending_export_retry_cannot_finalize_resumed_audio	G10 G14 H07
+server	tests.test_recording_outcomes.RecordingOutcomes / test_resume_keeps_the_first_recording_and_replaces_sealed_subtitles	G14
+server	tests.test_recording_outcomes.RecordingOutcomes / test_resume_without_new_audio_cannot_mask_a_missing_capture	G14 H07
 server	tests.test_service_store_api / test_audience_resolution_tracks_live_joins_and_final_service	G05 H02
 server	tests.test_service_store_api / test_interrupted_service_keeps_private_review_but_closes_reader_access	E14 H03
 server	tests.test_service_store_api / test_live_review_freezes_at_end_and_keeps_receipts	E09 F09 H03
@@ -283,6 +299,15 @@ server	tests.test_service_store_api / test_corrections_compare_revision_and_pres
 server	tests.test_service_store_api / test_four_flag_buckets_are_private_and_publication_and_disposition_are_atomic	E06 E09 E10
 server	tests.test_service_store_api / test_skipping_ku2_races_start_and_cutoff_waits_for_end	G12 D12
 server	tests.test_service_store_api / test_routes_use_scoped_secure_cookie_and_refuse_cross_origin_flags	E14
+server	tests.test_service_store_api / test_overnight_start_closes_previous_day_atomically[KU1]	G13 G14
+server	tests.test_service_store_api / test_overnight_start_closes_previous_day_atomically[KU2]	G13 G14
+server	tests.test_service_store_api / test_overnight_start_leaves_interrupted_day_pending	G13 G14
+server	tests.test_service_store_api / test_resume_preserves_review_and_attendance_across_cutoff[KU1]	G13 G14
+server	tests.test_service_store_api / test_resume_preserves_review_and_attendance_across_cutoff[KU2]	G13 G14
+server	tests.test_service_store_api / test_resume_marker_counts_draining_and_repeated_stops_before_speech	G14
+server	tests.test_service_store_api / test_resume_rejects_earlier_custom_interrupted_and_closed_services	G14
+server	tests.test_service_store_api / test_resume_and_next_booth_decision_are_mutually_exclusive[start]	G12 G14
+server	tests.test_service_store_api / test_resume_and_next_booth_decision_are_mutually_exclusive[shutdown]	G12 G14
 server	tests.test_soniox_auth / test_region_uses_paired_soniox_endpoints[None-jp.soniox.com]	A02
 server	tests.test_soniox_auth / test_region_uses_paired_soniox_endpoints[jp-jp.soniox.com]	A02
 server	tests.test_soniox_auth / test_region_uses_paired_soniox_endpoints[eu-eu.soniox.com]	A02

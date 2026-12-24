@@ -332,6 +332,7 @@ async def admin_logout(claims: dict = Depends(verify_admin)) -> dict:
 
 class SessionToggleReq(BaseModel):
     active: bool
+    resume: bool = False
     expected_input: int | str | None = None
     allow_end_rehearsal: bool | None = None
     service_id: str = Field(min_length=1, max_length=128)
@@ -433,6 +434,7 @@ async def _start_capture(name: str, service_id: str, started_at: float) -> None:
     session_state.current_service_id = service_id
     session_state.begin_recording(store.note_capture)
     session_state.session_start_ts = started_at
+    session_state.capture_start_ts = time.time()
     live_passages = LivePassages()
     await manager.broadcast(session_state.caption_status_message())
     start_soniox_task()
@@ -464,16 +466,18 @@ async def _end_durable(service_id: str, action_id: str, expected: int, *, interr
     pending_end = None
     await asyncio.to_thread(export_service_subtitles, service_id)
     if not interrupted:
-        await asyncio.to_thread(store.close_due_days)
+        await asyncio.to_thread(store.close_due_days, hosting_run_id=RUN_ID)
     return service
 
 
 @app.post("/api/admin/session/toggle", dependencies=[Depends(check_write_origin), Depends(serialize_service_controls)])
 async def toggle_session(req: SessionToggleReq) -> dict:
+    if req.resume and not req.active:
+        raise HTTPException(422, "Resume cannot be combined with End.")
     if req.active:
-        if "expected_input" in req.model_fields_set and req.expected_input != session_state.audio_device_index:
-            raise HTTPException(409, "The public input changed. Check the source and confirm Start again.")
-        if req.allow_end_rehearsal is False and rehearsal_active():
+        if (req.resume or "expected_input" in req.model_fields_set) and req.expected_input != session_state.audio_device_index:
+            raise HTTPException(409, "The public input changed. Check the source and try again.")
+        if not req.allow_end_rehearsal and rehearsal_active():
             raise HTTPException(409, "A private rehearsal started. Confirm before ending it.")
     if req.active and getattr(app.state, "hosting_draining", False):
         raise HTTPException(409, "The booth is finishing. Start a new Harmoni run first.")
@@ -485,9 +489,11 @@ async def toggle_session(req: SessionToggleReq) -> dict:
             raise HTTPException(400, "Select an audio input before starting captions.")
         if session_state.soniox_activated and session_state.current_service_id != service_id:
             raise HTTPException(409, "End the active service first.")
-        service = await asyncio.to_thread(store.start_service, service_id, run_id=RUN_ID,
-                                          action_id=req.action_id, expected_sequence=req.expected_sequence)
-        # A repeated Start must never reopen the provider or an already ended service.
+        transition = store.resume_service if req.resume else store.start_service
+        service = await asyncio.to_thread(transition, service_id, run_id=RUN_ID,
+                                         action_id=req.action_id, expected_sequence=req.expected_sequence)
+        # A retried command can return an old receipt. Only the current live
+        # transition may open a new provider stream and recording segment.
         confirmed = (await asyncio.to_thread(store.status, RUN_ID))["service"]
         if (not session_state.soniox_activated and confirmed is not None
                 and confirmed["service_id"] == service_id and confirmed["state"] == "live"):
@@ -907,7 +913,7 @@ async def close_at_cutoff() -> None:
                 if pending_end is not None:
                     service_id, action_id, expected, interrupted = pending_end
                     await _end_durable(service_id, action_id, expected, interrupted=interrupted)
-                await asyncio.to_thread(store.close_due_days)
+                await asyncio.to_thread(store.close_due_days, hosting_run_id=RUN_ID)
         except (sqlite3.Error, DomainError, HTTPException):
             logger.warning("Could not reconcile automatic day closure.")
         await asyncio.sleep(2 if pending_end is not None else 15)
@@ -943,7 +949,9 @@ def _provider_status(now: float) -> dict | None:
     delivered = session_state.last_captured_sent_at
     latest = session_state.audio_last_received_ts
     if delivered is None:
-        backlog = max(0.0, latest - session_state.session_start_ts) if session_state.session_start_ts else 0.0
+        # A resumed stream retains the original service clock for subtitles.
+        # Time before this capture began is not queued audio.
+        backlog = max(0.0, latest - session_state.capture_start_ts) if session_state.capture_start_ts else 0.0
     else:
         backlog = max(0.0, time.monotonic() - delivered - max(0.0, now - latest))
     return {
@@ -977,7 +985,7 @@ def _booth_snapshot(include_passages: bool) -> dict:
             capture_error=session_state.recording_error if sid == session_state.current_service_id else None,
         )
         if service["state"] in {"ended", "interrupted"}:
-            outcome["subtitles"] = subtitle_status(sid) or {"state": "pending"}
+            outcome["subtitles"] = subtitle_status(sid, service["cursor"]) or {"state": "pending"}
         outcomes[sid] = outcome
 
     now = time.time()
@@ -988,6 +996,7 @@ def _booth_snapshot(include_passages: bool) -> dict:
 
     return {
         **snapshot,
+        "can_resume": snapshot["can_resume"] and not getattr(app.state, "hosting_draining", False),
         "service_day_id": snapshot["day"],
         "service_id": service_id,
         "service_name": current["name"] if current else None,
@@ -1038,8 +1047,11 @@ async def get_admin_sample(sample_id: str) -> FileResponse:
 
 @app.get("/api/admin/services/{service_id}/subtitles/{language}", dependencies=[Depends(verify_admin)])
 def get_admin_subtitles(service_id: str, language: Literal["id", "en"]) -> FileResponse:
+    service = store.service(service_id)
+    if service["state"] not in {"ended", "interrupted"}:
+        raise HTTPException(404, "Sealed subtitle file unavailable.")
     try:
-        path = subtitle_path(service_id, language)
+        path = subtitle_path(service_id, language, service["cursor"])
     except ValueError:
         path = None
     if path is None:
@@ -1182,8 +1194,11 @@ async def local_command(req: LocalCommand) -> dict:
             if (req.expected_sequence != status["sequence"] or not target or not target["retryable"]
                     or req.resume_command_id or not req.service_id or getattr(app.state, "hosting_draining", False)):
                 raise HTTPException(409, "Refresh recording details. A verified, sealed source is required.")
+            # Resume can open another segment under this service ID as soon
+            # as the lock is released. Retry only the files checked above.
+            segments = {row["segment_id"] for row in status["recordings"] if row["service_id"] == req.service_id}
             session_state.track_export(asyncio.create_task(asyncio.to_thread(
-                recover_recordings, {req.service_id}, recheck_ready=True,
+                recover_recordings, {req.service_id}, recheck_ready=True, segment_ids=segments,
             )), req.service_id)
             # Acknowledgement confirms scheduling only. The same status checks
             # as normal export determine when this service is ready.

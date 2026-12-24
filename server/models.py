@@ -72,6 +72,7 @@ class ActiveSession(BaseModel):
     current_service_id: str | None = None
     recording_error: str | None = None
     session_start_ts: float = 0.0 # Absolute time.time() when the session started
+    capture_start_ts: float = 0.0  # The most recent Start or Resume, for provider lag.
     audio_device_index: Optional[Union[int, str]] = None
     audio_device_name: str | None = None
     audio_host_api: str | None = None
@@ -108,7 +109,12 @@ class ActiveSession(BaseModel):
     async def seal_capture_inventory(self) -> None:
         if self._note_capture and self.current_service_id:
             # Idempotent final checkpoint, also covers a transient database error.
-            await asyncio.to_thread(self._note_capture, self.current_service_id, tuple(self._segments), self.recording_error)
+            error = self.recording_error
+            if not self._segments and not error:
+                # A good recording on the other side of a Resume must not
+                # make a capture with no audio look successful.
+                error = "No audio was recorded during this part of the service."
+            await asyncio.to_thread(self._note_capture, self.current_service_id, tuple(self._segments), error)
 
     def record_audio(self, data: bytes, captured_at: float | None = None) -> bytes:
         if not self.current_service_id or self.current_session_name is None or not data:

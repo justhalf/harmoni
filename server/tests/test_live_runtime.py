@@ -79,7 +79,6 @@ def test_live_correction_replays_to_same_service_and_local_controls_keep_scope(m
     monkeypatch.setattr(main.app.state, "hosting_draining", False, raising=False)
     monkeypatch.setenv("HARMONI_RECORDINGS_DIR", str(tmp_path))
     monkeypatch.setattr(recording.shutil, "which", lambda _: None)
-    monkeypatch.setattr(main.store, "close_due_days", lambda: [])
 
     async def no_hardware(*_args):
         return

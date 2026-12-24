@@ -190,6 +190,27 @@ function Send-FixtureStatus($Status, [switch]$Retry) {
     Complete-Fixture $Status
 }
 
+function Test-ResumedService($Recording, [int]$Stage) {
+    # G14. Admin resumes the same service while this panel is still hosting.
+    $name = $snapshot.service_name
+    $prior = $Recording.state
+    $snapshot.sequence++
+    $Recording.state = 'recording'
+    foreach ($state in 'starting','live') {
+        $snapshot.state = $state
+        Send-FixtureStatus $status
+        Test-Screen "resume-$name-$state" "Check $name in the Admin Dashboard" $Stage
+        if ($secondary.Enabled -or $secondary.Tag -ne 'locked' -or $primary.Tag -ne 'admin' -or
+            $ui.status.snapshot.service_id -ne $Recording.service_id) {
+            throw "Resuming $name left a stale shutdown action or selected a different service."
+        }
+    }
+    $snapshot.state = 'ended'
+    $snapshot.sequence += 2
+    $Recording.state = $prior
+    Send-FixtureStatus $status
+}
+
 try {
     # Create the native frame before fitting the synthetic monitor. Otherwise
     # CenterScreen can move this hidden window onto the physical desktop.
@@ -263,6 +284,8 @@ try {
     Send-FixtureStatus $status
     Test-Screen gap 'Wait for KU2' 3
     if ($primary.Tag -ne 'admin' -or $secondary.Tag -ne 'skip_ku2') { throw 'KU1 ended the day prematurely.' }
+    Test-ResumedService $ku1 2
+    if ($secondary.Tag -ne 'skip_ku2') { throw 'Ending the resumed KU1 lost the choice of KU2.' }
     $snapshot.service_name = $snapshot.service_id = 'KU2'
     $snapshot.state = 'live'
     $ku2 = @{ service_name = 'KU2'; service_id = 'KU2'; state = 'recording' }
@@ -275,6 +298,8 @@ try {
     Send-FixtureStatus $status
     Test-Screen finish 'Shut down Harmoni' 5
     if ($primary.Tag -ne 'close_day') { throw 'No Stop option after KU2.' }
+    Test-ResumedService $ku2 4
+    if ($primary.Tag -ne 'close_day') { throw 'Ending the resumed KU2 lost the shutdown action.' }
 
     # H05-H07 and F11. Lose the stop reply and reconcile the original ID.
     $payload = Get-CommandPayload
@@ -364,7 +389,7 @@ try {
         @($fixture.calls | Where-Object { $_ -eq 'cancel_start' }).Count -ne 1) {
         throw 'A verified pre-service cancellation did not return to step 1.'
     }
-    Write-Output 'Booth fixture passed startup, live KU1, gap, KU2, lost stop reply, recovery and lost restart reply.'
+    Write-Output 'Booth fixture passed startup, Resume for each KU, lost stop reply, recovery and lost restart reply.'
 } finally {
     if ($fixture.pipe) { $fixture.pipe.Dispose() }
     if ($ui.job.worker) { $ui.job.worker.Dispose() }

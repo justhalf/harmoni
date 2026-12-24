@@ -54,6 +54,14 @@ const screenText = {
 type Status = keyof typeof screenText;
 type Panel = 'settings' | 'services' | 'passage' | 'flag' | null;
 
+function gapLabel(seconds?: number) {
+    if (seconds === undefined) return 'Captions skipped some audio';
+    if (!seconds) return 'Captions resumed after a brief interruption';
+    if (seconds < 60) return `Captions resumed after a ${seconds}-second interruption`;
+    const remainder = seconds % 60;
+    return `Captions resumed after ${Math.floor(seconds / 60)} min${remainder ? ` ${remainder} sec` : ''}`;
+}
+
 interface ReadingAnchor {
     id: string;
     offset: number;
@@ -143,6 +151,10 @@ export default function Viewer() {
     const { requestWakeLock, releaseWakeLock } = useWakeLock();
 
     const updateResolution = useCallback((value: Resolution) => {
+        // A slower poll must not undo a newer End or Resume from the stream.
+        const previous = resolutionRef.current?.service;
+        if (previous?.cursor !== undefined && value.service?.service_id === previous.service_id &&
+            value.service.cursor !== undefined && value.service.cursor < previous.cursor) return;
         if (value.service && value.service.service_id !== pin.current) {
             if (pin.current) saveTabValue(readerCacheKey(pin.current), null);
             pin.current = value.service.service_id;
@@ -165,7 +177,7 @@ export default function Viewer() {
         const current = resolutionRef.current;
         if (!current || current.service?.service_id !== service.service_id) return;
         const phase = service.state === 'interrupted' ? 'pending'
-            : service.state === 'ended' ? 'ended' : current.phase;
+            : service.state === 'ended' ? 'ended' : service.state === 'live' ? 'live' : current.phase;
         updateResolution({ ...current, phase, service });
     }, [updateResolution]);
 
@@ -323,7 +335,9 @@ export default function Viewer() {
         setFlag(null);
         setPanel(previous => previous === 'passage' || previous === 'flag' ? null : previous);
         setSeenCorrections(readTabValue<Record<string, number>>(`harmoni-corrections-seen:${serviceId}`) ?? {});
-        setFollow(Boolean(resolutionRef.current?.phase === 'live'));
+        // A tab reloaded during a stop starts at the top of the ended transcript.
+        // Follow it again on Resume unless the reader chooses a passage or scrolls.
+        setFollow(true);
         if (english.current) moveScroll(english.current, 0);
         if (indonesian.current) moveScroll(indonesian.current, 0);
     }, [serviceId, moveScroll, setFollow]);
@@ -376,12 +390,13 @@ export default function Viewer() {
         if (stored?.scripted === top) return;
         // Compare with the live edge, not the size of one wheel or touch event.
         const remaining = pane.scrollHeight - top - pane.clientHeight;
-        if (followingRef.current && top < (stored?.top ?? 0) && remaining > 1) {
+        const previous = stored?.top ?? 0;
+        if (followingRef.current && (isLive ? top < previous : top !== previous) && remaining > 1) {
             pausedAt.current = transcript.passages.length;
             setFollow(false);
         }
-        if (isLive && top > (stored?.top ?? 0) && remaining <= 1) setFollow(true);
-        if (!followingRef.current) anchorScroll(pane === english.current ? indonesian.current : english.current, anchor);
+        if (isLive && top > previous && remaining <= 1) setFollow(true);
+        if (!isLive || !followingRef.current) anchorScroll(pane === english.current ? indonesian.current : english.current, anchor);
     };
 
     const closePanel = () => {
@@ -414,6 +429,10 @@ export default function Viewer() {
     }, [panel]);
 
     const openPassage = (passage: Passage, trigger: HTMLElement) => {
+        if (!isLive && followingRef.current) {
+            pausedAt.current = transcript.passages.length;
+            setFollow(false);
+        }
         passageTrigger.current = trigger;
         setSelected(passage.passage_id);
         if (transcript.corrections.includes(passage.passage_id)) {
@@ -523,7 +542,9 @@ export default function Viewer() {
                             {transcript.passages.map(passage => {
                                 const report = serviceId && reports.flags[flagKey(serviceId, passage)];
                                 return <div key={passage.passage_id}>
-                                    {passage.gap && <p className="my-3 border-y border-[var(--harmoni-divider)] py-1 text-center text-xs text-[var(--harmoni-secondary)]">Captions skipped some audio</p>}
+                                    {passage.gap && <p className="my-3 border-y border-[var(--harmoni-divider)] py-1 text-center text-xs text-[var(--harmoni-secondary)]">
+                                        {gapLabel(passage.resume_seconds)}
+                                    </p>}
                                     {passage.en && (
                                         <p data-passage={passage.passage_id} lang="en" className={`mb-3 ${textClass}`}>
                                             {passage.id ? (

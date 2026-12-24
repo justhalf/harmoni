@@ -272,8 +272,12 @@ class AudioRecording:
             temporary.unlink(missing_ok=True)
 
 
-def recover_recordings(service_ids: set[str], *, recheck_ready: bool = False) -> None:
+def recover_recordings(
+    service_ids: set[str], *, recheck_ready: bool = False, segment_ids: set[str] | None = None,
+) -> None:
     for manifest, entry in _manifests(service_ids):
+        if segment_ids is not None and entry.get("segment_id") not in segment_ids:
+            continue
         state = entry.get("state")
         if state == "ready" and (not recheck_ready or _has_export(manifest, entry)):
             continue

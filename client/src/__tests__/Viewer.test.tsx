@@ -42,16 +42,20 @@ function fixture(options: {
     getResolution?: (request: { passphrase?: string; service_id?: string; join?: boolean }) => Resolution;
     sendFlag?: (body: { language: string | null; action_id: string; observed_revision: number }) => Response | Promise<Response>;
 } = {}) {
+    let resolved: Service | null = null;
     return vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
         const url = String(input);
         if (url === '/api/viewer/resolve') {
             const body = JSON.parse(String(init?.body ?? '{}'));
-            return json(options.getResolution?.(body) ?? resolution(service, 'live', [service]));
+            const result = options.getResolution?.(body) ?? resolution(service, 'live', [service]);
+            resolved = result.service;
+            return json(result);
         }
         if (url === '/health') return json({ status: 'online' });
         if (url.endsWith('/snapshot')) {
             const current = url.includes(nextService.service_id) ? nextService : service;
-            return json({ cursor: 3, service: current, passages: current === service ? [options.getPassage?.() ?? passage] : [] });
+            return json({ cursor: 3, service: resolved?.service_id === current.service_id ? resolved : current,
+                passages: current === service ? [options.getPassage?.() ?? passage] : [] });
         }
         if (url.endsWith('/flags')) {
             const body = JSON.parse(String(init?.body));
@@ -415,11 +419,111 @@ describe('service-aware Viewer', () => {
         expect(regular).toHaveAttribute('aria-pressed', 'false');
     });
 
+    it.each([service, nextService])('automatically resumes $name at its saved position without repeating speech', async ku => {
+        vi.useFakeTimers();
+        const { synth } = mockSpeech();
+        vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('Storage unavailable'); });
+        let current: Service = { ...ku, cursor: 3 };
+        const requests = vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+            if (input === '/api/viewer/resolve') return json(resolution(current, current.state === 'ended' ? 'ended' : 'live', [current]));
+            if (String(input).endsWith('/snapshot')) return json({ service: current, cursor: current.cursor, passages: [passage] });
+            return json({}, 404);
+        });
+        render(<Viewer />);
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        const pane = screen.getByRole('region', { name: 'English caption transcript' });
+        transcriptLayout(pane);
+        stream({ type: 'interim', status: 'live' });
+        fireEvent.click(screen.getByRole('switch', { name: 'Listen' }));
+        pane.scrollTop = 240;
+        fireEvent.scroll(pane);
+        current = { ...ku, state: 'ended', cursor: 4 };
+        stream({ type: 'service.changed', service: current, cursor: 4 });
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        expectStatus('Service ended');
+        expect(ReaderSocket.connections[0].close).toHaveBeenCalled();
+        current = { ...ku, cursor: 6 };
+        await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        expect(ReaderSocket.connections[1].send).toHaveBeenCalledWith(JSON.stringify({
+            version: 2, service_id: ku.service_id, after: 4,
+        }));
+        expect(requests.mock.calls[requests.mock.calls.length - 1][1]?.body).toBe(JSON.stringify({ service_id: ku.service_id }));
+        stream({ type: 'service.changed', service: { ...ku, cursor: 5 }, cursor: 5, replay: true });
+        stream({ type: 'passage.added', cursor: 6, replay: true, passage: {
+            ...passage, passage_id: 'after', order: 2, en: 'After the break.', gap: true, resume_seconds: 23,
+        } });
+        stream({ type: 'ready' });
+        stream({ type: 'interim', status: 'live' });
+        expectStatus('Live');
+        expect(screen.getByText(passage.en)).toBeVisible();
+        expect(screen.getByText('Captions resumed after a 23-second interruption')).toBeVisible();
+        expect(screen.getByText('After the break.')).toBeVisible();
+        expect(pane.scrollTop).toBe(240);
+        expect(screen.getByText('1 new passage')).toBeVisible();
+        expect(synth.speak).not.toHaveBeenCalled();
+        stream({ type: 'passage.added', cursor: 7, passage: { ...passage, passage_id: 'now', order: 3, en: 'Live again.' } });
+        expect(synth.speak.mock.calls.map(([utterance]) => utterance.text)).toEqual(['Live again.']);
+    });
+
+    it.each([0, 240])('resumes an ended service after reload with the reader at %i px', async top => {
+        vi.useFakeTimers();
+        history.replaceState({ harmoniService: service.service_id }, '');
+        const ended: Service = { ...service, state: 'ended', cursor: 3 };
+        sessionStorage.setItem(readerCacheKey(service.service_id), JSON.stringify({
+            service: ended, cursor: 3, savedAt: Date.now(), passages: [passage],
+        }));
+        let current = resolution(ended, 'ended', [ended]);
+        fixture({ getResolution: () => current });
+        render(<Viewer />);
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        expectStatus('Service ended');
+        const pane = screen.getByRole('region', { name: 'English caption transcript' });
+        transcriptLayout(pane);
+        fireEvent.scroll(pane); // Measure the changed viewport.
+        expect(pane.scrollTop).toBe(0);
+        if (top) {
+            pane.scrollTop = top;
+            fireEvent.scroll(pane);
+        }
+        current = resolution(service, 'live', [service]);
+        await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+        stream({ type: 'service.changed', service, cursor: 4, replay: true });
+        stream({ type: 'ready' });
+        stream({ type: 'interim', status: 'live' });
+        stream({ type: 'passage.added', cursor: 5, passage: {
+            ...passage, passage_id: 'after-reload', order: 2, en: 'Continuing.', gap: true, resume_seconds: 0,
+        } });
+        expectStatus('Live');
+        expect(screen.getByText('Captions resumed after a brief interruption')).toBeVisible();
+        expect(pane.scrollTop).toBe(top || 1_000);
+        if (top) expect(screen.getByText('1 new passage')).toBeVisible();
+        else expect(screen.queryByRole('button', { name: 'Jump to live' })).toBeNull();
+    });
+
+    it('finishes replay across an End and Resume missed by a disconnected reader', async () => {
+        sessionStorage.setItem(readerCacheKey(service.service_id), JSON.stringify({
+            service, cursor: 3, savedAt: Date.now(), passages: [passage],
+        }));
+        fixture();
+        render(<Viewer />);
+        await waitFor(() => expect(ReaderSocket.connections[0]?.send).toHaveBeenCalled());
+        stream({ type: 'service.changed', service: { ...service, state: 'ended', cursor: 4 }, cursor: 4, replay: true });
+        expect(ReaderSocket.connections[0].close).not.toHaveBeenCalled();
+        stream({ type: 'service.changed', service: { ...service, cursor: 5 }, cursor: 5, replay: true });
+        stream({ type: 'ready' });
+        stream({ type: 'interim', status: 'live', en: 'Continuing.' });
+        expectStatus('Live');
+        expect(screen.getByText('Continuing.')).toBeVisible();
+        expect(ReaderSocket.connections).toHaveLength(1);
+    });
+
     it('retains a KU1 tab while KU2 is available and joins KU2 only on explicit request', async () => {
+        const ended = { ...service, state: 'ended' as const };
         const fetcher = fixture({
             getResolution: body => body.join
-                ? resolution(nextService, 'live', [nextService, service])
-                : resolution(service, 'ended', [service], nextService),
+                ? resolution(nextService, 'live', [nextService, ended])
+                : resolution(ended, 'ended', [ended], nextService),
         });
         render(<Viewer />);
         expect(await screen.findByRole('button', { name: passage.en })).toBeVisible();
@@ -434,10 +538,11 @@ describe('service-aware Viewer', () => {
     });
 
     it('opens a previously joined current service without sending a second join', async () => {
+        const ended = { ...service, state: 'ended' as const };
         const fetcher = fixture({
             getResolution: body => body.service_id === nextService.service_id
-                ? resolution(nextService, 'live', [nextService, service])
-                : resolution(service, 'ended', [service, nextService], nextService),
+                ? resolution(nextService, 'live', [nextService, ended])
+                : resolution(ended, 'ended', [ended, nextService], nextService),
         });
         render(<Viewer />);
         await screen.findByRole('button', { name: passage.en });

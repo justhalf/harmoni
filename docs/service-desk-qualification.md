@@ -25,6 +25,7 @@ The following paths exercise a service from booth setup to private review. Use s
 | Stall the provider, then resume it after a backlog | Stale queued audio is discarded from the caption feed, the affected passage records a gap, and healthy local capture continues. | Provider backlog and reconnect tests |
 | Run a long stream, reconnect the operator's audio monitor, or attach a stalled browser | Audio queues remain bounded. The monitor resumes at the live edge. A slow peer cannot hold other listeners indefinitely. | Provider backlog, connection manager and Admin monitor |
 | End KU1, start KU2, revoke an invitation, or request a private clip as a reader | Service boundaries, attendance, verifier permissions and private clip access still apply. | Service store, runtime and passage clips |
+| End each KU early with a reader and verifier present, refresh Admin and resume | Same service, earlier edits and attendance. New words follow a gap marker, drafts stay private, and both audio segments and subtitle timing check out. A stale shutdown cannot stop the resumed service. | Service day, store, recordings and browser tests |
 
 ## Run the browser path
 

@@ -111,9 +111,6 @@ class ArchiveJournal:
         """Only called for a newly started real service, never at preparation or replay."""
         sid, day = service["service_id"], service["day"]
         db.execute("INSERT INTO d1_heads(site,day,sid,name) VALUES (?,?,?,?)", (self.site, day, sid, service["name"]))
-        row = db.execute("SELECT passphrase FROM booth_audience_access WHERE singleton=1").fetchone()
-        self._access(db, day, sid, row[0] if row else "")
-        self._assignments(db, day, sid)
 
     def _access(self, db: sqlite3.Connection, day: str, sid: str, phrase: str) -> None:
         valid = valid_passphrase(phrase)
@@ -137,6 +134,12 @@ class ArchiveJournal:
             return
         if "service" in event:
             s = event["service"]
+            if s["state"] == "live":
+                # Start and Resume both need the latest entry code and any
+                # roster grants made while the service was ended.
+                row = db.execute("SELECT passphrase FROM booth_audience_access WHERE singleton=1").fetchone()
+                self._access(db, day, sid, row[0] if row else "")
+                self._assignments(db, day, sid)
             self._record(db, day, sid, "service", {
                 "sid": sid, "day": day, "name": s["name"], "state": s["state"],
                 "ku": {"ku1": 1, "ku2": 2}.get(s["name"].casefold()),

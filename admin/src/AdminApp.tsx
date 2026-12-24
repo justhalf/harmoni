@@ -38,6 +38,7 @@ interface HostStatus {
     run_id: string;
     sequence: number;
     service: Service | null;
+    can_resume?: boolean;
     service_day?: { closed_at?: number | string | null } | null;
     services?: Service[];
     observed_at?: number;
@@ -62,6 +63,7 @@ interface HostStatus {
 }
 interface SessionCommand {
     active: boolean;
+    resume?: boolean;
     service_id: string;
     run_id: string;
     expected_sequence: number;
@@ -70,12 +72,14 @@ interface SessionCommand {
     allow_end_rehearsal?: boolean;
 }
 interface StartReview {
-    kind: 'start';
+    kind: 'start' | 'resume';
     name: string;
     source: string;
     input: number | string;
     rehearsal: boolean;
     runId: string;
+    sequence: number;
+    serviceId?: string;
 }
 type Desk = 'live' | 'rehearsal' | 'verifiers';
 type ConfirmationState = StartReview | { kind: 'end'; command: SessionCommand; name: string } | { kind: 'passphrase'; value: string } | { kind: 'device'; value: string; name: string };
@@ -470,6 +474,8 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
         && !status.service_day?.closed_at;
     const sessionSelection = serviceChoice?.day === boothDay ? serviceChoice.name : suggestKU2 ? 'KU2' : 'KU1';
     const selectedName = sessionSelection === 'Custom' ? customName.trim() : sessionSelection;
+    const resumable = reachable && status?.can_resume === true && status.service?.state === 'ended'
+        && (status.service.name === 'KU1' || status.service.name === 'KU2') ? status.service : null;
     useEffect(() => {
         if (active) setServiceChoice(undefined);
     }, [active]);
@@ -504,8 +510,9 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
             : status?.service?.state === 'interrupted' ? 'Session interrupted'
                 : delayed && captionState === 'live' ? 'Translation delayed'
                     : captionState === 'live' && status?.passages?.length === 0 ? 'Waiting for speech' : SERVICE_STATUS[captionState];
-    const startProblem = reachable === false ? 'Reconnect to the host before starting captions.' : input === -1 ? 'Select an audio input before starting captions.'
-        : !selectedName ? 'Enter a name for the custom service.' : devicesPending ? 'Checking audio input…' : '';
+    const sourceProblem = reachable === false ? 'Reconnect to the host before starting captions.' : input === -1 ? 'Select an audio input before starting captions.'
+        : devicesPending ? 'Checking audio input…' : '';
+    const startProblem = sourceProblem || (!selectedName ? 'Enter a name for the custom service.' : '');
     const statusColor = reachable === false ? 'text-harmoni-fault' : !delayed && captionState === 'live' ? 'text-harmoni-live' : active ? 'text-harmoni-caution' : 'text-harmoni-muted';
 
     const changeDesk = (next: Desk) => {
@@ -574,31 +581,37 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
                 lastCommand.current = null;
                 return;
             }
-            setCommandError(command.active ? 'The session could not be started. Check the confirmed status and try again.' : 'The session could not be ended. Check the confirmed status and try again.');
+            const action = command.resume ? 'resumed' : command.active ? 'started' : 'ended';
+            setCommandError(`The session could not be ${action}. Check the confirmed status and try again.`);
         }
     };
 
-    const requestStart = async (review?: StartReview) => {
+    const requestStart = async (kind: StartReview['kind'], review?: StartReview) => {
         if (!status) return;
+        const resume = kind === 'resume';
+        const name = resume ? resumable?.name : selectedName;
         const rehearsal = rehearsalActive || Boolean(status.rehearsal_active);
-        if (review && (active || !reachable || startProblem || review.runId !== status.run_id || review.name !== selectedName
+        if (review && (active || !reachable || sourceProblem || review.runId !== status.run_id || review.name !== name
+            || review.sequence !== status.sequence || (resume && review.serviceId !== resumable?.service_id)
             || review.input !== input || (rehearsal && !review.rehearsal))) {
             setCommandError('The service or audio input changed. Check the current settings before starting.');
             return;
         }
-        if (commandPending || !reachable || startProblem || active) return;
+        if (commandPending || !reachable || sourceProblem || !name || active) return;
         if (!review && (sample || rehearsal)) {
-            setConfirmation({ kind: 'start', name: selectedName, source: currentDeviceName,
-                input, rehearsal, runId: status.run_id });
+            setConfirmation({ kind, name, source: currentDeviceName, input, rehearsal, runId: status.run_id,
+                sequence: status.sequence, serviceId: resume ? resumable?.service_id : undefined });
             return;
         }
         setCommandPending(true);
         setCommandError('');
         try {
-            const service = await prepare(selectedName, status.sequence);
-            const updated = await reconcile();
-            if (typeof service?.service_id !== 'string' || !service.service_id.trim() || service.state !== 'prepared'
-                || !updated || updated.run_id !== status.run_id
+            // Resume targets exactly the ended service and sequence the operator saw.
+            // Preparing the same name would create a separate transcript.
+            const service = resume ? resumable : await prepare(name, status.sequence);
+            const updated = resume ? status : await reconcile();
+            if (typeof service?.service_id !== 'string' || !service.service_id.trim() || service.state !== (resume ? 'ended' : 'prepared')
+                || !updated || updated.run_id !== status.run_id || updated.sequence !== status.sequence
                 || updated.service?.state === 'live' || updated.service?.state === 'ending') {
                 setCommandError('The host or service changed. Review the confirmed status before starting.');
                 return;
@@ -609,8 +622,9 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
                 return;
             }
             const previous = lastCommand.current;
-            const action = previous?.active && previous.service_id === service.service_id && previous.expected_sequence === updated.sequence ? previous.action_id : operationId();
-            await runCommand({ active: true, service_id: service.service_id, run_id: updated.run_id,
+            const action = previous?.active && Boolean(previous.resume) === resume && previous.run_id === updated.run_id
+                && previous.service_id === service.service_id && previous.expected_sequence === updated.sequence ? previous.action_id : operationId();
+            await runCommand({ active: true, resume: resume || undefined, service_id: service.service_id, run_id: updated.run_id,
                 expected_input: input === 'default' ? null : input, allow_end_rehearsal: review?.rehearsal ?? false,
                 expected_sequence: updated.sequence, action_id: action });
         } catch {
@@ -726,6 +740,8 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
         </main>
     </>;
 
+    const publicAction = confirmation?.kind === 'start' || confirmation?.kind === 'resume'
+        ? `${confirmation.kind === 'resume' ? 'Resume' : 'Start'} ${confirmation.name} publicly` : '';
     return <div className="min-h-[100dvh] bg-harmoni-shell text-harmoni-ivory">
         <Masthead busy={saving || commandPending} unsaved={passphraseEdit !== null && passphraseEdit !== activePassphrase} />
         <main className="mx-auto max-w-[90rem] space-y-3 px-3 py-3 sm:px-5 lg:px-6">
@@ -748,7 +764,7 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
                         <h1 title={activeName} className="flex min-h-7 items-center text-lg font-bold sm:min-h-11 sm:text-xl"><span className="line-clamp-2 break-words [overflow-wrap:anywhere]">{activeName}</span></h1>
                     </div>}
                 </div>
-                <button type="button" onClick={active ? requestEnd : () => void requestStart()} disabled={!reachable || commandPending || (status?.service?.state === 'ending' && !retryEnd) || (!active && Boolean(startProblem))}
+                <button type="button" onClick={active ? requestEnd : () => void requestStart('start')} disabled={!reachable || commandPending || (status?.service?.state === 'ending' && !retryEnd) || (!active && Boolean(startProblem))}
                     aria-describedby={!active && startProblem ? 'start-problem' : undefined} className={active ? `${ACTION} text-harmoni-fault` : PRIMARY}>
                     {retryEnd && !commandPending ? 'Retry finalizing' : commandPending || status?.service?.state === 'ending' ? 'Confirming…' : active ? 'End session' : 'Start session'}
                 </button>
@@ -780,6 +796,10 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
                     </p>}
                     {!active && startProblem && <p id="start-problem" className="text-harmoni-caution">{startProblem}</p>}
                     {!active && status?.service?.state === 'ended' && <p className="text-harmoni-muted">{status.service.name} ended. {suggestKU2 && sessionSelection === 'KU2' ? 'Waiting for KU2.' : 'Hosting continues. Finish or stop hosting from the booth Control Panel.'}</p>}
+                    {resumable && <button type="button" className={ACTION} onClick={() => void requestStart('resume')}
+                        disabled={commandPending || Boolean(sourceProblem)} aria-describedby={sourceProblem ? 'start-problem' : undefined}>
+                        Resume {resumable.name}
+                    </button>}
                 </div>
                 {active && <div className="col-span-full flex w-full flex-wrap items-center gap-2 border-t border-harmoni-divider pt-1 text-xs">
                     <div className="min-w-0 flex-1">
@@ -935,11 +955,11 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
                     }} />}
                 {desk === 'verifiers' && <VerifierAccess verifierOrigin={VERIFIER_URL} request={requestAdmin} />}
             </div>}
-            {confirmation?.kind === 'start' && <Confirmation title={`Start ${confirmation.name} publicly with ${confirmation.source}?`}
-                confirmLabel={`Start ${confirmation.name} publicly`} cancelLabel={confirmation.rehearsal ? 'Keep rehearsing' : 'Cancel'}
+            {(confirmation?.kind === 'start' || confirmation?.kind === 'resume') && <Confirmation title={`${publicAction} with ${confirmation.source}?`}
+                confirmLabel={publicAction} cancelLabel={confirmation.rehearsal ? 'Keep rehearsing' : 'Cancel'}
                 onCancel={() => setConfirmation(null)} onConfirm={() => {
                     setConfirmation(null);
-                    void requestStart(confirmation);
+                    void requestStart(confirmation.kind, confirmation);
                 }}>
                 {confirmation.rehearsal && 'The private rehearsal will end. '}
                 {String(confirmation.input).startsWith('file:') ? 'This test recording will be the source for public captions.' : 'The production input will supply public captions.'}

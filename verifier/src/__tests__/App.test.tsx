@@ -249,6 +249,42 @@ describe('Following a live service', () => {
 });
 
 describe('Closed services', () => {
+    it('unlocks the existing draft when the same service resumes without automatically publishing it', async () => {
+        vi.useFakeTimers();
+        try {
+            const transition = (cursor: number, state: string) => ({
+                type: 'service.changed', service_id: service.service_id, cursor, service: { ...service, state },
+            });
+            const fetcher = mockServer(path => {
+                if (path === `${rootPath}/events?after=1`) return json({ events: [transition(2, 'ended')] });
+                if (path === `${rootPath}/events?after=2`) return json({ events: [
+                    transition(3, 'live'),
+                    { type: 'passage.added', service_id: service.service_id, cursor: 4, passage: {
+                        ...passage, passage_id: 'more', order: 2, id: 'Salam.', en: 'Greetings.', gap: true, resume_seconds: 23,
+                    } },
+                ] });
+            });
+            render(<App />);
+            await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+            fireEvent.click(screen.getByRole('button', { name: /Paulus menulis/ }));
+            fireEvent.click(screen.getByRole('button', { name: 'Edit passage' }));
+            const field = screen.getByRole('textbox', { name: 'English (EN)' });
+            fireEvent.change(field, { target: { value: 'Keep my wording.' } });
+            await act(async () => { await vi.advanceTimersByTimeAsync(1300); });
+            expect(screen.getByText(/This transcript is read-only/)).toBeVisible();
+            expect(field).toHaveAttribute('readonly');
+            await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+            expect(screen.queryByText(/This transcript is read-only/)).toBeNull();
+            expect(field).not.toHaveAttribute('readonly');
+            expect(field).toHaveValue('Keep my wording.');
+            expect(screen.getByRole('button', { name: 'Publish correction' })).toBeEnabled();
+            expect(screen.getByText('Captions resumed')).toBeInTheDocument();
+            expect(fetcher.mock.calls.every(([, options]) => options?.method === 'GET')).toBe(true);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it.each(['ended', 'interrupted'])('shows a read-only %s transcript without contacting an archive', async state => {
         const closed = { ...service, state };
         const fetcher = mockServer(path => {
