@@ -796,7 +796,8 @@ export default function AdminApp({ lifetime }: { lifetime?: AbortSignal }) {
                     </p>}
                     {!active && startProblem && <p id="start-problem" className="text-harmoni-caution">{startProblem}</p>}
                     {!active && status?.service?.state === 'ended' && <p className="text-harmoni-muted">{status.service.name} ended. {suggestKU2 && sessionSelection === 'KU2' ? 'Waiting for KU2.' : 'Hosting continues. Finish or stop hosting from the booth Control Panel.'}</p>}
-                    {resumable && <button type="button" className={ACTION} onClick={() => void requestStart('resume')}
+                    {resumable && <button type="button" onClick={() => void requestStart('resume')}
+                        className={`min-h-6 whitespace-nowrap font-semibold text-[var(--harmoni-link)] underline underline-offset-2 enabled:hover:decoration-2 disabled:cursor-not-allowed disabled:text-harmoni-muted disabled:no-underline [@media(pointer:coarse)]:min-h-11 ${FOCUS}`}
                         disabled={commandPending || Boolean(sourceProblem)} aria-describedby={sourceProblem ? 'start-problem' : undefined}>
                         Resume {resumable.name}
                     </button>}

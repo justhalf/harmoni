@@ -179,7 +179,17 @@ def exercise(browser: Browser, scenario: str, port: int, code: str, local: httpx
         admin.reload()
         resume = button(admin, f"Resume {name}")
         expect(resume).to_be_enabled()
+        expect(resume).to_have_css("text-decoration-line", "underline")
+        expect(resume).to_have_css("border-top-width", "0px")
         capture(admin, f"resume-{name}-admin")
+        phone = open_admin(desktop=False)
+        phone_resume = button(phone, f"Resume {name}")
+        expect(phone_resume).to_be_enabled()
+        expect(phone_resume).to_be_in_viewport()
+        expect(phone_resume).to_have_css("text-decoration-line", "underline")
+        assert phone_resume.evaluate("el => el.getBoundingClientRect().height") >= 44
+        capture(phone, f"resume-{name}-admin-phone")
+        phone.context.close()
         resume.click()
         expect(admin.get_by_role("heading", name=name, exact=True)).to_be_visible()
         assert local.post("/api/local/commands", json=stale).status_code == 409
