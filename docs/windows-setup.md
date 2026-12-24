@@ -1,12 +1,12 @@
 # Windows setup
 
-Already using the booth and tunnel? Follow [Update the booth first](booth-archive.md). Leave the optional online archive off.
+Start on a clean Windows installation with a fresh Harmoni database. [Prepare the booth](booth-archive.md) before reusing the tunnel. This pilot does not support in-place upgrades or data migration from earlier test builds. Leave the online archive off.
 
 Sign in to the Windows account the AV team will use. Have the GPBB Cloudflare connector token, Soniox project key and mixer ready. The installer includes nginx and cloudflared.
 
 ## Install Harmoni
 
-1. Download the x64 installer and its SHA-256 checksum from [Windows releases](https://github.com/justhalf/harmoni/releases). Verify the checksum, then double-click **GPBB-Harmoni-Setup-…-win-x64.exe**.
+1. For rehearsal, get the x64 installer and its matching SHA-256 checksum from the candidate’s [Windows workflow](https://github.com/justhalf/harmoni/actions/workflows/windows-package.yml). Use [Windows releases](https://github.com/justhalf/harmoni/releases) for a qualified stable build. Verify the checksum, then double-click **GPBB-Harmoni-Setup-…-win-x64.exe**.
 2. Choose **Next**. Check the Windows account and keep the suggested folder or browse to a dedicated, empty local folder. Choose **Next → Install**. A maintainer can approve the Windows prompt.
 3. At **Installation complete**, leave **Open the Harmoni Control Panel when I finish** selected and choose **Finish**.
 

@@ -42,7 +42,7 @@ The screenshots use excerpts from [Pdt. Martus’s sermon on giving](audio_sampl
 
 The AV operator can rehearse privately with the mixer or a recording before starting KU1. During the service, the dashboard shows both languages side by side, the input level, recording status and listener count. The operator can also invite verifiers and share the audience passphrase.
 
-Use one Admin tab per site in each browser profile. Refreshing the active tab keeps it in control. If you close it, the next waiting tab opens automatically. Other devices can still sign in independently.
+Use one Admin tab per site in each browser profile. A prompt refresh normally keeps it in control when Web Locks and storage are available. If you close it, the next waiting tab opens automatically. Other devices can still sign in independently.
 
 ![Desktop Admin Dashboard with the sermon recording selected, bilingual captions, an audio meter and the audience passphrase masked](.github/images/admin-desktop.png)
 
@@ -70,12 +70,14 @@ Panel previews use simulated service data. Fonts and window styling vary by syst
 
 ### Install on a Windows booth PC
 
-1. Get the x64 installer and matching SHA-256 checksum from [Windows releases](https://github.com/justhalf/harmoni/releases). For pre-release testing, use the [Windows package workflow artifacts](https://github.com/justhalf/harmoni/actions/workflows/windows-package.yml).
+Use a clean Windows installation and a fresh Harmoni database. This pilot does not support upgrading or migrating data from PR #3 or earlier test builds. Leave the online archive off.
+
+1. For rehearsal, use the x64 installer and matching SHA-256 checksum from the candidate’s [Windows package workflow artifacts](https://github.com/justhalf/harmoni/actions/workflows/windows-package.yml). For a qualified stable release, use [Windows releases](https://github.com/justhalf/harmoni/releases).
 2. Sign in to the booth’s AV account, verify the checksum and run the installer. At **Installation complete**, choose **Finish** to open the Control Panel.
 3. Choose **Continue setup**. Configure the Cloudflare tunnel, Admin password, Soniox project key and region, recording folder and mixer input.
 4. Run **Test locally**, then **Start server** and **See public links → Test public links**. Rehearse with a phone on a separate network before the first service.
 
-[Windows setup](docs/windows-setup.md) · [Update an existing booth](docs/booth-archive.md) · [Maintainer runbook](docs/maintainer-runbook.md) · [Releases and updates](docs/releases-and-migration.md)
+[Windows setup](docs/windows-setup.md) · [Clean installation and archive policy](docs/booth-archive.md) · [Maintainer runbook](docs/maintainer-runbook.md) · [Releases and updates](docs/releases-and-migration.md)
 
 ## Architecture
 

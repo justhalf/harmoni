@@ -1,6 +1,6 @@
 # Admin Dashboard qualification
 
-Record the candidate revision, Windows version, browser profile and each observed outcome. These are checks to run on the current build. The [three-role qualification kit on GitHub](https://github.com/justhalf/harmoni/tree/main/tests/qualification) includes the service-day checklist. Its RC16 collector and archived results are specific to that older candidate.
+Record the candidate revision, Windows version, browser profile and each observed outcome. These are checks to run on the current build. Use the qualification kit in the candidate checkout at `tests/qualification/README.md`. Run the applicable A–H service-day checks alongside the 09A worksheet. Keep R01–R08 archive-free and T01–T12 isolated with synthetic data and intercepted requests. The RC16 collector and archived results are specific to that older candidate.
 
 The following paths exercise a service from booth setup to private review. Use separate browser contexts for the three roles so that each one has its own credentials.
 
@@ -31,7 +31,7 @@ The following paths exercise a service from booth setup to private review. Use s
 Build the production bundles in `admin`, `client` and `verifier` with `npm run build`. In the backend Python environment, install Playwright and its Chromium browser, then run from the repository root.
 
 ```sh
-python -m pip install playwright
+python -m pip install playwright==1.56.0
 python -m playwright install chromium
 python tests/browser/service_desk.py
 python tests/browser/admin_tabs.py

@@ -13,6 +13,6 @@ Harmoni transcribes the Indonesian sermon and provides an English translation du
 
 [Audience and verifier guide](audience-and-verifier.md) · [Maintainer runbook](maintainer-runbook.md) · [Releases and updates](releases-and-migration.md) · [Windows releases](https://github.com/justhalf/harmoni/releases)
 
-[Live service protocol](live-service-protocol.md) · [Control Panel integration](control-panel-integration.md) · [Update the booth](booth-archive.md)
+[Live service protocol](live-service-protocol.md) · [Control Panel integration](control-panel-integration.md) · [Clean installation and archive policy](booth-archive.md)
 
 Use the release version shown in **Help → About Harmoni** to match the documentation to the installed booth. Keep the online archive off for this rollout. Live access depends on the booth computer.

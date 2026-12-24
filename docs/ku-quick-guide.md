@@ -37,7 +37,7 @@ Keep the PC on while Harmoni checks the recordings. Wait for **Safe to shut down
 
 ## If Admin is already open
 
-If you see [**Admin Dashboard is already open**](images/admin-waiting-tab.png), this tab is waiting. Close it with × or Ctrl+W on Windows. Look for the original Admin tab in your other browser windows. Refreshing the active tab keeps its place. If it closes, the next waiting tab opens automatically. Sign in again if prompted.
+If you see [**Admin Dashboard is already open**](images/admin-waiting-tab.png), this tab is waiting. Close it with × or Ctrl+W on Windows. Look for the original Admin tab in your other browser windows. A prompt refresh normally keeps its place. If another tab takes over, continue there. If it closes, the next waiting tab opens automatically. Sign in again if prompted.
 
 Closing the panel or the active Admin tab leaves a live service running. Closing or refreshing the active tab during **Private rehearsal** ends that rehearsal.
 

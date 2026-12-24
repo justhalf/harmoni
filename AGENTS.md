@@ -15,24 +15,24 @@ conda activate d:\Documents\code\GPBB\code\harmoni\.conda
 ## 1. Build, Lint, and Test Commands
 
 ### Backend (Server - FastAPI / Python)
-The backend uses standard Python with `pytest` and `pytest-asyncio`.
-*   **Install dependencies**: `pip install -r requirements.txt` (Run inside an activated venv)
-*   **Run Development Server**: `fastapi dev main.py` or `uvicorn main.py --reload`
-*   **Run All Tests**: `pytest`
-*   **Run a Single Test File**: `pytest tests/test_main.py`
-*   **Run a Specific Test Case**: `pytest tests/test_main.py::test_function_name`
-*   **Run tests with stdout/logs**: `pytest -s -v tests/test_main.py`
+Use the [Windows developer setup](README.md#developer-setup) for the Python 3.13 environment, FFmpeg and dependency installation. Run these commands from `server/` in that environment.
 
-### Frontends (Admin & Client - React / Vite / TypeScript)
-Both frontends share the same Vite/React/TypeScript stack and use `vitest` for testing.
-*   **Install dependencies**: `npm install` (Run within the `admin/` or `client/` directories)
-*   **Run Development Server**: `npm run dev`
-*   **Build for Production**: `npm run build`
-*   **Linting (ESLint)**: `npm run lint`
-*   **Run All Tests (Watch mode)**: `npm run test`
-*   **Run All Tests (Single run)**: `npx vitest run`
-*   **Run a Single Test File**: `npm run test -- path/to/test.test.tsx` (Watch mode) or `npx vitest run path/to/test.test.tsx` (Single run)
-*   **Run a Specific Test Case**: `npx vitest run -t "test name matching"`
+* **Development server**: `uvicorn main:app --reload`. Use private development credentials and follow the [standalone invitation setup](docs/maintainer-runbook.md#verifier-invitations).
+* **All backend tests**: `python -m pytest -q tests`
+* **One test file**: `python -m pytest tests/test_main.py`
+* **One test case**: `python -m pytest tests/test_main.py::TestAdminLogin::test_valid_password_returns_session_tokens`
+* **Include stdout and verbose results**: `python -m pytest -s -v tests/test_main.py`
+
+### Frontends (Admin, Viewer and Verifier - React / Vite / TypeScript)
+Use Node.js 24 and npm in `admin/`, `client/` or `verifier/`. Run the checks for all three apps before the [browser journeys](README.md#exercise-all-three-roles-locally).
+
+* **Install dependencies**: `npm ci`
+* **Development server**: `npm run dev`
+* **Production build**: `npm run build`
+* **Lint**: `npm run lint`
+* **All tests once**: `npm test`
+* **Watch mode**: `npx vitest --watch`
+* **One file or case**: `npm test -- path/to/test.test.tsx` or `npm test -- -t "test name matching"`
 
 ---
 
@@ -59,7 +59,7 @@ Both frontends share the same Vite/React/TypeScript stack and use `vitest` for t
 ### Backend Directives
 *   **Asynchronous C-Level Calls (CRITICAL)**: When wrapping blocking C-level calls (like PyAudio's `stream.read()`) in `asyncio.to_thread()`, **NEVER use `task.cancel()`**. Cancellation mid-execution causes fatal segmentation faults. Always use a cooperative shutdown loop via a boolean flag (e.g., `session.stop_audio_ingest = True`).
 *   **Audio Pipelines**: Pass raw multi-channel PCM to Soniox natively. Avoid using the `audioop` module to downmix audio locally, as it has been removed in Python 3.13.
-*   **State Management**: Mutable session state is stored in the `ActiveSession` singleton. It is strictly in-memory and not persisted across restarts. 
+*   **State Management**: Keep transient capture and provider state in `ActiveSession`. Preserve service transitions, passages, revisions, attendance, access and receipts in the [local SQLite store](architecture_summary.md).
 *   **Exception Handling**: Use FastAPI's `HTTPException` to return specific API errors. For background task resilience (like Soniox connectivity), use infinite `while True` retry loops with `asyncio.sleep()` backoffs instead of letting the task crash.
 
 ### Frontend Directives
@@ -68,5 +68,5 @@ Both frontends share the same Vite/React/TypeScript stack and use `vitest` for t
     *   Prefer `dvh` (Dynamic Viewport Height, e.g., `h-[100dvh]`) over `vh` for full-screen master layouts to dynamically account for the mobile URL bar collapsing.
     *   **Never** use `overflow-x: hidden` on global `html` or `body` tags, as it fundamentally breaks mobile Safari's scroll intent behaviors. Apply `overflow-hidden` locally to the specific clipping container instead.
 *   **Authentication Flow**: Do not use optimistic UI authentication. The frontend must issue a POST request (e.g., `/api/admin/login`) and successfully `await` a 200 OK response containing a session token before updating the `isAuthenticated` React state.
-*   **Graceful Degradation**: Always check for modern browser API availability before calling them. Features like `crypto.randomUUID()` and `navigator.wakeLock` fail in non-HTTPS local development. Fall back to secure alternatives (e.g., `Math.random()` polyfills).
-*   **WebSocket Close Codes**: Handle explicit WebSocket close codes intelligently. Code `1008` (Policy Violation) means the token was revoked; clear the token and return the user to the login prompt rather than auto-reconnecting.
+*   **Graceful Degradation**: Always check for modern browser API availability before calling them. Features like `crypto.randomUUID()` and `navigator.wakeLock` fail in non-HTTPS local development. Keep fallback display IDs separate from access credentials. Follow the [maintainer guidance](docs/maintainer-runbook.md#verifier-invitations) for private invitation keys.
+*   **WebSocket Close Codes**: Handle explicit WebSocket close codes intelligently. For code `1008` (policy violation), stop automatic retries with the rejected credentials. Follow the [live protocol](docs/live-service-protocol.md#snapshot-and-replay) to refresh or return to authorization. Treat temporary transport loss separately.

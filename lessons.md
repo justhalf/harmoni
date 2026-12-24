@@ -1,6 +1,6 @@
 # GPBB Harmoni — Lessons Learned: Bugs & Resolutions
 
-This document catalogs all significant bugs, edge cases, and their resolutions encountered throughout the development of the GPBB Harmoni Live Translation system. Organized by component area for quick reference when debugging similar issues in the future.
+This document catalogs all significant bugs, edge cases, and their resolutions encountered throughout the development of the GPBB Harmoni Live Translation system. Earlier file names, UI labels and examples describe the build where each issue arose. Use the [architecture summary](architecture_summary.md) and [live protocol](docs/live-service-protocol.md) for current behavior.
 
 ---
 
@@ -26,9 +26,9 @@ This document catalogs all significant bugs, edge cases, and their resolutions e
 
 ### 4. Stereo Microphones Crash Soniox
 **Symptom**: Soniox returned errors or garbled text when certain USB microphones were selected.
-**Root Cause**: Some audio devices report `maxInputChannels > 1` (stereo). Soniox expects mono PCM. The raw stereo interleaved data was being sent directly, doubling the effective sample rate from Soniox's perspective.
-**Resolution**: Added `audioop.tomono(data, 2, 1, 1)` downmixing in `audio_ingest.py` when `session.audio_device_channels > 1`. The channel count is stored in `ActiveSession` and updated whenever the audio device is changed.
-**Files**: `audio_ingest.py`, `models.py` (`audio_device_channels`), `main.py` (`update_audio_device`).
+**Root cause**: Interleaved stereo samples were interpreted using the wrong channel count. The old workaround mixed the input down with `audioop`, which was removed in Python 3.13.
+**Current approach**: Preserve the raw multichannel PCM and supply the matching sample rate and channel count to Soniox. Check both channels and timing with a pause and an unbalanced stereo source as described in [qualification](docs/service-desk-qualification.md).
+**Files**: `server/audio_ingest.py`, `server/soniox_client.py`.
 
 ---
 
@@ -53,6 +53,7 @@ This document catalogs all significant bugs, edge cases, and their resolutions e
 **Files**: `App.tsx`.
 
 ### 8. WebSocket Reconnect Loop on Token Revocation
+**Current Viewer**: The passphrase establishes a reader cookie. Subscribe with a service ID and cursor. On policy close 1008, refresh or return to authorization. Use replay after temporary disconnections.
 **Symptom**: When the admin changed the session token, clients were kicked but immediately entered an infinite reconnect loop, continuously hitting the server with invalid tokens.
 **Root Cause**: The `ws.onclose` handler always triggered a `setTimeout` reconnect, regardless of the close code.
 **Resolution**: Added a check for `event.code === 1008` (Policy Violation). On 1008, the client clears its `sessionToken` state (returning to the token prompt) and does NOT attempt to reconnect. Auto-reconnect only triggers for unexpected disconnections.
@@ -85,7 +86,7 @@ This document catalogs all significant bugs, edge cases, and their resolutions e
 **Symptom**: The admin dashboard allowed access with *any* password entered.
 **Root Cause**: In `AdminApp.tsx`, the `handleLogin` function simply checked if the password field was not empty (`adminPassword.trim() !== ""`) and immediately set `isAuthenticated(true)`. It completely bypassed checking the password against the backend server. The UI became accessible while backend API calls silently failed with 401s in the background.
 **Reflection / Lesson**: When auditing an authentication system, **never start at the backend API layer**. Always start at the exact point of user interaction (the frontend login button) and trace the lifecycle of the authentication state. I initially fell into "tunnel vision" by hyper-focusing on FastAPI dependencies, timing attacks, and backend vulnerabilities, completely missing the fact that the React SPA had a hardcoded bypass allowing anyone into the UI.
-**Resolution**: Refactored `handleLogin` to make an actual API call (e.g., to `/api/admin/token`) and `await` a 200 OK response before setting `isAuthenticated(true)`. If the server returns 401, the UI remains locked and displays an "Invalid Password" error.
+**Resolution**: Refactored `handleLogin` to send the password to `POST /api/admin/login` and `await` a 200 OK response before setting `isAuthenticated(true)`. If the server returns 401, the UI remains locked and displays an "Invalid Password" error.
 **Files**: `admin/src/AdminApp.tsx`.
 
 ### 12. Admin App Horizontally Scrollable on Mobile
@@ -96,7 +97,7 @@ This document catalogs all significant bugs, edge cases, and their resolutions e
 **Key Lesson**: Never use `overflow-x: hidden` on `html` or `body` for mobile web apps — it breaks native mobile browser chrome behaviors. Fix the _elements_ causing overflow instead.
 **Files**: `LiveTranscription.tsx`, `AdminApp.tsx`, `index.css`.
 
-### 12. Status Tooltip Clipped at Top of Viewport
+### 12b. Status Tooltip Clipped at Top of Viewport
 **Symptom**: On the admin dashboard, the status tooltip (appearing above the status text) was cut off by the top edge of the container.
 **Root Cause**: The tooltip used `bottom-full mb-2` positioning, but the status bar was near the top of the container with `overflow: hidden` or `rounded-2xl` clipping.
 **Resolution**: Changed tooltip direction to appear **below** the status text (`top-full mt-3`). Triangle arrow moved from bottom to top of tooltip box (using `border-t border-l` instead of `border-b border-r`). Added `z-50` to ensure proper layering.

@@ -24,7 +24,7 @@ The live provider receives a keepalive when no audio frames arrive for five seco
 
 ## Admin tabs and windows
 
-- If you see **Admin Dashboard is already open**, look for the first Admin tab in your other windows and close the waiting tab. If needed, open **Can’t find the other tab?** and choose **Check again** to check for changes while keeping your place. Switching windows or refreshing the active tab leaves it in control.
+- If you see **Admin Dashboard is already open**, look for the first Admin tab in your other windows and close the waiting tab. If needed, open **Can’t find the other tab?** and choose **Check again** to check for changes while keeping your place. Switching windows preserves the active tab. A refresh can lose priority if storage is unavailable or the reload exceeds the [return window](control-panel-integration.md).
 - If the original tab stops responding, close it in the browser. The next waiting tab opens automatically after a short pause. Confirm the service name and sign in if prompted. A live session continues. Closing or refreshing a private rehearsal ends it.
 - If you see **Tab checks are limited**, keep just one Admin tab open. Ask a maintainer to check the booth browser settings before the next service.
 - If Admin did not open, choose **Go to Admin Dashboard**. If the public test passes, check the default browser and try the address in **See public links**. If the app fails to load, restore connectivity and choose **Reload Admin**. For a public outage, use the local Admin link on the booth.

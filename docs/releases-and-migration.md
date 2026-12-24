@@ -7,7 +7,7 @@
 3. Rehearse cancellation before KU1, KU1-only, KU1/KU2, a custom service and a stale skip. Verify recordings and local Admin recovery. Open Viewer and Verifier on external phones. Have a second maintainer restore the stopped test booth without starting a second connector.
 4. Record the revision, Windows and browser versions, audio source and channels, Soniox region, nginx and tunnel profile, observed outcomes and outstanding defects in the private booth record.
 
-For this host update, [qualify with the archive off](booth-archive.md). Sign in with a test invitation. Check for duplicate names and the intended access scope in **Verifiers Dashboard**. Replace a pending invitation to give it a fresh 200-hour acceptance window. Check each device’s access and reapply any revocations after a restore.
+For this pilot, use a fresh database on a clean Windows installation. Keep earlier test data separate. The repair, rollback and update procedures below apply to compatible releases on the new installation. They do not migrate a pre-release booth. Before release, [qualify with the archive off](booth-archive.md). Sign in with a test invitation. Check for duplicate names and the intended access scope in **Verifiers Dashboard**. Replace a pending invitation to give it a fresh 200-hour acceptance window. Check each device’s access and reapply any revocations after a restore.
 
 ## Repair and recovery
 

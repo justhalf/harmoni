@@ -6,10 +6,10 @@ Keep the current booth inventory and recovery credentials in the private GPBB pr
 
 Setup uses the live Windows session to grant booth permissions. Harmoni saves no operator account ID in its installation or removal inventory. Windows retains its own access rules. The removal wizard uses the current desktop for file access and shortcuts, even when a different administrator approves the machine changes. Recovery checks a preservation receipt in the booth data folder against a protected digest for this installation.
 
-| Surface | Public hostname | Local example | WebSocket |
+| Surface | Public hostname | Local example | Live transport |
 | --- | --- | --- | --- |
-| Viewer | harmoni-gpbb.justhalf.page | http://127.0.0.1:18291 | /ws/listen |
-| Admin | harmoni-admin-gpbb.justhalf.page | http://127.0.0.1:18292 | /ws/admin/audio, /ws/admin/captions and /ws/admin/rehearsal |
+| Viewer | harmoni-gpbb.justhalf.page | http://127.0.0.1:18291 | WebSocket /ws/listen |
+| Admin | harmoni-admin-gpbb.justhalf.page | http://127.0.0.1:18292 | WebSockets /ws/admin/audio, /ws/admin/captions and /ws/admin/rehearsal |
 | Verifier | harmoni-verifier-gpbb.justhalf.page | http://127.0.0.1:18293 | Service-scoped HTTP events |
 
 - Check the private Uvicorn runtime, each local nginx route, then each public connector hostname, in that order. Use the build and run identity from **Show component status**. Check actual WebSocket caption delivery separately on an authenticated browser.
