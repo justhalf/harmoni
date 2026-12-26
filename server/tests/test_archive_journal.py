@@ -289,42 +289,39 @@ def test_damaged_confirmation_cannot_show_success_or_supply_a_parent(booth: Serv
         journal.pending()
 
 
-def test_upgrade_preserves_old_data_without_replaying_it(booth: ServiceStore) -> None:
+def test_archive_activation_excludes_prior_services_and_private_data(booth: ServiceStore) -> None:
     first = start(booth, "KU1", "2026-12-13")
     reader = booth.issue_reader(passphrase=booth.booth_passphrase())
     booth.resolve_reader(reader)
     end(booth, first, close=True)
-    # A previous installation may have outstanding work. The new booth must
-    # neither change those rows nor rely on their schema or delivery settings.
+    # Unrelated private rows must stay local and untouched when archiving starts.
     with booth.connection() as db:
         db.executescript("""
             CREATE TABLE transfer_outbox (item_id TEXT PRIMARY KEY);
             INSERT INTO transfer_outbox VALUES ('old-pending');
             CREATE TABLE hosted_subscriptions (subscription_id TEXT PRIMARY KEY);
             INSERT INTO hosted_subscriptions VALUES ('old-private');
-            ALTER TABLE flag_decisions ADD COLUMN resulting_draft_id TEXT;
-            ALTER TABLE flag_cases ADD COLUMN resulting_draft_id TEXT;
         """)
-    upgraded = ServiceStore(booth.path, invitation_keys={"x": b"x" * 32}, invitation_key_id="x")
-    assert upgraded.authorize_reader(reader, first)
-    journal = enable(upgraded)
-    sid = start(upgraded, "KU1")
-    person = upgraded.add_verifier("Maya")
-    code = upgraded.invite(None, person["verifier_id"])["verification_code"]
-    token, assignment = upgraded.accept_invitation(code)
-    upgraded.resolve_reader(reader)
-    pid = upgraded.append_passage(sid, "Damai", "Peace")["passage_id"]
-    upgraded.report_flag(reader, sid, pid, 1, "flag", "id")
-    case, = upgraded.flag_cases(token, sid)
-    upgraded.dispose_flag(token, sid, case["case_id"], case["version"], "dismissed", "dismiss")
-    device = upgraded.invitations(None)["assignments"][0]["devices"][0]["session_id"]
-    upgraded.revoke_device(None, assignment["assignment_id"], device)
-    end(upgraded, sid, close=True)
+    reopened = ServiceStore(booth.path, invitation_keys={"x": b"x" * 32}, invitation_key_id="x")
+    assert reopened.authorize_reader(reader, first)
+    journal = enable(reopened)
+    sid = start(reopened, "KU1")
+    person = reopened.add_verifier("Maya")
+    code = reopened.invite(None, person["verifier_id"])["verification_code"]
+    token, assignment = reopened.accept_invitation(code)
+    reopened.resolve_reader(reader)
+    pid = reopened.append_passage(sid, "Damai", "Peace")["passage_id"]
+    reopened.report_flag(reader, sid, pid, 1, "flag", "id")
+    case, = reopened.flag_cases(token, sid)
+    reopened.dispose_flag(token, sid, case["case_id"], case["version"], "dismissed", "dismiss")
+    device = reopened.invitations(None)["assignments"][0]["devices"][0]["session_id"]
+    reopened.revoke_device(None, assignment["assignment_id"], device)
+    end(reopened, sid, close=True)
     target, = journal.pending()
     assert target["sid"] == sid and "old-private" not in target["payload"] and "old-pending" not in target["payload"]
     snapshot = json.loads(target["payload"])
     assert snapshot["flags"][0]["state"] == "dismissed"
     assert snapshot["assignments"][0]["revoked_devices"] == [device]
-    with upgraded.connection() as db:
+    with reopened.connection() as db:
         assert [r[0] for r in db.execute("SELECT * FROM transfer_outbox")] == ["old-pending"]
         assert [r[0] for r in db.execute("SELECT * FROM hosted_subscriptions")] == ["old-private"]

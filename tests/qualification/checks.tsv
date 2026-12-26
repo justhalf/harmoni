@@ -175,7 +175,7 @@ server	tests.test_archive_journal / test_late_revocation_invalidates_handoff[Fal
 server	tests.test_archive_journal / test_late_revocation_invalidates_handoff[True]	C12 H04
 server	tests.test_archive_journal / test_settings_recheck_and_retry_after_survive_restart	A04 H04
 server	tests.test_archive_journal / test_damaged_confirmation_cannot_show_success_or_supply_a_parent	H04
-server	tests.test_archive_journal / test_upgrade_preserves_old_data_without_replaying_it	A06 H04
+server	tests.test_archive_journal / test_archive_activation_excludes_prior_services_and_private_data	A06 H04
 server	tests.test_archive_journal / test_single_character_code_works_for_archived_and_live_services	C03 C06 H04
 server	tests.test_archive_sync / test_stopped_partial_and_persistent_confirmation	H04
 server	tests.test_archive_sync / test_lost_day_reply_reconciles_without_writes	H04
