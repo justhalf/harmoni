@@ -34,7 +34,7 @@ def test_region_uses_paired_soniox_endpoints(
         monkeypatch.setenv("SONIOX_REGION", region)
     client = Mock()
     monkeypatch.setattr(soniox_client, "AsyncSonioxClient", client)
-    monkeypatch.setattr(soniox_client, "SONIOX_API_KEY", TEST_API_KEY)
+    monkeypatch.setenv("SONIOX_API_KEY", TEST_API_KEY)
     soniox_client._make_soniox_client()
     client.assert_called_once_with(
         api_key=TEST_API_KEY,
@@ -76,7 +76,7 @@ async def run_translation_with_fixture(
             return AsyncSonioxClient(**options, trust_env=False)
 
         monkeypatch.setattr(soniox_client, "AsyncSonioxClient", connect_to_fixture)
-        monkeypatch.setattr(soniox_client, "SONIOX_API_KEY", TEST_API_KEY)
+        monkeypatch.setenv("SONIOX_API_KEY", TEST_API_KEY)
         task = asyncio.create_task(
             soniox_client.soniox_translation_task(audio_queue, manager, session, finish_requested)
         )

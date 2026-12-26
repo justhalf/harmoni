@@ -106,6 +106,34 @@ foreach ($case in 'success', 'shortcut', 'admin', 'folder', 'ports') {
     }
 }
 
+# Exercise the operator's setup loop without starting an elevated worker.
+& {
+    $steps = $operator.Clauses[0].Item2.Statements
+    $loop = $steps | Where-Object { $_.Extent.Text.Contains('Invoke-AuthorizedSetup $arguments') }
+    if (-not $loop) { throw 'Could not isolate the setup authorization loop.' }
+    $authorize = [scriptblock]::Create($loop.Extent.Text)
+    $events = [Collections.Generic.List[string]]::new()
+    function Open-HarmoniUpgrade($InstallRoot, [switch]$PanelOnly) {
+        if ($PanelOnly) { throw 'Full setup must retire the controller.' }
+        $events.Add('secure')
+        if ($busy) { throw 'Busy controller.' }
+        return @{ controller = 'fixture' }
+    }
+    function Invoke-AuthorizedSetup { $events.Add('authorize') }
+    function Close-HarmoniUpgrade($Upgrade) { $events.Add('release') }
+    $WizardPipe = 'fixture'
+    $PanelOnly = $false
+    foreach ($InstallAction in 'Install', 'Repair', 'Uninstall', 'Update') {
+        foreach ($busy in $true, $false) {
+            $events.Clear()
+            try { & $authorize }
+            catch { if (-not $busy -or $_.Exception.Message -ne 'Busy controller.') { throw } }
+            $expected = if ($busy) { 'secure' } else { 'secure,authorize,release' }
+            if (($events -join ',') -cne $expected) { throw "Unsafe controller handoff for $InstallAction." }
+        }
+    }
+}
+
 # Run the operator's real post-authorization steps with both shell folders
 # redirected to an empty fixture. Never create links on the test user's desktop.
 & {
@@ -159,6 +187,7 @@ $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $sources = @(
     (Join-Path $repo 'deploy/windows/launcher/DisplayForm.cs')
     (Join-Path $repo 'deploy/windows/package/SetupLauncher.cs')
+    (Join-Path $repo 'deploy/windows/package/RemovalLauncher.cs')
 )
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -190,9 +219,8 @@ try {
     $completion = @{
         Install = @('Installation complete', 'Continue booth setup in the Control Panel.')
         Repair = @('Repair complete', 'Open the Control Panel to check your booth.')
-        Uninstall = @('GPBB Harmoni was removed', 'Your recordings and preferences were kept.')
     }
-    foreach ($action in 'Install','Repair','Uninstall') {
+    foreach ($action in 'Install','Repair') {
         $flow = [Activator]::CreateInstance($wizardType, @($action,$repo,$icon,$mark))
         try {
             $choice = $wizardType.GetField('openPanel',$flags).GetValue($flow)
@@ -200,7 +228,7 @@ try {
             $visibility = [ComponentModel.TypeDescriptor]::GetProperties($choice)['Visible']
             foreach ($page in [Enum]::GetValues($pageType)) {
                 $showPage.Invoke($flow, @($page))
-                $expected = $page -eq 'Complete' -and $action -ne 'Uninstall'
+                $expected = $page -eq 'Complete'
                 if ($page -eq 'Complete' -and (
                     $wizardType.GetField('heading',$flags).GetValue($flow).Text -cne $completion[$action][0] -or
                     $wizardType.GetField('body',$flags).GetValue($flow).Text -cne $completion[$action][1])) {

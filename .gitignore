@@ -58,3 +58,7 @@ server/sessions/
 # Local recordings, service data and diagnostic state
 server/audio_recordings/
 server/harmoni_data/
+
+# Private booth archive key import and operator profile
+harmoni.secrets.json
+archive-profile.json

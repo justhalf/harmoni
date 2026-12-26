@@ -1,6 +1,6 @@
 # Admin Dashboard qualification
 
-Record the candidate revision, Windows version, browser profile and each observed outcome. These are checks to run on the current build. The [three-role qualification kit on GitHub](https://github.com/justhalf/harmoni/tree/main/tests/qualification) includes the service-day checklist. Its RC16 collector and archived results are specific to that older candidate.
+Record the candidate revision, Windows version, browser profile and each observed outcome. These are checks to run on the current build. Use the qualification kit in the candidate checkout at `tests/qualification/README.md`. Run the applicable A–H service-day checks alongside the 09A worksheet. Keep R01–R08 archive-free and T01–T12 isolated with synthetic data and intercepted requests. The RC16 collector and archived results are specific to that older candidate.
 
 The following paths exercise a service from booth setup to private review. Use separate browser contexts for the three roles so that each one has its own credentials.
 
@@ -24,14 +24,15 @@ The following paths exercise a service from booth setup to private review. Use s
 | Pause all audio frames, resume speech, then end a session | The SDK sends an idle keepalive, accepts new PCM and drains the final captions. | Local Soniox WebSocket fixture |
 | Stall the provider, then resume it after a backlog | Stale queued audio is discarded from the caption feed, the affected passage records a gap, and healthy local capture continues. | Provider backlog and reconnect tests |
 | Run a long stream, reconnect the operator's audio monitor, or attach a stalled browser | Audio queues remain bounded. The monitor resumes at the live edge. A slow peer cannot hold other listeners indefinitely. | Provider backlog, connection manager and Admin monitor |
-| End KU1, start KU2, revoke an invitation, or request an archived clip as a reader | Service boundaries, attendance, verifier permissions and private clip access still apply. | Service store, runtime and hosted archive |
+| End KU1, start KU2, revoke an invitation, or request a private clip as a reader | Service boundaries, attendance, verifier permissions and private clip access still apply. | Service store, runtime and passage clips |
+| End each KU early with a reader and verifier present, refresh Admin and resume | Same service, earlier edits and attendance. New words follow a gap marker, drafts stay private, and both audio segments and subtitle timing check out. A stale shutdown cannot stop the resumed service. | Service day, store, recordings and browser tests |
 
 ## Run the browser path
 
 Build the production bundles in `admin`, `client` and `verifier` with `npm run build`. In the backend Python environment, install Playwright and its Chromium browser, then run from the repository root.
 
 ```sh
-python -m pip install playwright
+python -m pip install playwright==1.56.0
 python -m playwright install chromium
 python tests/browser/service_desk.py
 python tests/browser/admin_tabs.py

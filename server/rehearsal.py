@@ -7,22 +7,16 @@ import logging
 import time
 from collections.abc import AsyncIterable, AsyncIterator
 from typing import Literal
-from uuid import uuid4
 
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
 from audio_samples import AudioSample, audio_peaks, open_audio_sample, play_audio_sample_once
 from models import ActiveSession, CaptionState, CaptionStatus
-from soniox_client import translate_rehearsal_audio, translate_rehearsal_sample
+from soniox_client import translate_rehearsal_audio
 
 logger = logging.getLogger("harmoni")
 METER_INTERVAL = 0.15
-
-
-class RehearsalRequest(BaseModel):
-    token: str
-    filename: str
 
 
 class MixerSource(BaseModel):
@@ -161,19 +155,12 @@ async def run_rehearsal_meter(websocket: WebSocket, filename: str | None, sessio
         await asyncio.gather(checks, controls, return_exceptions=True)
 
 
-async def run_private_rehearsal(
-    websocket: WebSocket, filename: str | None, *,
-    live_connecting: bool, session: ActiveSession | None = None,
-    versioned: bool = False, live_active: bool = False,
-) -> None:
+async def run_private_rehearsal(websocket: WebSocket, filename: str | None, session: ActiveSession) -> None:
     global _running
 
     started_at = time.time()
-    rehearsal_id = uuid4().hex
     meter_at = 0.0
-
-    async def send(message: dict) -> None:
-        await websocket.send_json({**message, "rehearsal_id": rehearsal_id} if versioned else message)
+    send = websocket.send_json
 
     async def report_status(state: CaptionState) -> None:
         status = CaptionStatus(
@@ -197,7 +184,7 @@ async def run_private_rehearsal(
             yield chunk
 
     async def play_mixer(finish_requested: asyncio.Event) -> None:
-        if not session or session.audio_device_index == -1 or isinstance(session.audio_device_index, str):
+        if session.audio_device_index == -1 or isinstance(session.audio_device_index, str):
             raise RehearsalError("Select an available booth mixer before rehearsing.")
         queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=12)
         session.rehearsal_queue = queue
@@ -226,8 +213,11 @@ async def run_private_rehearsal(
             return
         sample = await _open_sample(filename)
         try:
-            chunks = metered(play_audio_sample_once(sample), sample.stream.getnchannels()) if versioned else None
-            await translate_rehearsal_sample(sample, send, report_connected, finish_requested, chunks)
+            channels = sample.stream.getnchannels()
+            await translate_rehearsal_audio(
+                metered(play_audio_sample_once(sample), channels), sample.stream.getframerate(), channels,
+                send, report_connected, finish_requested,
+            )
         finally:
             sample.close()
 
@@ -235,10 +225,10 @@ async def run_private_rehearsal(
         await send({"type": "error", "detail": detail})
         await websocket.close()
 
-    if live_connecting:
+    if session.soniox_activated and not session.soniox_connected:
         await close_with_error("Wait for the live service to connect before starting a rehearsal.")
         return
-    if live_active:
+    if session.soniox_activated:
         await close_with_error("End the live service before starting a private rehearsal.")
         return
     if _running is not None:

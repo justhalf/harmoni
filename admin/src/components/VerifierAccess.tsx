@@ -370,8 +370,8 @@ export default function VerifierAccess({ verifierOrigin, request }: VerifierAcce
     const endAccess = (person: Verifier, url: string, label: string, description: string) => {
         setConfirm({
             label, description, run: async () => {
-                const result = await adminResult<{ transfer_pending?: boolean } | undefined>(request, url, { method: 'DELETE' });
-                setNotice(result?.transfer_pending ? 'Revoked at the booth. Archive confirmation is pending.' : `Access updated for ${person.name}.`);
+                await adminResult<void>(request, url, { method: 'DELETE' });
+                setNotice(`Access updated for ${person.name}.`);
                 await loadAccess();
                 await openUsage(person.verifier_id);
             },
@@ -383,7 +383,6 @@ export default function VerifierAccess({ verifierOrigin, request }: VerifierAcce
         const old = legacy?.data;
         const oldGrant = old?.assignments.find(a => a.verifier_id === person.verifier_id && !a.revoked_at);
         const oldInvite = old?.invitations.find(i => i.verifier_id === person.verifier_id && i.state === 'pending');
-        const canRevoke = !blocked && !old?.authority_unavailable;
         return <section id="verifier-roster-inspection" tabIndex={-1} aria-label={`Manage ${person.name}`} className={`grid gap-3 text-sm ${FOCUS}`}>
             <div className="flex flex-wrap justify-between gap-2">
                 <h3 className="self-center break-words text-base font-bold">Manage {person.name}</h3>
@@ -426,14 +425,13 @@ export default function VerifierAccess({ verifierOrigin, request }: VerifierAcce
                                 setLegacy({ serviceId: entry.service_id, data: record });
                             })}>Review earlier access</button>
                             : <>
-                                {old?.authority_unavailable && <span role="status">Archive unavailable. Try again later.</span>}
-                                {oldGrant && <button type="button" className={ACTION} disabled={!canRevoke} onClick={() =>
+                                {oldGrant && <button type="button" className={ACTION} disabled={blocked} onClick={() =>
                                     endAccess(person, root + '/assignments/' + oldGrant.assignment_id, 'End earlier access',
                                         `End the original assignment for ${entry.name} on ${entry.service_day}.`)}>End earlier access</button>}
-                                {oldInvite && <button type="button" className={ACTION} disabled={!canRevoke} onClick={() =>
+                                {oldInvite && <button type="button" className={ACTION} disabled={blocked} onClick={() =>
                                     endAccess(person, `${root}/invitations/${oldInvite.invitation_id}?expected_version=${oldInvite.version}&all_pending=true`, 'Withdraw earlier invitations',
                                         `Close every pending invitation for ${person.name} for ${entry.name} on ${entry.service_day}.`)}>Withdraw earlier invitations</button>}
-                                {!oldGrant && !oldInvite && !old?.authority_unavailable && <span>No active access found.</span>}
+                                {!oldGrant && !oldInvite && <span>No active access found.</span>}
                             </>}
                     </div>;
                 })}
@@ -486,9 +484,6 @@ export default function VerifierAccess({ verifierOrigin, request }: VerifierAcce
             </div>}
             {!data && !fetchError && <p role="status">Loading verifiers…</p>}
             {data?.issuing_available === false && <p role="status" className="text-sm text-harmoni-fault">Invitation codes are unavailable. Check the invitation key in booth settings.</p>}
-            {data?.archive_sync_pending && <p role="status" className="text-sm font-semibold">
-                <span aria-hidden="true">◷ </span>Access changed at the booth. The archive has yet to confirm the changes.
-            </p>}
             {error && <p role="alert" className="break-words text-sm text-harmoni-fault">{error}</p>}
             {notice && <p role="status" className="break-words text-sm">{notice}</p>}
             {adding && <form className="flex flex-wrap items-end gap-2 rounded-lg border border-harmoni-border p-3" onSubmit={addVerifier}>

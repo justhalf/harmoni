@@ -12,7 +12,7 @@ $MutexName = 'Local\HarmoniFixture-' + [Guid]::NewGuid().ToString('N')
 $requests = [Collections.Generic.List[string]]::new()
 function Send-ControlRequest($Action, $Payload, $TimeoutMilliseconds) {
     $requests.Add($Action)
-    if ($Scenario -eq 'busy') { throw 'Busy controller.' }
+    if ($Scenario -in 'busy','missing') { throw 'Controller unavailable.' }
     $release.Set()
     if ($Scenario -eq 'lost') { throw 'Controller reply lost.' }
     if ($Scenario -eq 'invalid') { return @{ retiring = 'true' } }
@@ -42,7 +42,7 @@ function Test-Upgrade([string]$Held, [string]$Scenario, [bool]$Allowed, [string]
         }
         $lockHost = -not $PanelOnly
         if ($upgrade -and (-not $upgrade.panel -or [bool]$upgrade.capture -ne $lockHost -or
-            [bool]$upgrade.controller -ne $lockHost)) {
+            [bool]$upgrade.controller -ne $lockHost -or [bool]$upgrade.previous -ne $lockHost)) {
             throw "Incorrect update locks for $Scenario."
         }
     } finally {
@@ -53,7 +53,7 @@ function Test-Upgrade([string]$Held, [string]$Scenario, [bool]$Allowed, [string]
         $ready.Dispose()
         $release.Dispose()
     }
-    foreach ($name in @("$MutexName-Panel", "$MutexName-Capture", $MutexName)) {
+    foreach ($name in @("$MutexName-Panel", "$MutexName-Capture", $MutexName, "$MutexName-v2")) {
         $leak = $null
         if ([Threading.Mutex]::TryOpenExisting($name, [ref]$leak)) {
             $leak.Dispose()
@@ -64,11 +64,13 @@ function Test-Upgrade([string]$Held, [string]$Scenario, [bool]$Allowed, [string]
 Test-Upgrade "$MutexName-Unrelated" 'new' $true ''
 Test-Upgrade "$MutexName-Panel" 'panel' $false ''
 Test-Upgrade "$MutexName-Capture" 'capture' $false ''
+Test-Upgrade "$MutexName-v2" 'missing' $false 'retire_if_idle'
 Test-Upgrade "$MutexName-Panel" 'panel still open' $false '' -PanelOnly
 Test-Upgrade "$MutexName-Capture" 'panel during capture' $true '' -PanelOnly
 Test-Upgrade $MutexName 'panel during hosting' $true '' -PanelOnly
 foreach ($scenario in 'busy','lost','invalid','retire') {
     Test-Upgrade $MutexName $scenario ($scenario -eq 'retire') 'retire_if_idle'
+    Test-Upgrade "$MutexName-v2" $scenario ($scenario -eq 'retire') 'retire_if_idle'
 }
 
 # An empty journal entry must never query PID 0.

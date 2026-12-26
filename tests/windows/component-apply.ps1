@@ -26,7 +26,7 @@ function Invoke-Checked($Command,$Arguments) {
     if ($Command -like '*nginx.exe' -and $script:invalid) { throw 'Invalid nginx configuration.' }
 }
 function Request-HarmoniUpdate {
-    return @{ version = 'v2.0.0'; kind = 'parts'; hash = 'a' * 64; changed = @('config','server') }
+    return @{ version = 'v2.0.0'; kind = 'parts'; hash = 'a' * 64; changed = @('config','server','ffmpeg') }
 }
 function Write-TestFile([string]$Name, [string]$Text) {
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Name))
@@ -39,6 +39,7 @@ function New-HarmoniComponentStage($Plan,$Downloads,$Cache,$Stage,$Base) {
     $tree = Join-Path $Stage 'package'
     Write-TestFile "$tree/server/main.py" 'updated server'
     Write-TestFile "$tree/server/added.py" 'new file'
+    Write-TestFile "$tree/tools/ffmpeg.exe" 'retained'
     Write-TestFile "$tree/admin/dist/index.html" 'new site'
     $defaults = Read-JsonFile (Join-Path $windows 'site-profile.example.json')
     $defaults.hosts.viewer | Add-Member -NotePropertyName new_setting -NotePropertyValue 'new default'
@@ -79,7 +80,8 @@ try {
     $originalHash = (Get-FileHash -LiteralPath $old).Hash
     [IO.File]::Move($old,(Get-RepairArchivePath $originalHash))
     Write-JsonFile "$av/repair-source.json" @{archive_sha256=$originalHash}
-    $initial = @(foreach ($name in 'server/main.py','server/obsolete.py','admin/dist/index.html','client/dist/index.html',
+    $initial = @(foreach ($name in 'server/main.py','deploy/windows/launcher/runtime.py','tools/ffprobe.exe',
+        'admin/dist/index.html','client/dist/index.html',
         'verifier/dist/index.html','runtime/python.exe','nginx/nginx.exe','tools/cloudflared.exe') {
         Write-TestFile "$booth/$name" 'unchanged'
         Get-Record $booth $name
@@ -96,7 +98,8 @@ try {
     Assert-Failure $action 'previous files were restored'
     if ((Read-JsonFile "$booth/release.json").version -ne 'v1.0.0' -or
         (Read-JsonFile "$av/repair-source.json").archive_sha256 -ne $originalHash -or
-        [IO.File]::Exists("$booth/server/added.py") -or -not [IO.File]::Exists("$booth/server/obsolete.py") -or
+        [IO.File]::Exists("$booth/server/added.py") -or -not [IO.File]::Exists("$booth/deploy/windows/launcher/runtime.py") -or
+        -not [IO.File]::Exists("$booth/tools/ffprobe.exe") -or
         [IO.File]::ReadAllText("$av/nginx/nginx.conf") -ne 'previous nginx config' -or
         [IO.File]::ReadAllText("$booth/server/main.py") -ne 'unchanged' -or
         [IO.File]::Exists("$av/component-update.json")) { throw 'Failed rollback.' }
@@ -104,7 +107,8 @@ try {
     & $action
     if ((Read-JsonFile "$booth/release.json").version -ne 'v2.0.0' -or
         (Read-JsonFile "$av/repair-source.json").archive_sha256 -eq $originalHash -or
-        [IO.File]::Exists("$booth/server/obsolete.py") -or -not [IO.File]::Exists("$booth/server/added.py") -or
+        [IO.File]::Exists("$booth/deploy/windows/launcher/runtime.py") -or -not [IO.File]::Exists("$booth/server/added.py") -or
+        [IO.File]::Exists("$booth/tools/ffprobe.exe") -or -not [IO.File]::Exists("$booth/tools/ffmpeg.exe") -or
         [IO.File]::ReadAllText("$booth/server/main.py") -ne 'updated server' -or
         [IO.File]::ReadAllText("$booth/server/unrelated.txt") -ne 'keep' -or
         [IO.File]::ReadAllText("$av/connector/token.txt") -ne 'untouched' -or
@@ -125,7 +129,7 @@ try {
     if ('python.exe' -notin $commands -or 'nginx.exe' -notin $commands -or 'cloudflared.exe' -in $commands) { throw 'Wrong update checks.' }
     $commands.Clear()
     Test-HarmoniRuntimeUpdate $booth $av @('packages','cloudflared','ffmpeg')
-    if (($commands -join ',') -cne 'python.exe,cloudflared.exe,ffmpeg.exe,ffprobe.exe') { throw 'Incorrect dependency checks.' }
+    if (($commands -join ',') -cne 'python.exe,cloudflared.exe,ffmpeg.exe') { throw 'Incorrect dependency checks.' }
     $id = [guid]::NewGuid().ToString('N')
     $undoFile = "$av/update-$id/undo/0"
     Write-TestFile $undoFile 'recovered'

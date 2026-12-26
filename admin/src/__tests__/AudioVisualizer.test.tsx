@@ -58,17 +58,15 @@ class MeterAudioContext {
 }
 
 describe('Admin audio meter status', () => {
-    const fetch = vi.fn();
+    const refreshAccess = vi.fn<() => Promise<string | null>>();
 
     beforeEach(() => {
         vi.useFakeTimers();
         MeterSocket.connections = [];
         MeterAudioContext.instances = [];
         MeterAudioContext.initialState = 'suspended';
-        localStorage.clear();
         vi.stubGlobal('WebSocket', MeterSocket);
         vi.stubGlobal('AudioContext', MeterAudioContext);
-        vi.stubGlobal('fetch', fetch);
         vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1));
         vi.stubGlobal('cancelAnimationFrame', vi.fn());
         vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
@@ -89,12 +87,11 @@ describe('Admin audio meter status', () => {
         vi.restoreAllMocks();
         vi.unstubAllGlobals();
         vi.useRealTimers();
-        fetch.mockReset();
-        localStorage.clear();
+        refreshAccess.mockReset();
     });
 
     const renderMeter = () => {
-        render(<AudioVisualizer wsEndpoint="ws://localhost/ws/admin/audio" adminSessionToken="admin-access" numChannels={1} />);
+        render(<AudioVisualizer wsEndpoint="ws://localhost/ws/admin/audio" adminSessionToken="admin-access" numChannels={1} refreshAccess={refreshAccess} />);
         return MeterSocket.connections[0];
     };
 
@@ -119,14 +116,13 @@ describe('Admin audio meter status', () => {
     });
 
     it('asks for sign-in when the refresh token is rejected and stops reconnecting', async () => {
-        localStorage.setItem('admin_refresh_token', 'expired-refresh');
-        fetch.mockResolvedValue({ ok: false, status: 401 });
+        refreshAccess.mockResolvedValue(null);
         const first = renderMeter();
         await act(async () => { await first.disconnect(1008); });
 
         expect(screen.getByRole('status')).toHaveTextContent('Sign in again to restore the audio meter.');
         act(() => vi.advanceTimersByTime(10000));
-        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(refreshAccess).toHaveBeenCalledTimes(1);
         expect(MeterSocket.connections).toHaveLength(1);
     });
 
@@ -149,8 +145,7 @@ describe('Admin audio meter status', () => {
     });
 
     it('uses a refreshed access token and asks for sign-in if it is also rejected', async () => {
-        localStorage.setItem('admin_refresh_token', 'admin-refresh');
-        fetch.mockResolvedValue({ ok: true, json: async () => ({ access_token: 'admin-renewed' }) });
+        refreshAccess.mockResolvedValue('admin-renewed');
         const first = renderMeter();
         await act(async () => { await first.disconnect(1008); });
         expect(screen.getByRole('status')).toHaveTextContent('Reconnecting audio meter');
@@ -158,12 +153,12 @@ describe('Admin audio meter status', () => {
         act(() => vi.advanceTimersByTime(1000));
         const renewed = MeterSocket.connections[1];
         act(() => renewed.onopen?.());
-        expect(renewed.send).toHaveBeenCalledWith(JSON.stringify({ token: 'admin-renewed', is_admin: true }));
+        expect(renewed.send).toHaveBeenCalledWith(JSON.stringify({ token: 'admin-renewed' }));
         await act(async () => { await renewed.disconnect(1008); });
 
         expect(screen.getByRole('status')).toHaveTextContent('Sign in again to restore the audio meter.');
         act(() => vi.advanceTimersByTime(10000));
-        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(refreshAccess).toHaveBeenCalledTimes(1);
         expect(MeterSocket.connections).toHaveLength(2);
     });
 });

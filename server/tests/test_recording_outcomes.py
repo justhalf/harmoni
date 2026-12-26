@@ -27,8 +27,6 @@ class RecordingOutcomes(IsolatedAsyncioTestCase):
         self.enterContext(patch.multiple(main, RUN_ID="booth", session_state=self.session,
                                          service_controls_lock=asyncio.Lock(), store=self.store))
         self.enterContext(patch.object(main.app.state, "hosting_draining", False, create=True))
-        receipts = {kind: {"state": "not_queued"} for kind in ("transcript", "eligibility", "audio")}
-        self.enterContext(patch.object(main.archive_transfer, "status", return_value=receipts))
 
     def start(self, name):
         sid = self.store.prepare_service(name, run_id="booth")["service_id"]
@@ -157,6 +155,119 @@ class RecordingOutcomes(IsolatedAsyncioTestCase):
         assert [row["problem"] for row in snapshot["recording_outcomes"]] == ["missing", "incomplete"]
         assert len(snapshot["recordings"]) == 1 and snapshot["recordings"][0]["state"] == "ready"
 
+    async def test_resume_keeps_the_first_recording_and_replaces_sealed_subtitles(self) -> None:
+        sid = self.start("KU1")
+        started = self.store.service(sid)["started_at"]
+        self.session.record_audio(b"\1\0" * 1600)
+        self.store.append_passage(sid, "Satu", "One", start_ms=0, end_ms=100)
+        self.enterContext(patch.object(main.app.state, "audio_queue_a", asyncio.Queue(), create=True))
+        self.enterContext(patch.object(main, "manager", main.ConnectionManager()))
+        self.enterContext(patch.object(main, "live_passages", main.LivePassages()))
+        self.enterContext(patch.object(main, "stop_soniox_task"))
+        provider = self.enterContext(patch.object(main, "start_soniox_task"))
+
+        def command(active: bool) -> main.SessionToggleReq:
+            return main.SessionToggleReq(
+                active=active, resume=active, service_id=sid, run_id="booth", expected_input=None,
+                expected_sequence=self.snapshot()["sequence"], action_id=uuid4().hex,
+            )
+
+        end = command(False)
+        assert (await main.toggle_session(end))["can_resume"]
+        await self.session.drain_exports()
+        first, = self.root.rglob("*.wav")
+        first_bytes = first.read_bytes()
+        initial = main.get_admin_subtitles(sid, "en").path
+        resume = command(True)
+        for changes in ({"expected_input": 2}, {"run_id": "other"}, {"active": False}):
+            with self.assertRaises(HTTPException):
+                await main.toggle_session(resume.model_copy(update=changes))
+        with patch.object(main, "rehearsal_active", return_value=True), self.assertRaises(HTTPException):
+            await main.toggle_session(resume)
+        provider.assert_not_called()
+        await main.toggle_session(resume)
+        await main.toggle_session(resume)
+        await main.toggle_session(end)  # A delayed retry cannot end the new segment.
+        provider.assert_called_once()
+        assert self.session.soniox_activated and self.session.session_start_ts == started
+        with self.assertRaises(HTTPException) as unavailable:
+            main.get_admin_subtitles(sid, "en")
+        assert unavailable.exception.status_code == 404
+        chunk = self.session.record_audio(b"\2\0" * 1600, started + 23.1)
+        assert chunk.service_start_ms == 23000
+        self.store.append_passage(sid, "Dua", "Two", start_ms=chunk.service_start_ms, end_ms=23100)
+        await main.toggle_session(command(False))
+        await self.session.drain_exports()
+        assert (await main.toggle_session(resume))["status"] == "no_change"
+        provider.assert_called_once()
+        assert not self.session.soniox_activated
+        assert first.read_bytes() == first_bytes
+        assert len(list(self.root.rglob("*.wav"))) == 2
+        latest = main.get_admin_subtitles(sid, "en").path
+        assert latest != initial
+        self.assertIn("00:00:23,000 --> 00:00:23,100\nTwo", latest.read_text(encoding="utf-8"))
+        assert "One" in latest.read_text(encoding="utf-8")
+        assert self.snapshot()["recording"]["state"] == "ready"
+
+    async def test_resume_without_new_audio_cannot_mask_a_missing_capture(self) -> None:
+        sid = self.start("KU2")
+        self.session.record_audio(b"\1\0" * 1600)
+        await self.end(sid)
+        self.store.resume_service(sid, run_id="booth", expected_sequence=self.snapshot()["sequence"], action_id="resume")
+        self.session.begin_recording(self.store.note_capture)
+        await self.session.seal_capture_inventory()
+        self.store.begin_end(sid, action_id="final")
+        self.store.end_service(sid, action_id="final")
+        self.store.close_day("booth", self.snapshot()["sequence"], "close")
+        assert self.snapshot()["recording"]["problem"] == "incomplete"
+        assert not self.snapshot()["local_safe"]
+
+    async def test_crash_before_first_resumed_frame_keeps_recording_incomplete(self) -> None:
+        sid = self.start("KU2")
+        self.session.record_audio(b"\1\0" * 100)
+        await self.end(sid)
+        self.store.resume_service(sid, run_id="booth", expected_sequence=self.snapshot()["sequence"], action_id="resume")
+        self.store.reconcile_interrupted("restart")
+        with patch.multiple(main, RUN_ID="restart", session_state=ActiveSession()):
+            status = self.snapshot()
+        assert status["state"] == "interrupted" and not status["can_resume"]
+        assert status["recording"]["problem"] == "incomplete" and not status["local_safe"]
+
+    async def test_pending_export_retry_cannot_finalize_resumed_audio(self) -> None:
+        sid = self.start("KU1")
+        self.session.record_audio(b"\1\0" * 100)
+        await self.end(sid)
+        wav, = self.root.rglob("*.wav")
+        original = wav.read_bytes()
+        wav.unlink()
+        release = Event()
+
+        def delayed(service_ids: set[str], **kwargs) -> None:
+            release.wait(10)
+            recording.recover_recordings(service_ids, **kwargs)
+
+        with patch.object(main, "recover_recordings", side_effect=delayed):
+            try:
+                await main.local_command(self.command(sid))
+                self.store.resume_service(sid, run_id="booth", expected_sequence=self.snapshot()["sequence"],
+                                          action_id="resume")
+                self.session.current_session_name = "KU1"
+                self.session.soniox_activated = True
+                self.session.begin_recording(self.store.note_capture)
+                self.session.record_audio(b"\2\0" * 1600)
+                release.set()
+                await self.session.drain_exports()
+                assert wav.read_bytes() == original
+                assert sorted(row["state"] for row in self.snapshot()["recordings"]) == ["ready", "recording"]
+                self.session.record_audio(b"\3\0" * 1600)
+            finally:
+                release.set()
+                self.session.finish_recording()
+                await self.session.drain_exports()
+        self.store.reconcile_interrupted("restart")
+        with patch.multiple(main, RUN_ID="restart", session_state=ActiveSession()):
+            assert self.snapshot()["recording"]["state"] == "ready"
+
     async def test_missing_segment_prevents_safe_even_with_another_good_export(self):
         sid = self.start("KU1")
         self.session.record_audio(b"\0\0" * 100)
@@ -213,7 +324,8 @@ class RecordingOutcomes(IsolatedAsyncioTestCase):
             finally:
                 release.set()
                 await self.session.drain_exports()
-            retried.assert_called_once_with(first, recheck_ready=True)
+            segments = {row["segment_id"] for row in self.snapshot()["recordings"] if row["service_id"] == first}
+            retried.assert_called_once_with({first}, recheck_ready=True, segment_ids=segments)
         assert wav.read_bytes() == original
         snapshot = self.snapshot()
         assert [row["state"] for row in snapshot["recording_outcomes"]] == ["ready", "recording"]

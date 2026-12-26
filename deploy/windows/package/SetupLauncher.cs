@@ -46,11 +46,17 @@ internal static class SetupLauncher
             Harmoni.DisplayForm.EnableDisplayScaling();
             SetCurrentProcessExplicitAppUserModelID("GPBB.Harmoni.Setup");
             Application.EnableVisualStyles();
+            string action = InstallAction(args);
+            if (action == "Uninstall" || RemovalLauncher.Pending)
+            {
+                RemovalLauncher.Open(null);
+                return 0;
+            }
             using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("HarmoniIcon"))
             using (var icon = new Icon(stream, 64, 64))
             using (Stream artwork = Assembly.GetExecutingAssembly().GetManifestResourceStream("HarmoniMark"))
             using (Image mark = Image.FromStream(artwork))
-            using (var wizard = new SetupWizard(InstallAction(args), staging, icon, mark))
+            using (var wizard = new SetupWizard(action, staging, icon, mark))
             {
                 Application.Run(wizard);
                 return wizard.ExitCode;
@@ -139,6 +145,7 @@ internal static class SetupLauncher
         private readonly Label status = new Label();
         private readonly CheckBox openPanel = new CheckBox();
         private readonly LinkLabel guide = new LinkLabel();
+        private readonly LinkLabel uninstall = new LinkLabel();
         private readonly ProgressBar progress = new ProgressBar();
         private readonly Button back = new Button();
         private readonly Button next = new Button();
@@ -220,6 +227,13 @@ internal static class SetupLauncher
 
             var footer = new Panel { BackColor = Color.FromArgb(244, 245, 247) };
             Add(this, footer, 0, 350, 624, 72);
+            uninstall.Text = "Uninstall Harmoni";
+            uninstall.LinkClicked += (s, e) =>
+            {
+                try { RemovalLauncher.Open(null); Close(); }
+                catch (Exception error) { MessageBox.Show(this, error.Message, Title, MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+            };
+            Add(footer, uninstall, 30, 22, 193, 32);
             back.Text = "&Back";
             cancel.Text = "Cancel";
             next.BackColor = Color.FromArgb(41, 75, 115);
@@ -229,7 +243,7 @@ internal static class SetupLauncher
             Add(footer, back, 240, 17, 102, 37);
             Add(footer, next, 351, 17, 132, 37);
             Add(footer, cancel, 492, 17, 102, 37);
-            back.Click += (s, e) => ShowPage((page == Page.Review || page == Page.Failed) && action != "Uninstall" ? Page.Options : Page.Welcome);
+            back.Click += (s, e) => ShowPage(page == Page.Review || page == Page.Failed ? Page.Options : Page.Welcome);
             next.Click += Advance;
             cancel.Click += (s, e) => Close();
             FormClosing += (s, e) => { if (page == Page.Working && e.CloseReason == CloseReason.UserClosing) e.Cancel = true; };
@@ -294,19 +308,19 @@ internal static class SetupLauncher
         private void ShowPage(Page target)
         {
             page = target;
-            bool removing = action == "Uninstall";
             bool working = page == Page.Working;
             bool finished = page == Page.Complete;
+            uninstall.Visible = page == Page.Welcome && action == "Install" && RemovalLauncher.Installed;
             back.Visible = page == Page.Options || page == Page.Review || (page == Page.Failed && action == "Install");
             cancel.Visible = !finished;
             cancel.Enabled = !working;
             cancel.Text = page == Page.Failed ? "Close" : "Cancel";
             next.Enabled = !working;
             next.Text = "&Next";
-            guide.Visible = finished && !removing;
+            guide.Visible = finished;
             folder.Visible = folderHint.Visible = page == Page.Options;
             browse.Visible = page == Page.Options && action == "Install";
-            openPanel.Visible = finished && !removing;
+            openPanel.Visible = finished;
             progress.Visible = working;
             status.Visible = working;
             ApplyPageLayout();
@@ -315,9 +329,7 @@ internal static class SetupLauncher
                 case Page.Welcome:
                     step.Text = "Windows setup";
                     heading.Text = action + " GPBB Harmoni";
-                    body.Text = removing
-                        ? "Setup will remove the Harmoni programs and dedicated services from this PC.\r\n\r\nRecordings and preferences will be kept."
-                        : "Set up Harmoni for this Windows account.\r\n\r\nIf Harmoni is running, shut it down and close the Control Panel first. Setup keeps your recordings and preferences.";
+                    body.Text = "Set up Harmoni for this Windows account.\r\n\r\nIf Harmoni is running, shut it down and close the Control Panel first. Setup keeps your recordings and preferences.";
                     break;
                 case Page.Options:
                     step.Text = "Setup options";
@@ -327,9 +339,7 @@ internal static class SetupLauncher
                 case Page.Review:
                     step.Text = "Review";
                     heading.Text = "Ready to " + action.ToLowerInvariant();
-                    body.Text = removing
-                        ? "Remove the Harmoni programs from " + program + ", both services and both shortcuts?\r\n\r\nYour recordings and preferences will stay on this PC."
-                        : action + " GPBB Harmoni in\r\n" + program + "\r\n\r\n" +
+                    body.Text = action + " GPBB Harmoni in\r\n" + program + "\r\n\r\n" +
                           (String.Equals(program, initialFolder, StringComparison.OrdinalIgnoreCase)
                             ? "Setup will verify the files and configure services and shortcuts."
                             : "Services and shortcuts will use this folder. Any previous copy will stay on disk.") +
@@ -339,7 +349,7 @@ internal static class SetupLauncher
                     break;
                 case Page.Working:
                     step.Text = "In progress";
-                    heading.Text = (removing ? "Removing" : action == "Repair" ? "Repairing" : "Installing") + " GPBB Harmoni";
+                    heading.Text = (action == "Repair" ? "Repairing" : "Installing") + " GPBB Harmoni";
                     body.Text = "Please keep this window open while setup runs.";
                     status.Text = "Preparing setup...";
                     next.Text = action;
@@ -354,17 +364,15 @@ internal static class SetupLauncher
                     break;
                 case Page.Complete:
                     step.Text = "Complete";
-                    heading.Text = removing ? "GPBB Harmoni was removed"
-                        : action == "Repair" ? "Repair complete" : "Installation complete";
-                    body.Text = removing ? "Your recordings and preferences were kept."
-                        : action == "Repair" ? "Open the Control Panel to check your booth."
+                    heading.Text = action == "Repair" ? "Repair complete" : "Installation complete";
+                    body.Text = action == "Repair" ? "Open the Control Panel to check your booth."
                         : "Continue booth setup in the Control Panel.";
                     next.Text = "&Finish";
                     break;
             }
             AcceptButton = working ? null : next;
             CancelButton = working || finished ? null : cancel;
-            if (!working) ActiveControl = removing && page == Page.Review ? cancel : next;
+            if (!working) ActiveControl = next;
         }
 
         // Only Review and a non-folder Retry may launch the setup worker.
@@ -372,12 +380,12 @@ internal static class SetupLauncher
         {
             switch (page)
             {
-                case Page.Welcome: ShowPage(action == "Uninstall" ? Page.Review : Page.Options); return false;
+                case Page.Welcome: ShowPage(Page.Options); return false;
                 case Page.Options:
                     if (ConfirmFolder()) ShowPage(Page.Review);
                     return false;
                 case Page.Complete:
-                    if (action != "Uninstall" && openPanel.Checked) OpenInstalled(@"deploy\windows\launcher\Open-Harmoni.exe");
+                    if (openPanel.Checked) OpenInstalled(@"deploy\windows\launcher\Open-Harmoni.exe");
                     Close();
                     return false;
                 case Page.Working: return false;

@@ -2,13 +2,17 @@
 param()
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Common.ps1')
+. (Join-Path $PSScriptRoot 'SettingsStore.ps1')
 . (Join-Path $PSScriptRoot 'WebUpdates.ps1')
 
-$controllerMutex = [Threading.Mutex]::new($false, $MutexName)
+$controllerMutex = Enter-HarmoniMutex $MutexName
+if (-not $controllerMutex) { return }
+$previousMutex = $null
 try {
-    try { $ownsMutex = $controllerMutex.WaitOne(0) }
-    catch [Threading.AbandonedMutexException] { $ownsMutex = $true }
-    if (-not $ownsMutex) { return }
+    # An earlier candidate used a different lock and identity file. Claim
+    # both names before publishing an identity, including on direct launch.
+    $previousMutex = Enter-HarmoniMutex "$MutexName-v2"
+    if (-not $previousMutex) { return }
     $profile = Read-JsonFile $ProfilePath
     if ($null -eq $profile) { return }
     if ($profile.nginx_service -cne 'GpbbHarmoniNginx' -or $profile.connector_service -cne 'GpbbHarmoniConnector') {
@@ -17,6 +21,18 @@ try {
 
     $instance = [Guid]::NewGuid().ToString('N')
     $runId = $null
+    $archiveLivePath = $null
+    $archiveJobPath = Join-Path $OperatorRoot 'archive-operation.json'
+    $archiveRefresh = $null
+    $lastSyncId = $null
+    $archiveJob = $null
+    try {
+        $lastJob = Read-JsonFile $archiveJobPath
+        if ($lastJob.id -is [string] -and $lastJob.id -cmatch '\A[a-f0-9]{32}\z') {
+            $lastSyncId = $lastJob.id
+            if (Test-ProcessIdentity $lastJob.identity) { $archiveJob = $lastJob }
+        }
+    } catch { } # Unreadable optional history cannot disable hosting.
     $serviceToken = $null
     $backendProcess = $null
     $captureMutex = [Threading.Mutex]::new($false, "$MutexName-Capture")
@@ -55,6 +71,195 @@ try {
             $time = [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromHours(8)).ToString('yyyy-MM-dd HH:mm:ss')
             [IO.File]::AppendAllText($HealthLogPath, "$time SGT  $Event" + [Environment]::NewLine)
         } catch [IO.IOException] { } catch [UnauthorizedAccessException] { }
+    }
+
+    function Get-ActiveArchive {
+        $saved = Read-JsonFile (Join-Path $OperatorRoot 'archive-profile.json')
+        if ($saved.enabled -is [bool] -and $saved.enabled) {
+            $config = Read-BoothArchiveProfile $saved.active
+            if (-not $config -or $config.viewer_origin -ine "https://$($profile.hosts.viewer.hostname)") {
+                throw 'Open Maintenance and check the archive credentials for this booth.'
+            }
+            $checked = $saved.active.checked_at
+            if ($checked -is [DateTime]) { $checked = $checked.ToUniversalTime().ToString('o') }
+            $config | Add-Member -NotePropertyName checked_at -NotePropertyValue $checked
+            return $config
+        }
+    }
+
+    # Neither an inherited environment nor a draft enables the archive. The
+    # public booth does not need a working D1 profile to get started.
+    function Set-RuntimeArchive($Start, [switch]$LocalOnly) {
+        Clear-BoothArchiveEnvironment $Start
+        $script:archiveLivePath = $null
+        if ($LocalOnly) { return }
+        $script:archiveRefresh = $null
+        try {
+            $config = Get-ActiveArchive
+            if (-not $config) { return }
+            $script:archiveLivePath = Join-Path $OperatorRoot "data/archive-live-$runId"
+            $Start.EnvironmentVariables['HARMONI_D1_PROFILE'] = ($config | ConvertTo-Json -Compress)
+        } catch { Write-HealthLog 'Archive profile unavailable. Live hosting can continue.' }
+    }
+
+    function Set-ArchiveReadiness([switch]$Ready) {
+        if (-not $archiveLivePath) { return }
+        try {
+            if ($Ready) { [IO.File]::WriteAllText($archiveLivePath, '') }
+            else { [IO.File]::Delete($archiveLivePath) }
+        } catch { Write-HealthLog 'Could not update archive readiness.' }
+    }
+
+    # A stopped sync is owned by the controller, never the view or the live
+    # server. A relaunched controller can recognize the exact child by its
+    # PID and start time. The helper maintains durable receipts independently.
+    function Update-ArchiveJob {
+        if (-not $archiveJob) { return }
+        if ($archiveJob.helper) {
+            $child = $archiveJob.helper.process
+            if (-not $child.HasExited) {
+                if ($archiveJob.refresh -and $archiveJob.helper.clock.Elapsed.TotalSeconds -gt 30) {
+                    try { $child.Kill() } catch { }
+                }
+                return
+            }
+            try {
+                if ($archiveJob.refresh -and $child.ExitCode -eq 0) {
+                    $text = $archiveJob.helper.result.GetAwaiter().GetResult()
+                    $archiveJob.refresh.record = ConvertFrom-Json -InputObject $text -ErrorAction Stop
+                }
+            } catch { Write-HealthLog 'Archive status unavailable. Check local storage.' }
+            finally { $child.Dispose() }
+        } elseif (Test-ProcessIdentity $archiveJob.identity) { return }
+        if (-not $archiveJob.refresh) { $script:archiveRefresh = $null }
+        $script:archiveJob = $null
+    }
+
+    function Request-ArchiveYield {
+        if (-not $archiveJob -or $archiveJob.refresh) { return }
+        try { [IO.File]::WriteAllText((Join-Path $OperatorRoot "data/archive-yield-$($archiveJob.id)"), '') }
+        catch { Write-HealthLog 'Archive sync will reconcile before the next write.' }
+    }
+
+    function Get-ArchiveSummary {
+        # Read a site-scoped local projection, never a remote health check.
+        # Only return these display fields. Never copy the profile to the pipe.
+        $summary = @{
+            enabled = $true; state = 'empty'; total = 0; confirmed = 0; message = ''
+            service_date = ''; scope = ''; last_synced = $null; details = @()
+            target = ''; can_sync = $false
+        }
+        try {
+            $config = Get-ActiveArchive
+            if (-not $config) {
+                $script:archiveRefresh = $null
+                return $null
+            }
+            # Rebuild from local receipts once on controller open, after a
+            # changed profile and after every writer exits. A crash can leave
+            # an older "Synced" file. Never offer Sync from that projection.
+            $idle = Test-IdleController
+            $databaseExists = [IO.File]::Exists((Join-Path $OperatorRoot 'data/harmoni.sqlite3'))
+            if ($idle -and $databaseExists) {
+                $revision = "$($config.database_id)/$($config.checked_at)"
+                if ($archiveRefresh.revision -cne $revision) {
+                    $script:archiveRefresh = @{ revision = $revision; record = $null }
+                    $helper = Start-BoothArchiveHelper 'status' $config
+                    $script:archiveJob = @{ helper = $helper; refresh = $archiveRefresh }
+                } else {
+                    $record = $archiveRefresh.record
+                    if (-not $record -or $record.site -cne $config.database_id) { throw 'No matching receipts.' }
+                }
+            } elseif (-not $archiveJob.refresh) {
+                $record = Read-JsonFile (Join-Path $OperatorRoot 'data/archive-status.json')
+            }
+            if ($archiveJob.refresh) {
+                $summary.state = 'checking'
+                $summary.message = 'Reading saved archive confirmations on this PC...'
+                return $summary
+            }
+            if (-not $record -or $record.site -cne $config.database_id) {
+                if ($archiveJob) { $summary.state = 'checking' }
+                return $summary
+            }
+            if ($idle -and -not $databaseExists) { throw 'Missing local database.' }
+            if ($record.state -notin 'empty','pending','partial','unconfirmed','checking','syncing','synced','attention') {
+                throw 'Invalid archive status.'
+            }
+            $summary.state = $record.state
+            $summary.total = [int]$record.total
+            $summary.confirmed = [int]$record.confirmed
+            $summary.service_date = $record.service_date
+            $summary.last_synced = $record.last_synced
+            $summary.scope = Format-ArchiveText $record.scope
+            $summary.message = Format-ArchiveText $record.message
+            $summary.target = [string]$record.target
+            $summary.details = @(foreach ($item in $record.details) {
+                @{ name = Format-ArchiveText $item.name; result = Format-ArchiveText $item.result }
+            })
+            if ($archiveJob) {
+                if ($record.state -ne 'syncing') {
+                    $summary.state = 'checking'
+                    $summary.message = 'Checking the online archive...'
+                }
+            } elseif ($idle) {
+                if ($summary.state -in 'checking','syncing') {
+                    # The prior helper exited without confirming the result.
+                    $summary.state = 'unconfirmed'
+                    $summary.message = 'Choose Sync archive to check the previous result.'
+                    $summary.can_sync = [bool]$summary.target
+                } else {
+                    $summary.can_sync = $record.can_sync -is [bool] -and $record.can_sync -and
+                        $summary.target -and $summary.state -in 'pending','partial','unconfirmed'
+                }
+                if ([long]$record.retry_at -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) {
+                    $retry = [DateTimeOffset]::FromUnixTimeSeconds([long]$record.retry_at).ToOffset([TimeSpan]::FromHours(8))
+                    $summary.can_sync = $false
+                    $summary.message = "D1 is busy. Try again after $($retry.ToString('dd MMM HH:mm:ss')) SGT."
+                }
+            } elseif ($summary.state -in 'pending','partial','unconfirmed' -and -not $summary.message) {
+                $summary.message = 'Live backups run separately. Sync archive is available after shutdown.'
+            }
+        } catch {
+            $summary.state = 'attention'
+            $summary.message = 'Check the archive settings and local storage in Maintenance.'
+            $summary.can_sync = $false
+        }
+        return $summary
+    }
+
+    function Format-ArchiveText([string]$Value) {
+        $clean = ($Value -replace '[\s\p{Cc}\p{Cf}]+', ' ').Trim()
+        return $clean.Substring(0, [Math]::Min(180, $clean.Length))
+    }
+
+    function Start-ArchiveSync($Payload) {
+        if ($Payload.command_id -isnot [string] -or $Payload.command_id -cnotmatch '\A[a-f0-9]{32}\z' -or
+            $Payload.target -isnot [string] -or -not $Payload.target) { throw 'Refresh archive status before syncing.' }
+        if ($archiveJob -or $lastSyncId -ceq $Payload.command_id) { return }
+        if (-not (Test-IdleController) -or $previous.state -in 'starting','running','recovery') {
+            throw 'Finish hosting before syncing the archive.'
+        }
+        # The same lock excludes the settings dialog until the immutable
+        # request is submitted. Do not hold it across any network activity.
+        $guard = Enter-BoothCapture
+        if (-not $guard) { throw 'Close booth settings before syncing.' }
+        try {
+            $summary = Get-ArchiveSummary
+            if (-not $summary.can_sync -or $summary.target -cne $Payload.target) {
+                throw 'Archive status changed. Check the current result before syncing.'
+            }
+            $config = Get-ActiveArchive
+            $config | Add-Member -NotePropertyMembers @{ command_id = $Payload.command_id; target = $summary.target }
+            $helper = Start-BoothArchiveHelper 'sync' $config
+            $script:lastSyncId = $Payload.command_id
+            $job = @{ id = $Payload.command_id; identity = Current-ProcessIdentity $helper.process.Id }
+            $script:archiveJob = $job
+            try { Write-JsonFile $archiveJobPath $job }
+            catch { Write-HealthLog 'Could not record archive helper identity.' }
+            $job.helper = $helper
+        } catch { throw 'Could not start archive sync. Refresh the status and check Maintenance.' }
+        finally { Exit-BoothCapture $guard }
     }
 
     function Set-ResourceJournal([string]$State) {
@@ -236,6 +441,13 @@ try {
                 local_checked_at = $localTime; public_checked_at = $publicTime
             }
         }
+        if ($archiveLivePath -and -not $LocalOnly) {
+            $allReady = -not $startError -and $phase -eq 'running'
+            foreach ($role in 'admin','viewer','verifier') {
+                if ($result[$role].local -ne 'ready' -or $result[$role].public -ne 'ready') { $allReady = $false }
+            }
+            Set-ArchiveReadiness -Ready:$allReady
+        }
         $script:routeResults = $result
         if (-not $DeferHistory) { Save-LocalCheck $result }
         return $result
@@ -257,6 +469,7 @@ try {
     }
 
     function Stop-OwnedService([string]$Name) {
+        if ($archiveLivePath -and $Name -eq $profile.connector_service) { Set-ArchiveReadiness }
         $label = if ($Name -eq $profile.nginx_service) { 'nginx' } else { 'the Cloudflare connector' }
         try {
             $service = Get-Service -Name $Name -ErrorAction Stop
@@ -308,6 +521,7 @@ try {
         if ($previous -and (Test-ProcessIdentity $previous.backend)) {
             throw 'The previous runtime is still closing audio. Keep the PC on and retry after it exits.'
         }
+        if (-not $LocalOnly -and $archiveJob) { Request-ArchiveYield }
         Write-ControllerStep 'Checking for other programs using Harmoni ports...'
         $listener = @(Get-PortOwners)
         if ($listener.Count) {
@@ -354,10 +568,6 @@ try {
             if (-not $values.ADMIN_PASSWORD -or -not $values.SONIOX_API_KEY -or -not $values.HARMONI_JWT_SECRET) {
                 throw 'Open Maintenance and save the booth access settings for this Windows profile before starting.'
             }
-            if (-not $LocalOnly) { Write-ControllerStep 'Checking the audience passphrase...' }
-            if (-not $LocalOnly -and (Invoke-BoothAudiencePassphrase 'get-passphrase').state -ne 'ready') {
-                throw 'Open Maintenance > Audience passphrase and save a replacement before starting.'
-            }
             if (-not $env:HARMONI_INVITATION_KEYS) {
                 $values.HARMONI_INVITATION_KEY = Read-ProfilePrivateValue $preferences.invitation_key
                 if (-not $values.HARMONI_INVITATION_KEY) {
@@ -390,8 +600,6 @@ try {
                 $probePath = Join-Path $probeRoot ("local-probe-" + $runId)
                 $values.HARMONI_DATA_DIR = Join-Path $probePath 'data'
                 $values.HARMONI_RECORDINGS_DIR = Join-Path $probePath 'recordings'
-                $values.HARMONI_ARCHIVE_URL = ''
-                $values.HARMONI_ARCHIVE_MAINTENANCE_URL = ''
                 $values.HARMONI_LOCAL_PROBE = '1'
             }
             Write-ControllerStep 'Starting the audio server...'
@@ -404,6 +612,7 @@ try {
             $start.RedirectStandardInput = $true
             $start.RedirectStandardOutput = $true
             $start.RedirectStandardError = $true
+            Set-RuntimeArchive $start -LocalOnly:$LocalOnly
             foreach ($key in $values.Keys) { $start.EnvironmentVariables[$key] = [string]$values[$key] }
             $script:backendProcess = [Diagnostics.Process]::Start($start)
             $backendProcess.BeginOutputReadLine()
@@ -732,7 +941,7 @@ try {
     }
 
     function Test-IdleController {
-        return $phase -in @('stopped','complete') -and -not $ownsCapture -and
+        return $phase -in @('stopped','complete') -and -not $ownsCapture -and -not $archiveJob -and
             -not $unconfirmed -and -not $pendingCommand -and
             (-not $backendProcess -or $backendProcess.HasExited) -and
             -not (Test-ProcessIdentity $previous.backend)
@@ -752,6 +961,7 @@ try {
             $waiting = $pipe.BeginWaitForConnection($null, $null)
             while (-not $waiting.AsyncWaitHandle.WaitOne(750)) {
                 Check-ExitedRuntime
+                Update-ArchiveJob
             }
             $pipe.EndWaitForConnection($waiting)
             $reader = [IO.StreamReader]::new($pipe, [Text.UTF8Encoding]::new($false), $false, 1024, $true)
@@ -764,6 +974,7 @@ try {
             # Stream progress on the foreground request's pipe. Background
             # status checks only need the final reply.
             if ($request.progress -is [bool] -and $request.progress) { $progressWriter = $writer }
+            Update-ArchiveJob
             $isCommand = $request.action -in @('retry_export', 'cancel_start', 'close_day', 'skip_ku2', 'drain', 'emergency_end')
             try {
                 if ($isCommand) {
@@ -773,6 +984,7 @@ try {
                 }
                 $reply.data = switch -Exact ($request.action) {
                     'status' { Get-ControllerStatus }
+                    'sync_archive' { Start-ArchiveSync $request.payload; Get-ControllerStatus }
                     'retire_if_idle' {
                         if (-not (Test-IdleController)) { throw 'Finish the current run before updating Harmoni.' }
                         @{ retiring = $true }
@@ -827,6 +1039,7 @@ try {
                     'emergency_end' { Confirm-Stop $request.payload 'emergency_end'; Get-ControllerStatus }
                     default { throw 'Unsupported Harmoni controller action.' }
                 }
+                if ($reply.data.phase) { $reply.data.archive = Get-ArchiveSummary }
             }
             catch {
                 $reply.ok = $false
@@ -847,13 +1060,14 @@ try {
     }
 }
 finally {
-    if ($ownsMutex) {
+    if ($previousMutex) {
         if ($captureMutex) {
             Release-Capture
             $captureMutex.Dispose()
         }
+        if ($archiveLivePath) { Set-ArchiveReadiness }
         Remove-Item -LiteralPath $IdentityPath -ErrorAction SilentlyContinue
-        $controllerMutex.ReleaseMutex()
+        Exit-HarmoniMutex $previousMutex
     }
-    $controllerMutex.Dispose()
+    Exit-HarmoniMutex $controllerMutex
 }

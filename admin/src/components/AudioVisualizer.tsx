@@ -3,15 +3,13 @@
  * Shows the first two channels when the input is multichannel.
  */
 import { useEffect, useRef, useState, type RefObject } from 'react';
-import { browserStorage } from '../browserStorage';
 
 interface VisualizerProps {
     wsEndpoint: string;
     adminSessionToken: string;
     numChannels: number;
-    playAudio?: boolean;
     compactMeter?: RefObject<HTMLMeterElement | null>;
-    refreshAccess?: () => Promise<string | null>;
+    refreshAccess: () => Promise<string | null>;
 }
 
 const SAMPLE_RATE = 16000;
@@ -27,26 +25,19 @@ const METER_STATUS = {
     unavailable: 'Audio meter unavailable.',
 };
 
-export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChannels, playAudio = false, refreshAccess, compactMeter }: VisualizerProps) {
+export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChannels, refreshAccess, compactMeter }: VisualizerProps) {
     const [meterStatus, setMeterStatus] = useState<keyof typeof METER_STATUS>('connecting');
     const [levels, setLevels] = useState<number[]>([]);
     const canvasRef = useRef<HTMLCanvasElement>(null);
-    const gainRef = useRef<GainNode | null>(null);
     const tokenRef = useRef(adminSessionToken);
     tokenRef.current = adminSessionToken;
     const signedIn = Boolean(adminSessionToken);
-    const playAudioRef = useRef(playAudio);
     const monitoredChannels = Math.min(2, numChannels);
 
     // Reuse this feed for the pinned service controls without rerendering the transcript at meter speed.
     useEffect(() => {
         if (compactMeter?.current) compactMeter.current.value = Math.max(0, ...levels);
     }, [compactMeter, levels]);
-
-    useEffect(() => {
-        playAudioRef.current = playAudio;
-        if (gainRef.current) gainRef.current.gain.value = playAudio ? 1 : 0;
-    }, [playAudio]);
 
     useEffect(() => {
         const context = canvasRef.current?.getContext('2d');
@@ -75,9 +66,8 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
         setMeterStatus('connecting');
         setLevels([]);
         const output = audioContext.createGain();
-        output.gain.value = playAudioRef.current ? 1 : 0;
+        output.gain.value = 0;
         output.connect(audioContext.destination);
-        gainRef.current = output;
 
         const spectrum = Array.from({ length: monitoredChannels }, () => {
             const analyser = audioContext.createAnalyser();
@@ -121,7 +111,7 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
             ws.binaryType = 'arraybuffer';
             ws.onopen = () => {
                 setMeterStatus('waiting');
-                ws.send(JSON.stringify({ token: accessToken ?? tokenRef.current, is_admin: true }));
+                ws.send(JSON.stringify({ token: accessToken ?? tokenRef.current }));
             };
 
             ws.onmessage = (event) => {
@@ -182,39 +172,17 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
                     return;
                 }
 
-                const refreshToken = browserStorage.getItem('admin_refresh_token');
-                if (authenticationRetried || !refreshToken) {
+                if (authenticationRetried) {
                     setMeterStatus('signIn');
                     return;
                 }
                 authenticationRetried = true;
                 setMeterStatus('reconnecting');
                 try {
-                    if (refreshAccess) {
-                        const refreshed = await refreshAccess();
-                        if (stopped) return;
-                        if (refreshed === null) { setMeterStatus('signIn'); return; }
-                        accessToken = refreshed;
-                        reconnectTimer = setTimeout(connect, 1000);
-                        return;
-                    }
-                    const response = await fetch('/api/admin/refresh', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ refresh_token: refreshToken }),
-                    });
+                    const refreshed = await refreshAccess();
                     if (stopped) return;
-                    if (!response.ok) {
-                        setMeterStatus(response.status === 401 || response.status === 403 ? 'signIn' : 'unavailable');
-                        return;
-                    }
-                    const data = await response.json();
-                    if (stopped) return;
-                    if (typeof data.access_token !== 'string' || !data.access_token) {
-                        setMeterStatus('unavailable');
-                        return;
-                    }
-                    accessToken = data.access_token;
+                    if (!refreshed) { setMeterStatus('signIn'); return; }
+                    accessToken = refreshed;
                     reconnectTimer = setTimeout(connect, 1000);
                 } catch {
                     if (!stopped) setMeterStatus('unavailable');
@@ -317,7 +285,6 @@ export default function AudioVisualizer({ wsEndpoint, adminSessionToken, numChan
             ws.close();
             clearPlayback();
             void audioContext.close();
-            gainRef.current = null;
         };
     }, [wsEndpoint, signedIn, monitoredChannels, numChannels, refreshAccess]);
 

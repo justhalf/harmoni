@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { actionId, ApiError, changedFields, conflictPassage, isUnauthorized, languageLabels, mutation, passagePath, request, servicePath,
-    type Assignment, type Correction, type CorrectionReceipt, type EditorialDraft, type EditorialState, type Passage, type ReviewCase, type Suggestion } from './api';
+    type Assignment, type Correction, type CorrectionReceipt, type Passage, type ReviewCase, type Suggestion } from './api';
 import type { Draft } from './PassageEditor';
 
-export function verifierDraftKey(assignment: Assignment): string {
+function verifierDraftKey(assignment: Assignment): string {
     return `harmoni-verifier-draft-v1:${assignment.service.service_id}:${assignment.assignment_id}`;
 }
 
@@ -43,7 +43,7 @@ export function useVerifierWork({ assignment, onAuthorizedPassage, onRevoked }: 
     const storageKey = verifierDraftKey(assignment);
     const [drafts, setDrafts] = useState(() => readDrafts(storageKey));
     const [published, setPublished] = useState<PublishedCorrection>();
-    const [editorial, setEditorial] = useState<EditorialState>();
+    const [suggestions, setSuggestions] = useState<Suggestion[]>();
     const [reports, setReports] = useState<ReviewCase[]>([]);
     const [flagsChecked, setFlagsChecked] = useState(false);
     const [suggestionError, setSuggestionError] = useState(false);
@@ -51,9 +51,8 @@ export function useVerifierWork({ assignment, onAuthorizedPassage, onRevoked }: 
     const [notice, setNotice] = useState('');
     const [busy, setBusy] = useState(false);
     const inFlight = useRef(false);
-    const editorialRefresh = useRef(0);
+    const suggestionsRefresh = useRef(0);
     const flagsRefresh = useRef(0);
-    const editorialAttempt = useRef<{ payload: string; actionId: string } | undefined>(undefined);
 
     function clearDrafts() {
         try { sessionStorage.removeItem(storageKey); } catch { /* Storage may be disabled. */ }
@@ -79,22 +78,27 @@ export function useVerifierWork({ assignment, onAuthorizedPassage, onRevoked }: 
         });
     }
 
-    async function refreshPrivate(withReports: boolean, signal?: AbortSignal, withEditorial = true) {
+    async function refreshPrivate({ withReports = true, withSuggestions = false, signal }: {
+        withReports?: boolean;
+        withSuggestions?: boolean;
+        signal?: AbortSignal;
+    } = {}) {
         const pending = new AbortController();
         const abort = () => pending.abort();
         if (signal?.aborted) return;
         signal?.addEventListener('abort', abort, { once: true });
         const deadline = window.setTimeout(abort, 8_000);
         const calls: Promise<void>[] = [];
-        if (withEditorial) {
-            const generation = ++editorialRefresh.current;
-            calls.push(request<EditorialState>(`${root}/editorial`, { signal: pending.signal }).then((data) => {
-                if (!signal?.aborted && editorialRefresh.current === generation) {
-                    setEditorial(data);
+        if (withSuggestions) {
+            const generation = ++suggestionsRefresh.current;
+            calls.push(request<{ suggestions: Suggestion[] }>(`${root}/suggestions`, { signal: pending.signal }).then((data) => {
+                if (!Array.isArray(data.suggestions)) throw new Error('Missing suggestions');
+                if (!signal?.aborted && suggestionsRefresh.current === generation) {
+                    setSuggestions(data.suggestions);
                     setSuggestionError(false);
                 }
             }).catch((error: unknown) => {
-                if (!signal?.aborted && editorialRefresh.current === generation) setSuggestionError(true);
+                if (!signal?.aborted && suggestionsRefresh.current === generation) setSuggestionError(true);
                 throw error;
             }));
         }
@@ -159,13 +163,18 @@ export function useVerifierWork({ assignment, onAuthorizedPassage, onRevoked }: 
             suggestion_id: draft.suggestionId,
         } satisfies Correction;
         if (!Object.keys(requestBody.changes).length) return;
+        const refreshTargets = () => {
+            if (requestBody.case_id || requestBody.suggestion_id) {
+                return refreshPrivate({ withReports: Boolean(requestBody.case_id), withSuggestions: Boolean(requestBody.suggestion_id) });
+            }
+        };
         void run(async () => {
             const pending = { ...draft, pending: requestBody };
             if (draft.pending) {
                 try {
                     const receipt = await request<CorrectionReceipt>(`${root}/actions/${encodeURIComponent(requestBody.action_id)}`);
                     applyCorrection(pending, receipt, options.undo);
-                    await refreshPrivate(Boolean(requestBody.case_id));
+                    await refreshTargets();
                     return;
                 } catch (error) {
                     if (!(error instanceof ApiError) || error.status !== 404) throw error;
@@ -180,7 +189,7 @@ export function useVerifierWork({ assignment, onAuthorizedPassage, onRevoked }: 
             try {
                 const receipt = await mutation<CorrectionReceipt>(`${passagePath(serviceId, base.passage_id)}/corrections`, requestBody);
                 applyCorrection(pending, receipt, options.undo);
-                if (requestBody.case_id || requestBody.suggestion_id) await refreshPrivate(Boolean(requestBody.case_id));
+                await refreshTargets();
             } catch (error) {
                 const current = conflictPassage(error);
                 if (current) onAuthorizedPassage(current);
@@ -188,52 +197,12 @@ export function useVerifierWork({ assignment, onAuthorizedPassage, onRevoked }: 
                     putDraft({ ...draft, pending: undefined });
                     setNotice(current ? 'Compare the current wording and reapply your changes.' : 'Publication was refused. Your draft remains in this tab.');
                     if (isUnauthorized(error)) throw error;
-                    if (requestBody.case_id || requestBody.suggestion_id) await refreshPrivate(Boolean(requestBody.case_id));
+                    await refreshTargets();
                 } else {
                     setNotice('Publication is unconfirmed. Check publication before trying again.');
                 }
             }
         }, 'Publication could not be checked. Your draft remains in this tab.');
-    }
-
-    function startEditorial() {
-        void run(async () => {
-            const draft = await mutation<EditorialDraft>(`${root}/editorial/drafts`, { action_id: actionId() });
-            setEditorial((current) => ({ current_edition_id: null, suggestions: [], ...current, draft }));
-            setNotice('Private draft opened.');
-        }, 'Post-service review is unavailable until the sealed transcript is received.');
-    }
-
-    function saveEditorial(draft: Draft) {
-        const active = editorial?.draft;
-        if (!active) return;
-        const changes = changedFields(draft.base, draft.edited);
-        if (!Object.keys(changes).length) return;
-        const payload = {
-            base_revision: draft.editorialRevision ?? active.revision,
-            changes: [{ passage_id: draft.base.passage_id, ...changes }],
-            case_id: draft.caseTarget?.case_id,
-            case_version: draft.caseTarget?.version,
-            suggestion_id: draft.suggestionId,
-        };
-        const key = JSON.stringify({ draft_id: active.draft_id, ...payload });
-        const id = editorialAttempt.current?.payload === key ? editorialAttempt.current.actionId : actionId();
-        void run(async () => {
-            editorialAttempt.current = { payload: key, actionId: id };
-            try {
-                const updated = await mutation<EditorialDraft>(`${root}/editorial/drafts/${encodeURIComponent(active.draft_id)}`, { ...payload, action_id: id }, 'PUT');
-                editorialAttempt.current = undefined;
-                setEditorial((current) => ({ current_edition_id: null, suggestions: [], ...current, draft: updated }));
-                discardDraft(draft.base.passage_id);
-                setNotice(draft.caseTarget ? 'Private draft saved and flag resolved.' : 'Private draft saved.');
-                if (draft.caseTarget || draft.suggestionId) await refreshPrivate(Boolean(draft.caseTarget));
-            } catch (error) {
-                if (!(error instanceof ApiError) || error.status !== 409) throw error;
-                editorialAttempt.current = undefined;
-                await refreshPrivate(Boolean(draft.caseTarget));
-                setNotice('The private draft changed. Review the current wording before saving again.');
-            }
-        }, 'The private draft was not confirmed. Your edit remains in this tab.');
     }
 
     function flag(passage: Passage) {
@@ -242,7 +211,7 @@ export function useVerifierWork({ assignment, onAuthorizedPassage, onRevoked }: 
                 observed_revision: passage.revision, action_id: actionId(), language: null,
             });
             setNotice('Flag added to the private review queue.');
-            await refreshPrivate(true);
+            await refreshPrivate();
         }, 'Flag not confirmed. Check the review queue before retrying.');
     }
 
@@ -254,22 +223,17 @@ export function useVerifierWork({ assignment, onAuthorizedPassage, onRevoked }: 
             flagsRefresh.current += 1;
             setReports((current) => current.map((item) => item.case_id === report.case_id ? { ...item, state } : item));
             feedback(state === 'resolved' ? 'Flag resolved.' : 'Flag dismissed.', true);
-            await refreshPrivate(true);
+            await refreshPrivate();
         }, 'The flag could not be updated. Reopen the queue to check its current status.', feedback);
     }
 
-    function decideSuggestion(suggestion: Suggestion, passage: Passage, decision: 'accept' | 'dismiss', inEditorial: boolean, feedback?: ReviewFeedback) {
+    function decideSuggestion(suggestion: Suggestion, passage: Passage, decision: 'accept' | 'dismiss', feedback?: ReviewFeedback) {
         void run(async () => {
-            const active = inEditorial ? editorial?.draft : null;
-            const payload = { action_id: actionId(), draft_id: active?.draft_id, base_revision: active?.revision };
             try {
-                const result = await mutation<{ passage?: Passage; draft?: EditorialDraft }>(`${root}/editorial/suggestions/${encodeURIComponent(suggestion.suggestion_id)}/${decision}`, payload);
-                if (decision === 'accept' && 'passage' in result && result.passage) onAuthorizedPassage(result.passage);
-                if (decision === 'accept' && result.draft) {
-                    const draft = result.draft;
-                    setEditorial((current) => ({ current_edition_id: null, suggestions: [], ...current, draft }));
-                }
-                const message = decision === 'dismiss' ? 'Suggestion dismissed.' : active ? 'Suggestion saved in the private draft.' : 'Suggestion accepted.';
+                const path = `${root}/suggestions/${encodeURIComponent(suggestion.suggestion_id)}/${decision}`;
+                const result = await mutation<{ passage?: Passage }>(path, { action_id: actionId() });
+                if (decision === 'accept' && result.passage) onAuthorizedPassage(result.passage);
+                const message = decision === 'dismiss' ? 'Suggestion dismissed.' : 'Suggestion accepted.';
                 if (feedback) feedback(message, true);
                 else setNotice(message);
             } catch (error) {
@@ -279,10 +243,10 @@ export function useVerifierWork({ assignment, onAuthorizedPassage, onRevoked }: 
                 putDraft({ base: passage, edited: { ...passage, ...suggestion.changes }, suggestionId: suggestion.suggestion_id });
                 setNotice('The suggested revision is out of date. Compare it with the current wording before publishing.');
             }
-            await refreshPrivate(true);
+            await refreshPrivate({ withReports: false, withSuggestions: true });
         }, 'The suggestion was not updated. Refresh the queue and compare the current revision.', feedback);
     }
 
-    return { drafts, published, editorial, reports, flagsChecked, suggestionError, queueMessage, notice, busy, clearDrafts, putDraft, discardDraft,
-        setNotice, refreshPrivate, publish, startEditorial, saveEditorial, flag, disposition, decideSuggestion };
+    return { drafts, published, suggestions, reports, flagsChecked, suggestionError, queueMessage, notice, busy, clearDrafts, putDraft, discardDraft,
+        setNotice, refreshPrivate, publish, flag, disposition, decideSuggestion };
 }

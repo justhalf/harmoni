@@ -6,29 +6,27 @@
     "scripts": {
         "dev": "vite",
         "build": "tsc && vite build",
-        "lint": "eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
+        "lint": "eslint --config ../shared/eslint.config.mjs src --max-warnings 0",
         "preview": "vite preview",
         "test": "vitest run"
     },
     "dependencies": {
-        "@testing-library/dom": "^10.4.1",
         "qrcode": "^1.5.4",
         "react": "^19.2.4",
         "react-dom": "^19.2.4"
     },
     "devDependencies": {
+        "@testing-library/dom": "^10.4.1",
         "@testing-library/jest-dom": "^6.9.1",
         "@testing-library/react": "^16.3.2",
         "@types/qrcode": "^1.5.6",
         "@types/react": "^19.2.14",
         "@types/react-dom": "^19.2.3",
-        "@typescript-eslint/eslint-plugin": "^8.56.1",
         "@typescript-eslint/parser": "^8.56.1",
         "@vitejs/plugin-react": "^5.1.4",
         "autoprefixer": "^10.4.27",
         "eslint": "^10.0.2",
-        "eslint-plugin-react-hooks": "^7.0.1",
-        "eslint-plugin-react-refresh": "^0.5.2",
+        "eslint-plugin-react-hooks": "^7.1.1",
         "jsdom": "^28.1.0",
         "postcss": "^8.5.6",
         "tailwindcss": "^3.4.19",

@@ -13,7 +13,11 @@ const captions = (count: number): Passage[] => Array.from({ length: count }, (_,
 function geometry(pane: HTMLElement) {
     let top = 0;
     let viewport = 160;
-    const rowHeight = (element: Element) => (element.textContent?.includes('Long correction') ? 140 : 80) + (element.querySelector('[id$="-original"]') ? 96 : 0);
+    // Read each fixture row once per measurement, including any expanded detail.
+    const rowHeight = (element: Element) => {
+        const text = element.textContent ?? '';
+        return (text.includes('Long correction') ? 140 : 80) + (text.includes('Original Indonesian') ? 96 : 0);
+    };
     const height = () => Array.from(pane.children).reduce((sum, row) => sum + rowHeight(row), 0);
     const offset = (element: Element) => {
         let y = -pane.scrollTop;

@@ -54,6 +54,29 @@ $blocks = foreach ($role in @('viewer', 'admin', 'verifier')) {
         'verifier' { 'location ~ ^/(api/admin|ws/admin)(/|$) { return 404; }' }
         'admin' { '' }
     }
+    # The archive may probe the Viewer anonymously. Forward only the trusted
+    # role and origin, never the reader's IP, credentials or request body.
+    $readiness = if ($role -eq 'viewer') {
+        @"
+            if (`$request_method != GET) { return 405; }
+            if (`$request_uri != "/api/booth-ready") { return 400; }
+            if (`$http_content_length !~ "^0?`$") { return 400; }
+            if (`$http_transfer_encoding != "") { return 400; }
+            if (`$http_authorization != "") { return 400; }
+            if (`$http_cookie != "") { return 400; }
+            proxy_pass_request_headers off;
+            proxy_pass_request_body off;
+            proxy_set_header Content-Length "";
+            proxy_set_header Host `$host;
+            proxy_set_header X-Forwarded-Proto `$harmoni_scheme;
+            proxy_set_header X-Harmoni-Origin viewer;
+            proxy_hide_header Set-Cookie;
+            proxy_hide_header Cache-Control;
+            proxy_pass http://127.0.0.1:$backend;
+"@
+    } else {
+        '            return 404;'
+    }
     # Only page requests and their manifests use the switchable site root.
     # The same two markers select all three sites. Hashed assets remain
     # available across changes for already-open tabs and lazy imports.
@@ -100,6 +123,18 @@ $selection
         }
         location = /api/local { return 404; }
         location ^~ /api/local/ { return 404; }
+        location = /api/booth-ready {
+            add_header Cache-Control "no-store" always;
+$readiness
+        }
+        location ^~ /api/booth-ready/ { return 404; }
+        # A detached Worker must never turn an archive request into a SPA
+        # page or forward its passphrase to the local application.
+        location ~ ^/v1(/|`$) {
+            default_type application/json;
+            add_header Cache-Control "no-store" always;
+            return 503 '{"status":"UNAVAILABLE"}';
+        }
         $roleRoutes
         location /api/ {
             proxy_pass http://127.0.0.1:$backend;

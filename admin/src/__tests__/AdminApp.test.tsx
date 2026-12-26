@@ -106,16 +106,13 @@ describe('AdminApp Login', () => {
             ok: true,
             json: () => Promise.resolve({ access_token: 'test-token-123', refresh_token: 'test-refresh-token' }),
         });
-        // Subsequent calls: health + passphrase fetches after login
+        // Service status and passphrase after login.
         mockFetch.mockResolvedValue({
             ok: true,
             json: () => Promise.resolve({
-                status: 'online',
-                soniox_connected: false,
-                soniox_activated: false,
+                run_id: 'run', sequence: 0, service: null,
                 active_clients: 0,
                 active_admins: 0,
-                audio_live: false,
                 active_token: 'blue-ocean-42',
             }),
         });
@@ -150,14 +147,14 @@ describe('AdminApp Login', () => {
             const data = path === '/api/admin/login' ? { access_token: 'admin', refresh_token: 'refresh' }
                 : path === '/api/admin/token' ? { active_token: current }
                 : path === '/api/admin/services' ? { services: [] }
-                : { status: 'standby', sequence: 0, run_id: 'run' };
+                : { sequence: 0, run_id: 'run', service: null };
             return { ok: true, json: async () => data };
         });
         render(<AdminApp />);
         fireEvent.change(screen.getByLabelText('Admin password'), { target: { value: 'fixture' } });
         fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
-        await screen.findByRole('button', { name: 'More' });
         await screen.findByText('first-week');
+        expect(screen.getByRole('button', { name: 'More' })).toBeVisible();
         current = 'next-week';
         fireEvent(document, new Event('visibilitychange'));
         await screen.findByText('next-week');
@@ -186,18 +183,36 @@ describe('AdminApp Login', () => {
         });
     });
 
+    it.each([
+        { status: 404, data: {} },
+        { status: 200, data: { status: 'online' } },
+        { status: 200, data: { run_id: 'run', sequence: 1, service: { state: 'live' } } },
+    ])('keeps controls unavailable without a valid service status ($status, $data)', async ({ status, data }) => {
+        mockFetch.mockImplementation(async (path: string) => {
+            if (path === '/api/admin/service-status') return { ok: status === 200, status, json: async () => data };
+            return { ok: true, json: async () => ({ access_token: 'access', refresh_token: 'refresh', status: 'online' }) };
+        });
+        render(<AdminApp />);
+        fireEvent.change(screen.getByLabelText('Admin password'), { target: { value: 'fixture' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+        expect(await screen.findByText('Waiting to reconnect to the host…')).toBeVisible();
+        expect(screen.queryByRole('button', { name: /^(Start|End) session$/ })).toBeNull();
+        expect(mockFetch.mock.calls.some(([url]) => url === '/health' || url === '/api/admin/session/toggle')).toBe(false);
+    });
+
     it('keeps the service in standby when the server rejects the start request', async () => {
         mockFetch.mockImplementation(async (url) => {
             if (url === '/api/admin/session/toggle') return { ok: false, status: 503 };
+            if (url === '/api/admin/services') return { ok: true, json: async () => ({ service_id: 'ku1', state: 'prepared' }) };
             return {
                 ok: true,
                 json: async () => ({
                     access_token: 'test-access-token',
                     refresh_token: 'test-refresh-token',
                     active_token: 'blue-ocean-42',
-                    audio_live: true,
-                    soniox_activated: false,
-                    caption_state: 'standby',
+                    run_id: 'run', sequence: 1, service: null,
+                    input: { last_frame_at: Date.now() / 1000 },
+                    captions: { caption_state: 'standby' },
                 }),
             };
         });
@@ -284,7 +299,8 @@ describe('AdminApp Login', () => {
         await waitFor(() => expect(mockFetch.mock.calls.filter(([url]) => url === '/api/admin/session/toggle')).toHaveLength(1));
         const sent = mockFetch.mock.calls.find(([url]) => url === '/api/admin/session/toggle');
         expect(JSON.parse(String(sent?.[1].body))).toMatchObject({
-            service_id: 'ku1', expected_input: source, allow_end_rehearsal: true, expected_sequence: 2,
+            active: true, run_id: 'run', service_id: 'ku1', action_id: expect.any(String),
+            expected_input: source, allow_end_rehearsal: true, expected_sequence: 2,
         });
     });
 
@@ -292,7 +308,7 @@ describe('AdminApp Login', () => {
         mockFetch.mockResolvedValue({ ok: true, json: async () => ({
             access_token: 'access', refresh_token: 'refresh', active_token: 'current', run_id: 'run', sequence: 4,
             service: { name: 'KU2', service_id: 's2', state: 'live', day: '2026-12-12' },
-            captions: { caption_state: 'live' }, audio_live: true, input: { signal: 'quiet' },
+            captions: { caption_state: 'live' }, input: { signal: 'quiet' },
             recording_outcomes: [
                 { service_id: 's1', service_name: 'KU1', state: 'failed', problem: 'missing', retryable: false },
                 { service_id: 's2', service_name: 'KU2', state: 'recording' },
@@ -354,7 +370,21 @@ describe('AdminApp Login', () => {
         expect(more).toHaveAttribute('aria-expanded', 'false');
     });
 
-    it('includes waiting listeners in the displayed total once, and supports older hosts', async () => {
+    it('ends only the confirmed service in the current run', async () => {
+        const { more } = await openWorkspace(true);
+        fireEvent.click(more);
+        fireEvent.click(screen.getByRole('button', { name: 'End session' }));
+        const prompt = await screen.findByRole('dialog', { name: 'End KU1?' });
+        fireEvent.click(within(prompt).getByRole('button', { name: 'End session' }));
+        await waitFor(() => {
+            const sent = mockFetch.mock.calls.find(([url]) => url === '/api/admin/session/toggle');
+            expect(JSON.parse(String(sent?.[1].body))).toEqual({
+                active: false, service_id: 'ku1', run_id: 'booth-run', expected_sequence: 1, action_id: expect.any(String),
+            });
+        });
+    });
+
+    it('includes waiting listeners in the displayed total once', async () => {
         await openWorkspace(false, { active_clients: 5, waiting_clients: 2 });
         const audience = screen.getByRole('region', { name: 'Audience passphrase' });
         expect(within(audience).getByText('5 listeners (2 waiting)')).toBeVisible();
@@ -373,6 +403,75 @@ describe('AdminApp Login', () => {
         await openWorkspace(false, { service, services, service_day: { closed_at: 1797000000 } });
         expect(screen.getByRole('combobox', { name: 'Service' })).toHaveValue('KU1');
         expect(screen.queryByText(/Waiting for KU2/)).toBeNull();
+    });
+
+    it.each(['KU1', 'KU2'])('resumes %s by ID without starting the suggested next service', async name => {
+        const service = { name, service_id: 'ended-service', state: 'ended', day: '2026-12-12' };
+        const { more } = await openWorkspace(false, { service, sequence: 6, can_resume: true });
+        fireEvent.click(more);
+        expect(screen.getByRole('combobox', { name: 'Service' })).toHaveValue(name === 'KU1' ? 'KU2' : 'KU1');
+        const resume = screen.getByRole('button', { name: `Resume ${name}` });
+        mockFetch.mockImplementation(async path => ({
+            ok: true, json: async () => path === '/api/admin/service-status'
+                ? { run_id: 'booth-run', sequence: 7, service: { ...service, state: 'live' }, can_resume: false }
+                : {},
+        }));
+        fireEvent.click(resume);
+        expect(resume).toBeDisabled();
+        expect(await screen.findByRole('heading', { name })).toBeVisible();
+        expect(screen.queryByRole('button', { name: /Resume/ })).toBeNull();
+        expect(mockFetch.mock.calls.some(([url]) => url === '/api/admin/services')).toBe(false);
+        const commands = mockFetch.mock.calls.filter(([url]) => url === '/api/admin/session/toggle');
+        expect(commands).toHaveLength(1);
+        expect(JSON.parse(commands[0][1].body)).toEqual({
+            active: true, resume: true, run_id: 'booth-run', service_id: service.service_id, expected_sequence: 6,
+            action_id: expect.any(String), expected_input: null, allow_end_rehearsal: false,
+        });
+    });
+
+    it('offers Resume only for an eligible ended KU confirmed by the booth', async () => {
+        const service = { name: 'KU1', service_id: 'first', state: 'ended', day: '2026-12-12' };
+        await openWorkspace(false, { service, can_resume: false });
+        expect(screen.queryByRole('button', { name: /Resume/ })).toBeNull();
+        cleanup();
+        await openWorkspace(false, { service: { ...service, state: 'interrupted' }, can_resume: true });
+        expect(screen.queryByRole('button', { name: /Resume/ })).toBeNull();
+    });
+
+    it('reviews public audio before Resume and rejects a stale confirmation for the same KU', async () => {
+        const source = 'file:Reading.wav';
+        const ended = {
+            run_id: 'booth-run', sequence: 6, can_resume: true, rehearsal_active: true,
+            service: { name: 'KU2', service_id: 'current', state: 'ended', day: '2026-12-12' },
+            input: { index: source }, active_device_index: source, audio_files: ['Reading.wav'],
+        };
+        const timers = vi.spyOn(window, 'setInterval');
+        try {
+            const { more } = await openWorkspace(false, ended);
+            fireEvent.click(more);
+            const resume = screen.getByRole('button', { name: 'Resume KU2' });
+            fireEvent.click(resume);
+            const dialog = await screen.findByRole('dialog', { name: 'Resume KU2 publicly with Reading.wav?' });
+            expect(dialog).toHaveTextContent('private rehearsal will end');
+            fireEvent.click(within(dialog).getByRole('button', { name: 'Keep rehearsing' }));
+            fireEvent.click(resume);
+            const poll = timers.mock.calls.find(([, delay]) => delay === 2500)?.[0];
+            if (typeof poll !== 'function') throw new Error('Missing status poll');
+            mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ ...ended, sequence: 9 }) });
+            await act(async () => { poll(); });
+            fireEvent.click(screen.getByRole('button', { name: 'Resume KU2 publicly' }));
+            expect(screen.getByText(/The service or audio input changed/)).toBeVisible();
+            expect(mockFetch.mock.calls.some(([url]) => url === '/api/admin/session/toggle')).toBe(false);
+            fireEvent.click(resume);
+            fireEvent.click(screen.getByRole('button', { name: 'Resume KU2 publicly' }));
+            await waitFor(() => expect(resume).toBeEnabled());
+            const sent = mockFetch.mock.calls.find(([url]) => url === '/api/admin/session/toggle');
+            expect(JSON.parse(String(sent?.[1].body))).toMatchObject({
+                resume: true, service_id: 'current', expected_sequence: 9, expected_input: source, allow_end_rehearsal: true,
+            });
+        } finally {
+            timers.mockRestore();
+        }
     });
 
     it('only suggests KU2 on the same day and keeps a manual selection across status polls', async () => {

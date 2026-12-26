@@ -1,12 +1,15 @@
 """Exercise the packaged helper with synthetic samples, never a real input."""
 
 import io
+import os
 import runpy
 import sys
 import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
+
+assert not os.environ.get("HARMONI_D1_PROFILE"), "Audio helper inherited archive settings"
 
 paInt16 = 8
 NAMES = ("Mixer \u03bb", "Busy", "Unplugged")

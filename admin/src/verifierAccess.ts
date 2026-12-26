@@ -25,13 +25,13 @@ export interface Invitation extends Verifier {
 export interface Handoff extends Invitation {
     verification_code: string;
 }
-export interface Device {
+interface Device {
     session_id: string;
     created_at: number;
     expires_at: number | null;
     revoked_at?: number | null;
 }
-export interface Assignment extends Verifier {
+interface Assignment extends Verifier {
     assignment_id: string;
     accepted_at: number;
     revoked_at?: number | null;
@@ -45,10 +45,6 @@ export interface AccessRecords {
     can_invite: boolean;
     verifier_base_url?: string;
     issuing_available?: boolean;
-    archive_sync_pending?: boolean;
-    authority_pending?: boolean;
-    authority_unavailable?: boolean;
-    authority?: 'transfer_pending' | 'archive_unavailable' | 'archive';
 }
 export interface VerifierUsage extends Verifier {
     can_delete: boolean;
@@ -59,7 +55,6 @@ export interface VerifierUsage extends Verifier {
         name: string;
         active_assignment: boolean;
         pending_invitation: boolean;
-        prior_assignment: boolean;
     }[];
 }
 export interface PersonAccess {

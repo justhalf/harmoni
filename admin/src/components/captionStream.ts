@@ -13,8 +13,6 @@ export interface CaptionSpan {
     start_ms?: number;
     end_ms?: number;
     sessionStartedAt?: number;
-    isLineBreak?: boolean;
-    isSystemMessage?: boolean;
     changed?: Array<'id' | 'en'>;
 }
 
@@ -34,7 +32,6 @@ export function readCaptionBatch(
         if (token.text === '<end>' || token.text === '<fin>') {
             if (token.is_final && span) {
                 if (changed) spans.push(span);
-                spans.push({ id: createId(), orig: '', en: '', isLineBreak: true, sessionStartedAt });
                 span = null;
                 changed = false;
             }
@@ -95,7 +92,7 @@ export function generateSrt(spans: CaptionSpan[], language: 'en' | 'orig') {
 
     for (const span of spans) {
         const text = span[language].trim();
-        if (span.isLineBreak || span.isSystemMessage || !text || text === '<end>') continue;
+        if (!text) continue;
 
         const startMs = Math.max(0, Math.round(span.start_ms ?? fallbackStart));
         const endMs = Math.max(startMs + 1, Math.round(span.end_ms ?? (startMs + Math.max(1000, text.length * 50))));

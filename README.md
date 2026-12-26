@@ -42,7 +42,7 @@ The screenshots use excerpts from [Pdt. Martus’s sermon on giving](audio_sampl
 
 The AV operator can rehearse privately with the mixer or a recording before starting KU1. During the service, the dashboard shows both languages side by side, the input level, recording status and listener count. The operator can also invite verifiers and share the audience passphrase.
 
-Use one Admin tab per site in each browser profile. Refreshing the active tab keeps it in control. If you close it, the next waiting tab opens automatically. Other devices can still sign in independently.
+Use one Admin tab per site in each browser profile. A prompt refresh normally keeps it in control when Web Locks and storage are available. If you close it, the next waiting tab opens automatically. Other devices can still sign in independently.
 
 ![Desktop Admin Dashboard with the sermon recording selected, bilingual captions, an audio meter and the audience passphrase masked](.github/images/admin-desktop.png)
 
@@ -70,12 +70,14 @@ Panel previews use simulated service data. Fonts and window styling vary by syst
 
 ### Install on a Windows booth PC
 
-1. Get the x64 installer and matching SHA-256 checksum from [Windows releases](https://github.com/justhalf/harmoni/releases). For pre-release testing, use the [Windows package workflow artifacts](https://github.com/justhalf/harmoni/actions/workflows/windows-package.yml).
+Use a clean Windows installation and a fresh Harmoni database. This pilot does not support upgrading or migrating data from PR #3 or earlier test builds. Leave the online archive off.
+
+1. For rehearsal, use the x64 installer and matching SHA-256 checksum from the candidate’s [Windows package workflow artifacts](https://github.com/justhalf/harmoni/actions/workflows/windows-package.yml). For a qualified stable release, use [Windows releases](https://github.com/justhalf/harmoni/releases).
 2. Sign in to the booth’s AV account, verify the checksum and run the installer. At **Installation complete**, choose **Finish** to open the Control Panel.
 3. Choose **Continue setup**. Configure the Cloudflare tunnel, Admin password, Soniox project key and region, recording folder and mixer input.
 4. Run **Test locally**, then **Start server** and **See public links → Test public links**. Rehearse with a phone on a separate network before the first service.
 
-[Windows setup](docs/windows-setup.md) · [Maintainer runbook](docs/maintainer-runbook.md) · [Releases and updates](docs/releases-and-migration.md)
+[Windows setup](docs/windows-setup.md) · [Clean installation and archive policy](docs/booth-archive.md) · [Maintainer runbook](docs/maintainer-runbook.md) · [Releases and updates](docs/releases-and-migration.md)
 
 ## Architecture
 
@@ -87,14 +89,14 @@ flowchart LR
     Booth <-->|HTTP and WebSockets| Proxy["nginx"]
     Proxy <--> Tunnel["Cloudflare Tunnel"]
     Tunnel <--> Apps["Viewer, Admin and Verifier"]
-    Booth -.-> Archive["Optional hosted archive"]
+    Booth -.-> D1["Optional private D1 backups"]
 ```
 
 The Windows controller manages the local server, nginx and the tunnel. Each React app has its own address. When a reader reconnects, the server can replay missed passages and corrections for that service. The booth saves the recording and timed subtitles locally.
 
-Access after the booth shuts down requires a separate archive. Post-service editing depends on a confirmed handoff. Email delivery of bilingual PDFs also requires a configured mail service and the reader’s consent.
+The booth works with the online archive off. Once hosting stops, new visits cannot load the transcript. The optional D1 connection stores private backups. Public access after shutdown, post-service editing and PDF delivery are planned for a later release.
 
-[Live service protocol](docs/live-service-protocol.md) · [Control Panel integration](docs/control-panel-integration.md) · [Hosted review and delivery](docs/hosted-review-and-delivery.md)
+[Live service protocol](docs/live-service-protocol.md) · [Control Panel integration](docs/control-panel-integration.md) · [Private D1 intake](cloudflare/README.md)
 
 ## Developer setup
 
@@ -112,7 +114,8 @@ python -m pytest -q tests
 Pop-Location
 
 foreach ($app in 'client', 'admin', 'verifier') {
-    npm.cmd --prefix $app ci --legacy-peer-deps
+    npm.cmd --prefix $app ci
+    npm.cmd --prefix $app run lint
     npm.cmd --prefix $app test
     npm.cmd --prefix $app run build
 }

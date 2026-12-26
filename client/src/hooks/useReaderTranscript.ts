@@ -2,16 +2,15 @@ import { useEffect, useRef, useState } from 'react';
 import {
     orderedPassages, readerRequest, readTabValue, ReaderRequestError, resolveReader, saveTabValue, servicePath,
 } from '../readerProtocol';
-import type { CaptionState, Edition, Passage, Service, Snapshot, StreamMessage } from '../readerProtocol';
+import type { CaptionState, Passage, Service, Snapshot, StreamMessage } from '../readerProtocol';
 
 interface SavedSnapshot extends Snapshot {
     savedAt: number;
-    edition: Edition | null;
     previous?: ReaderTranscript['previous'];
     corrections?: ReaderTranscript['corrections'];
 }
 
-export interface ReaderTranscript {
+interface ReaderTranscript {
     serviceId: string;
     passages: Passage[];
     previous: Record<string, Passage>;
@@ -19,7 +18,6 @@ export interface ReaderTranscript {
     draft: { id: string; en: string };
     status: 'connecting' | CaptionState;
     lastReceived: number | null;
-    edition: Edition | null;
     storagePending: boolean;
 }
 
@@ -27,17 +25,21 @@ const emptyDraft = { id: '', en: '' };
 const cacheLifetime = 24 * 60 * 60 * 1000;
 const emptyTranscript = (serviceId: string): ReaderTranscript => ({
     serviceId, passages: [], previous: {}, corrections: [], draft: emptyDraft, status: 'connecting',
-    lastReceived: null, edition: null, storagePending: false,
+    lastReceived: null, storagePending: false,
 });
 
-export const readerCacheKey = (serviceId: string) => `harmoni-reader-v2:${serviceId}`;
+export const readerCacheKey = (serviceId: string) => `harmoni-reader-v3:${serviceId}`;
 
 export function cachedReaderSnapshot(serviceId: string): SavedSnapshot | null {
-    const snapshot = readTabValue<SavedSnapshot>(readerCacheKey(serviceId));
-    return snapshot?.service?.service_id === serviceId && Array.isArray(snapshot.passages) &&
-        Number.isSafeInteger(snapshot.cursor) && snapshot.cursor >= 0 &&
-        Number.isFinite(snapshot.savedAt) && Date.now() - snapshot.savedAt <= cacheLifetime
-        ? snapshot : null;
+    const key = readerCacheKey(serviceId);
+    const snapshot = readTabValue<SavedSnapshot>(key);
+    if (!snapshot) return null;
+    const age = Date.now() - snapshot.savedAt;
+    if (snapshot.service?.service_id === serviceId && ['live', 'ending', 'ended'].includes(snapshot.service.state) &&
+        Array.isArray(snapshot.passages) && Number.isSafeInteger(snapshot.cursor) && snapshot.cursor >= 0 &&
+        Number.isFinite(snapshot.savedAt) && age >= 0 && age < cacheLifetime) return snapshot;
+    saveTabValue(key, null);
+    return null;
 }
 
 function snapshotChanges(current: ReaderTranscript, passages: Passage[]) {
@@ -60,7 +62,7 @@ interface Options {
     available: boolean;
     live: boolean;
     offline: boolean;
-    onAccessLost: (serviceId: string) => void;
+    onAccessLost: () => void;
     onService: (service: Service) => void;
     onNewEnglish: (text: string) => void;
     onInterruption: () => void;
@@ -70,25 +72,27 @@ export default function useReaderTranscript(options: Options) {
     const { service, available, live, offline } = options;
     const serviceId = available ? service?.service_id : undefined;
     const callbacks = useRef(options);
+    const latest = useRef<SavedSnapshot | null>(null);
     const [transcript, setTranscript] = useState(() => emptyTranscript(''));
 
     useEffect(() => { callbacks.current = options; }, [options]);
 
     useEffect(() => {
+        // Keep the same reading position and cursor across End and Resume even
+        // when the browser can't fit the transcript in session storage.
+        if (latest.current?.service.service_id !== serviceId) latest.current = null;
         if (!serviceId) return;
         let disposed = false;
         let socket: WebSocket | undefined;
         let retryTimer: number | undefined;
-        let pollTimer: number | undefined;
         let failures = 0;
         let cursor: number | null = null;
         let recovering = true;
         let current = emptyTranscript(serviceId);
         let currentService = callbacks.current.service;
-        let edition: Edition | null = null;
+        let replayedService: Service | undefined;
         const abortController = new AbortController();
-        const cache = cachedReaderSnapshot(serviceId);
-        const cachedEdition = cache?.edition ?? null;
+        const cache = latest.current ?? cachedReaderSnapshot(serviceId);
 
         const publish = (next: ReaderTranscript) => {
             if (disposed) return;
@@ -97,19 +101,19 @@ export default function useReaderTranscript(options: Options) {
         };
 
         const persist = () => {
-            if (!currentService || cursor === null || disposed || offline) return;
-            saveTabValue(readerCacheKey(serviceId), {
+            if (!currentService || cursor === null || disposed || offline || currentService.state === 'interrupted') return;
+            latest.current = {
                 service: currentService, cursor, passages: current.passages,
-                savedAt: current.lastReceived ?? Date.now(), edition,
+                savedAt: current.lastReceived ?? Date.now(),
                 previous: current.previous, corrections: current.corrections,
-            } satisfies SavedSnapshot);
+            };
+            saveTabValue(readerCacheKey(serviceId), latest.current);
         };
 
         if (cache) {
             cursor = cache.cursor;
-            edition = cachedEdition;
             publish({
-                ...current, status: 'reconnecting', passages: cache.passages, lastReceived: cache.savedAt, edition,
+                ...current, status: 'reconnecting', passages: cache.passages, lastReceived: cache.savedAt,
                 previous: cache.previous ?? {}, corrections: cache.corrections ?? [],
             });
         } else {
@@ -117,9 +121,8 @@ export default function useReaderTranscript(options: Options) {
         }
 
         const denied = () => {
-            saveTabValue(readerCacheKey(serviceId), null);
             callbacks.current.onInterruption();
-            callbacks.current.onAccessLost(serviceId);
+            callbacks.current.onAccessLost();
             publish(emptyTranscript(serviceId));
         };
 
@@ -128,13 +131,20 @@ export default function useReaderTranscript(options: Options) {
             callbacks.current.onService(next);
         };
 
+        const applyTransition = (next: Service) => {
+            notifyService(next);
+            if (next.state === 'ended' || next.state === 'interrupted') {
+                callbacks.current.onInterruption();
+                publish({ ...current, status: 'ended', draft: emptyDraft, lastReceived: Date.now() });
+            }
+        };
+
         const acceptSnapshot = (snapshot: Snapshot, resetCursor = false) => {
             if (disposed || snapshot.service.service_id !== serviceId || !Number.isSafeInteger(snapshot.cursor)) return;
             if (!resetCursor && cursor !== null && snapshot.cursor < cursor) return;
             notifyService(snapshot.service);
             const advanced = cursor !== snapshot.cursor;
             cursor = snapshot.cursor;
-            if (edition) return;
             const passages = orderedPassages(snapshot.passages);
             publish({
                 ...current,
@@ -152,25 +162,6 @@ export default function useReaderTranscript(options: Options) {
                 signal: abortController.signal,
             });
             acceptSnapshot(snapshot);
-        };
-
-        const loadEdition = async () => {
-            try {
-                const next = await readerRequest<Edition>(servicePath(serviceId, 'editions/current'), {
-                    signal: abortController.signal,
-                });
-                if (disposed || next.service_id !== serviceId || next.edition_id === edition?.edition_id) return;
-                edition = next;
-                const passages = orderedPassages(next.passages);
-                const changes = snapshotChanges(current, passages);
-                publish({
-                    ...current, ...changes, passages, edition, status: 'ended', lastReceived: Date.now(),
-                });
-                persist();
-            } catch (error) {
-                if (error instanceof ReaderRequestError && [401, 403].includes(error.status)) denied();
-                // A live booth may not have a hosted edition endpoint or published receipt.
-            }
         };
 
         const handleStreamEvent = (event: StreamMessage) => {
@@ -191,32 +182,28 @@ export default function useReaderTranscript(options: Options) {
                 });
                 return;
             }
-            if (event.caption_state) {
-                if (event.caption_state !== 'live') callbacks.current.onInterruption();
-                publish({
-                    ...current, status: event.caption_state,
-                    draft: event.caption_state === 'live' ? current.draft : emptyDraft,
-                });
-                return;
-            }
-            if (event.type === 'ready' || event.type === 'caught_up') {
+            if (event.type === 'ready') {
                 recovering = false;
+                if (replayedService) {
+                    applyTransition(replayedService);
+                    replayedService = undefined;
+                    persist();
+                }
                 return;
             }
             if (event.cursor === undefined || !Number.isSafeInteger(event.cursor)) return;
             if (cursor !== null && event.cursor <= cursor) return;
-            if (cursor === null || event.cursor !== cursor + 1 || event.gap) {
+            if (cursor === null || event.cursor !== cursor + 1) {
                 cursor = null;
                 socket?.close(4000, 'Snapshot required');
                 return;
             }
             cursor = event.cursor;
             if (event.service) {
-                notifyService(event.service);
-                if (event.service.state === 'ended' || event.service.state === 'interrupted') {
-                    callbacks.current.onInterruption();
-                    publish({ ...current, status: 'ended', draft: emptyDraft, lastReceived: Date.now() });
-                }
+                // A reconnect may replay End and Resume together. Closing the
+                // socket at the historical End would discard the rest of replay.
+                if (event.replay && event.service.state !== 'interrupted') replayedService = event.service;
+                else applyTransition(event.service);
             }
             const passage = event.passage;
             if (passage) {
@@ -239,7 +226,7 @@ export default function useReaderTranscript(options: Options) {
         const connect = async (reauthorize: boolean) => {
             if (disposed) return;
             try {
-                if (reauthorize) {
+                if (reauthorize && live) {
                     const resolved = await resolveReader({ service_id: serviceId }, abortController.signal);
                     if (disposed) return;
                     if (resolved.phase === 'auth' || resolved.service?.service_id !== serviceId) {
@@ -249,10 +236,12 @@ export default function useReaderTranscript(options: Options) {
                     notifyService(resolved.service);
                     if (resolved.phase !== 'live') return;
                 }
-                if (cursor === null) await loadSnapshot();
-                if (disposed) return;
+                // A closed service needs one final booth snapshot, even after a live cursor was saved.
+                if (!live || cursor === null) await loadSnapshot();
+                if (disposed || !live || currentService?.state === 'ended' || currentService?.state === 'interrupted') return;
 
                 recovering = true;
+                replayedService = undefined;
                 const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
                 const connection = new WebSocket(`${scheme}//${location.host}/ws/listen`);
                 socket = connection;
@@ -292,29 +281,12 @@ export default function useReaderTranscript(options: Options) {
             retryTimer = window.setTimeout(() => void connect(true), delay);
         };
 
-        const pollArchive = async () => {
-            try {
-                if (!edition) await loadSnapshot();
-                await loadEdition();
-            } catch (error) {
-                if (disposed) return;
-                if (error instanceof ReaderRequestError && [401, 403].includes(error.status)) denied();
-                else publish({ ...current, status: 'reconnecting' });
-            } finally {
-                if (!disposed) pollTimer = window.setTimeout(() => void pollArchive(), 8_000);
-            }
-        };
-
-        if (!offline) {
-            if (live) void connect(false);
-            else void pollArchive();
-        }
+        if (!offline) void connect(false);
 
         return () => {
             disposed = true;
             abortController.abort();
             window.clearTimeout(retryTimer);
-            window.clearTimeout(pollTimer);
             socket?.close();
         };
     }, [serviceId, live, offline]);

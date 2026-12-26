@@ -197,7 +197,7 @@ async def test_private_rehearsal_mp3_decoding_and_lossless_clip_share_native_tim
 
 
 @pytest.mark.asyncio
-async def test_long_stereo_clip_is_bounded_for_private_archive_transfer() -> None:
+async def test_long_stereo_clip_has_bounded_response_size() -> None:
     rate = 48000
     source = np.zeros((rate * 25, 2), dtype="<i2")
     segment = await save_segment(rate, source)

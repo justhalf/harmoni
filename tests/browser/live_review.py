@@ -265,7 +265,7 @@ def check_resume(reader: Page, sockets: list[tuple[WebSocketRoute, WebSocketRout
     print("Viewer retained the correction and received the missed caption once after reconnecting.")
 
 
-def check_end(first: Page, second: Page, reader: Page, main: ModuleType) -> dict[str, str]:
+def check_end(first: Page, second: Page, reader: Page, main: ModuleType) -> None:
     sid = main.session_state.current_service_id
     main.store.begin_end(sid, action_id="stop")
     main.store.end_service(sid, action_id="stop")
@@ -276,36 +276,21 @@ def check_end(first: Page, second: Page, reader: Page, main: ModuleType) -> dict
     expect(reader.locator("header [role=status]")).to_contain_text("Service ended")
     expect(reader.get_by_role("button", name=re.compile("PDF|email"))).to_have_count(0)
     capture(reader, "viewer-ended-phone")
-    with second.expect_response(f"**/services/{sid}/editorial") as state:
-        second.reload()
-    assert state.value.ok and not main.store.archive_enabled
-    assert state.value.json()["ready"] is False
-    review = second.get_by_role("region", name="Post-service errata")
-    expect(review).to_be_visible()
-    # Allow the availability request to settle before inspecting either the
-    # original RC16 failure or its corrected read-only explanation.
-    expect(review.get_by_role("status")).not_to_contain_text("Checking post-service")
-    expect(button(second, "Open private draft")).to_have_count(0)
+    second.reload()
+    ended = "Live editing has ended. This transcript is read-only."
+    for page in (first, second):
+        expect(page.get_by_text(ended, exact=True)).to_be_visible()
+        expect(button(page, "Open private draft")).to_have_count(0)
+        expect(page.get_by_role("region", name="Reader edition")).to_have_count(0)
     capture(second, "verifier-ended-phone")
-    findings = {}
-    if review.get_by_text("Open a private draft to preview the reader edition.").is_visible():
-        findings["H03"] = "Reloaded Verifier directs the reviewer to open an unavailable private draft."
-    if review.get_by_text("Sealed transcript or eligibility handoff pending.").is_visible():
-        findings["H04"] = "Verifier reports a pending handoff when this booth has no archive."
-    if not findings:
-        ended = "Live editing has ended. Post-service editing is unavailable for this service."
-        expect(first.get_by_text(ended, exact=True)).to_be_visible()
-        expect(review.get_by_text(ended, exact=True)).to_be_visible()
-        expect(second.get_by_role("region", name="Reader edition")).to_have_count(0)
-        second.get_by_role("button", name=re.compile("Let us pray")).click()
-        expect(button(second, "Edit passage")).to_have_count(0)
-        expect(button(second, "Publish correction")).to_have_count(0)
-    return findings
+    second.get_by_role("button", name=re.compile("Let us pray")).click()
+    expect(button(second, "Edit passage")).to_have_count(0)
+    expect(button(second, "Publish correction")).to_have_count(0)
 
 
 def exercise(
     browser: Browser, main: ModuleType, port: int, first_code: str, segment_id: str, failures: list[str],
-) -> tuple[Page, Page, dict[str, str]]:
+) -> tuple[Page, Page]:
 
     def workspace(phone: bool = False) -> Page:
         page = browser.new_page(
@@ -359,7 +344,8 @@ def exercise(
     assert set(passages[additional]["changed"]) == {"id", "en"}
     check_resume(reader, sockets, main)
     assert not failures, failures
-    return reader, first, check_end(first, second, reader, main)
+    check_end(first, second, reader, main)
+    return reader, first
 
 
 def check_shutdown(browser: Browser, reader: Page, verifier: Page) -> dict[str, str]:
@@ -405,8 +391,8 @@ if __name__ == "__main__":
             browser = playwright.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
             stack.callback(browser.close)
             errors = []
-            reader, verifier, findings = exercise(browser, main, port, code, segment, errors)
-        findings.update(check_shutdown(browser, reader, verifier))
+            reader, verifier = exercise(browser, main, port, code, segment, errors)
+        findings = check_shutdown(browser, reader, verifier)
         assert not errors, errors
     if findings:
         print("FAIL", *sorted(findings), flush=True)

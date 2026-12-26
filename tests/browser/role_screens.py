@@ -157,12 +157,11 @@ def exercise(admin: Page, reader: Page, verifier: Page, invitation: str) -> None
         expect(admin.get_by_role("alert").filter(has_text="Retry export").first).to_be_visible()
         capture(admin, "admin-recovery")
     verifier.reload()
-    expect(verifier.get_by_role("region", name="Post-service errata")).to_be_visible()
+    expect(verifier.get_by_text("Live editing has ended. This transcript is read-only.", exact=True)).to_be_visible()
     capture(verifier, "verifier-ended")
 
 
 def run(device: str) -> None:
-    os.environ["HARMONI_EMAIL_SERVICES"] = ""
     expect.set_options(timeout=10_000)
     with booth() as (port, invitation), sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))

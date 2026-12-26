@@ -8,9 +8,29 @@ $script:JournalPath = Join-Path $OperatorRoot 'resources.json'
 $script:HealthLogPath = Join-Path $OperatorRoot 'health.log'
 $script:PowerShellPath = Join-Path $PSHOME 'powershell.exe'
 $script:Sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-$script:PipeName = "GpbbHarmoni-$($Sid.Value)"
-$script:MutexName = "Global\$PipeName"
+# Keep the lock stable across releases, even if the pipe protocol changes.
+$script:ControllerName = "GpbbHarmoni-$($Sid.Value)"
+$script:MutexName = "Global\$ControllerName"
+$script:PipeName = $ControllerName
 $script:PythonPath = Join-Path $InstallRoot 'runtime/python.exe'
+
+function Enter-HarmoniMutex([string]$Name, [int]$WaitMilliseconds = 0) {
+    $mutex = [Threading.Mutex]::new($false, $Name)
+    $held = $false
+    try {
+        try { $held = $mutex.WaitOne($WaitMilliseconds) }
+        catch [Threading.AbandonedMutexException] { $held = $true }
+        if ($held) { return $mutex }
+    } finally {
+        if (-not $held) { $mutex.Dispose() }
+    }
+}
+
+function Exit-HarmoniMutex($Mutex) {
+    if ($Mutex) {
+        try { $Mutex.ReleaseMutex() } finally { $Mutex.Dispose() }
+    }
+}
 
 function Read-JsonFile([string]$Path) {
     if (Test-Path -LiteralPath $Path) { Get-Content -Raw -Encoding UTF8 -LiteralPath $Path | ConvertFrom-Json }
@@ -68,6 +88,58 @@ function New-PrivateInvitationKey {
     }
 }
 
+# Discard inherited cloud settings, including credentials from old installations.
+# Only a verified DPAPI profile can be injected into the production runtime.
+function Clear-BoothArchiveEnvironment($Start) {
+    foreach ($key in @($Start.EnvironmentVariables.Keys)) {
+        if ($key -match '^(HARMONI_(D1_|ARCHIVE_|MAIL_|EMAIL_|PRODUCER_|LOCAL_PROBE)|CLOUDFLARE_|D1_|CF_API_|PHRASE_KEY$|SNAPSHOT_KEY$|RECEIPT_KEY$|RESEND_)') {
+            $Start.EnvironmentVariables.Remove($key)
+        }
+    }
+}
+
+function Read-BoothArchiveProfile($Saved) {
+    if (-not $Saved.secret) { return }
+    try {
+        $plain = Read-ProfilePrivateValue $Saved.secret
+        if (-not $plain) { return }
+        $config = ConvertFrom-Json -InputObject $plain -ErrorAction Stop
+        if ($config.account_id -ceq $Saved.account_id -and $config.database_id -ceq $Saved.database_id -and
+            $config.host_id -ceq $Saved.host_id -and $config.token -and $Saved.checked_at) { return $config }
+    } catch { } # An unreadable profile must never block live hosting.
+}
+
+function Start-BoothArchiveHelper([ValidateSet('check','status','sync')][string]$Action, $Body) {
+    $start = [Diagnostics.ProcessStartInfo]::new($PythonPath, "-m archive_cli $Action")
+    $start.WorkingDirectory = Join-Path $InstallRoot 'server'
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.StandardOutputEncoding = [Text.Encoding]::UTF8
+    Clear-BoothArchiveEnvironment $start
+    $start.EnvironmentVariables['PYTHONUTF8'] = '1'
+    $start.EnvironmentVariables['HARMONI_DATA_DIR'] = Join-Path $OperatorRoot 'data'
+    # Configuration travels over a private stdin pipe, never the command
+    # line. Drain stderr without copying process output into the health log.
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $process.BeginErrorReadLine()
+        $result = $process.StandardOutput.ReadLineAsync()
+        $bytes = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 6 -Compress) + "`n")
+        $pipe = $process.StandardInput.BaseStream
+        $pipe.Write($bytes, 0, $bytes.Length)
+        $pipe.Flush()
+        $process.StandardInput.Dispose()
+        return @{ process = $process; result = $result; clock = [Diagnostics.Stopwatch]::StartNew() }
+    } catch {
+        $process.StandardInput.Dispose()
+        $process.Dispose()
+        throw 'Could not submit the archive request.'
+    }
+}
+
 function Start-AudioHelper([string]$Action, $Body = $null) {
     $runtime = Join-Path $InstallRoot 'server'
     $helperArgs = '"{0}" {1}' -f (Join-Path $PSScriptRoot 'audio_setup.py'), $Action
@@ -78,6 +150,7 @@ function Start-AudioHelper([string]$Action, $Body = $null) {
     $start.RedirectStandardInput = $true
     $start.RedirectStandardOutput = $true
     $start.EnvironmentVariables['PYTHONUTF8'] = '1'
+    Clear-BoothArchiveEnvironment $start
     $start.EnvironmentVariables['PYTHONPATH'] = $runtime
     $start.EnvironmentVariables['HARMONI_DATA_DIR'] = Join-Path $OperatorRoot 'data'
     $process = [Diagnostics.Process]::Start($start)
@@ -165,7 +238,17 @@ function Send-ControlRequest([string]$Action, $Payload, [int]$TimeoutMillisecond
     $identity = Read-JsonFile $IdentityPath
     if (-not $identity -or -not (Test-ProcessIdentity $identity.process)) { throw 'The controller is unavailable.' }
     $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', $PipeName, [IO.Pipes.PipeDirection]::InOut)
+    $retiringProcess = $null
     try {
+        if ($Action -eq 'retire_if_idle') {
+            # Pin the process before asking it to exit. An acknowledgement
+            # can arrive before Windows releases its working directory.
+            $retiringProcess = Get-Process -Id $identity.process.id -ErrorAction Stop
+            [void]$retiringProcess.Handle
+            if ($retiringProcess.StartTime.ToUniversalTime().Ticks.ToString() -cne $identity.process.started) {
+                throw 'The controller identity changed. Retry setup.'
+            }
+        }
         $pipe.Connect(2500)
         $writer = [IO.StreamWriter]::new($pipe, [Text.UTF8Encoding]::new($false), 1024, $true)
         $reader = [IO.StreamReader]::new($pipe, [Text.UTF8Encoding]::new($false), $false, 1024, $true)
@@ -210,8 +293,14 @@ function Send-ControlRequest([string]$Action, $Payload, [int]$TimeoutMillisecond
                 continue
             }
             if (-not $reply.ok) { throw $reply.message }
+            if ($retiringProcess -and $reply.data.retiring -and -not $retiringProcess.WaitForExit(3000)) {
+                throw 'The Harmoni controller is still closing. Retry setup.'
+            }
             return $reply.data
         }
     }
-    finally { $pipe.Dispose() }
+    finally {
+        $pipe.Dispose()
+        if ($retiringProcess) { $retiringProcess.Dispose() }
+    }
 }

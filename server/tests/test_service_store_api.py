@@ -6,15 +6,18 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
+from archive_journal import ArchiveJournal
 from service_api import make_service_router
 from service_store import DomainError, SINGAPORE, ServiceStore
 
 
 @pytest.fixture
 def store(tmp_path):
-    return ServiceStore(
+    store = ServiceStore(
         tmp_path / "harmoni.sqlite3", invitation_keys={"test": b"x" * 32}, invitation_key_id="test",
     )
+    store.booth_passphrase("audiénce")
+    return store
 
 
 def start(store, name="KU1", sequence=None, day=None):
@@ -39,7 +42,7 @@ def invite(store, service_id, name="Maya"):
 def test_audience_resolution_tracks_live_joins_and_final_service(store):
     first = start(store)
     first_id = first["service_id"]
-    both, first_only, second_only, late = (store.issue_reader() for _ in range(4))
+    both, first_only, second_only, late = (store.issue_reader(passphrase="audiénce") for _ in range(4))
     assert store.resolve_reader(both)["service"]["service_id"] == first_id
     store.resolve_reader(first_only)
     first = end(store, first)
@@ -67,6 +70,42 @@ def test_audience_resolution_tracks_live_joins_and_final_service(store):
         store.authorize_reader(first_only, second_id)
 
 
+def test_interrupted_service_keeps_private_review_but_closes_reader_access(store: ServiceStore) -> None:
+    first = start(store)
+    sid = first["service_id"]
+    reader = store.issue_reader(passphrase="audiénce")
+    store.resolve_reader(reader)
+    token, _ = store.accept_invitation(invite(store, sid)["verification_code"])
+    passage = store.append_passage(sid, "Damai", "Peace")
+    store.authorize_reader(reader, sid)
+    store.reconcile_interrupted("restarted")
+    assert store.resolve_reader(reader)["phase"] == "pending"
+    with pytest.raises(DomainError, match="Service access unavailable"):
+        store.authorize_reader(reader, sid)
+    with pytest.raises(DomainError, match="Service access unavailable"):
+        store.report_flag(reader, sid, passage["passage_id"], 1, "flag", "en")
+    assert store.verifier_assignment(token, sid)
+    assert store.snapshot(sid)["passages"][0]["en"] == "Peace"
+
+
+def test_live_review_freezes_at_end_and_keeps_receipts(store: ServiceStore) -> None:
+    first = start(store)
+    sid = first["service_id"]
+    token, _ = store.accept_invitation(invite(store, sid)["verification_code"])
+    pid = store.append_passage(sid, "Damai", "Peace")["passage_id"]
+    report = store.report_flag(token, sid, pid, 1, "report", "en", source="verifier")
+    case, = store.flag_cases(token, sid)
+    decision = (token, sid, case["case_id"], case["version"], "resolved")
+    receipt = store.dispose_flag(*decision, "resolve")
+    end(store, first)
+    assert store.report_flag(token, sid, pid, 1, "report", "en", source="verifier") == report
+    assert store.dispose_flag(*decision, "resolve") == receipt
+    with pytest.raises(DomainError, match="Live review has ended"):
+        store.report_flag(token, sid, pid, 1, "new-report", "en", source="verifier")
+    with pytest.raises(DomainError, match="Live review has ended"):
+        store.dispose_flag(*decision, "new-decision")
+
+
 @pytest.mark.parametrize("finish", ["KU2", "skip", "overnight"])
 def test_late_ku1_keeps_the_current_booth_waiting_for_ku2(store, monkeypatch, finish):
     monkeypatch.setattr(store, "today", lambda: "2026-12-13")
@@ -74,7 +113,7 @@ def test_late_ku1_keeps_the_current_booth_waiting_for_ku2(store, monkeypatch, fi
     late = datetime(2026, 12, 13, 22, 11, tzinfo=SINGAPORE)
     assert store.close_due_days(now=late) == []
     assert store.status("run")["service_day"]["closed_at"] is None
-    assert store.resolve_reader(store.issue_reader())["phase"] == "waiting"
+    assert store.resolve_reader(store.issue_reader(passphrase="audiénce"))["phase"] == "waiting"
     if finish == "KU2":
         second = end(store, start(store, "KU2", first["sequence"]))
         closed, = store.close_due_days(now=late)
@@ -95,13 +134,171 @@ def test_standby_restart_keeps_ku1_and_cutoff_advances_current_run(store, monkey
     standby = store.status("restarted")
     assert standby["service"]["service_id"] == first["service_id"]
     assert store.prepare_service("KU2", run_id="restarted")["service_id"] == prepared["service_id"]
-    assert store.resolve_reader(store.issue_reader())["phase"] == "waiting"
+    assert store.resolve_reader(store.issue_reader(passphrase="audiénce"))["phase"] == "waiting"
     closed, = store.close_due_days(now=datetime(2026, 12, 13, 22, 0, tzinfo=SINGAPORE))
     assert closed["run_id"] == "restarted"
     assert closed["final_service_id"] == first["service_id"]
     with pytest.raises(DomainError, match="state changed"):
         store.close_day("restarted", standby["sequence"], "stale-stop")
     assert store.close_due_days(now=datetime(2026, 12, 13, 23, 0, tzinfo=SINGAPORE)) == []
+
+
+@pytest.mark.parametrize("name", ["KU1", "KU2"])
+def test_overnight_start_closes_previous_day_atomically(
+    store: ServiceStore, monkeypatch: pytest.MonkeyPatch, name: str,
+) -> None:
+    store.journal = ArchiveJournal(store.path, "test", b"x" * 32)
+    monkeypatch.setattr(store, "today", lambda: "2026-12-13")
+    first = end(store, start(store, name))
+    monkeypatch.setattr(store, "today", lambda: "2026-12-14")
+    midnight = datetime(2026, 12, 14, 0, 2, tzinfo=SINGAPORE)
+    assert store.close_due_days(now=midnight, hosting_run_id="run") == []
+    next_id = store.prepare_service("KU1", run_id="run")["service_id"]
+    assert store.status("run")["can_resume"]
+
+    def start_next() -> dict:
+        return store.start_service(next_id, run_id="run", action_id="next", expected_sequence=first["sequence"])
+
+    def fail_enrolment(*_args: object) -> None:
+        raise RuntimeError("Simulated archive error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store.journal, "enrol", fail_enrolment)
+        with pytest.raises(RuntimeError, match="Simulated archive error"):
+            start_next()
+    assert store.status("run")["can_resume"]
+    second = start_next()
+    assert start_next() == second
+    assert second["sequence"] == first["sequence"] + 1
+    assert store.status("run")["day"] == "2026-12-14"
+    assert store.status("run")["service_day"]["closed_at"] is None
+    with store.connection() as db:
+        old = db.execute("SELECT * FROM service_days WHERE day='2026-12-13'").fetchone()
+        assert old["closed_at"] is not None and old["final_service_id"] == first["service_id"]
+        closures = db.execute("SELECT day FROM d1_changes WHERE kind='closure'").fetchall()
+        assert [row["day"] for row in closures] == ["2026-12-13"]
+
+
+def test_overnight_start_leaves_interrupted_day_pending(store: ServiceStore) -> None:
+    old_day = "2026-12-13"
+    ku1 = start(store, day=old_day)
+    store.begin_end(ku1["service_id"], action_id="emergency")
+    store.end_service(ku1["service_id"], action_id="emergency", interrupted=True)
+    end(store, start(store, "KU2", day=old_day))
+    start(store, "Christmas", day="2026-12-14")
+    with store.connection() as db:
+        old = db.execute("SELECT * FROM service_days WHERE day=?", (old_day,)).fetchone()
+        assert old["closed_at"] is None and old["final_service_id"] is None
+
+
+@pytest.mark.parametrize("name", ["KU1", "KU2"])
+def test_resume_preserves_review_and_attendance_across_cutoff(store, monkeypatch, name):
+    monkeypatch.setattr(store, "today", lambda: "2026-12-13")
+    live = start(store, name)
+    sid = live["service_id"]
+    reader = store.issue_reader(passphrase="audiénce")
+    assert store.resolve_reader(reader)["service"]["service_id"] == sid
+    token, _ = store.accept_invitation(invite(store, sid)["verification_code"])
+    initial = store.append_passage(sid, "Damai", "Peace")
+    corrected = store.correct(token, sid, initial["passage_id"], 1, {"en": "Peace."}, "fix")
+    ended = end(store, live)
+    assert store.status("run")["can_resume"]
+    for when in [datetime(2026, 12, 13, 22, 10, tzinfo=SINGAPORE), datetime(2026, 12, 14, tzinfo=SINGAPORE)]:
+        assert store.close_due_days(now=when, hosting_run_id="run") == []
+    monkeypatch.setattr("service_store._now", lambda: ended["ended_at"] + 23)
+    request = dict(run_id="run", action_id="continue", expected_sequence=ended["sequence"])
+    resumed = store.resume_service(sid, **request)
+    assert resumed == store.resume_service(sid, **request)
+    assert resumed["started_at"] == live["started_at"] and resumed["ended_at"] is None
+    assert resumed["edition_id"] == live["edition_id"] and resumed["day"] == live["day"]
+    assert not store.status("run")["can_resume"]
+    assert store.resolve_reader(reader, sid)["phase"] == "live"
+    more = store.append_passage(sid, "Lagi", "Again")
+    edit = store.correct(token, sid, more["passage_id"], 1, {"en": "Again."}, "after")
+    last = store.append_passage(sid, "Amin", "Amen")
+    assert store.snapshot(sid)["passages"] == [corrected["passage"], edit["passage"], last]
+    assert edit["passage"]["resume_seconds"] == 23 and edit["passage"]["gap"]
+    assert not last["gap"] and "resume_seconds" not in last
+    event, first, changed, _ = store.events(sid, ended["cursor"])
+    assert event["service"]["state"] == "live"
+    assert first["passage"]["resume_seconds"] == changed["passage"]["resume_seconds"] == 23
+    with store.connection() as db:
+        assert db.execute("SELECT COUNT(*) FROM attendance").fetchone()[0] == 1
+
+
+def test_resume_marker_counts_draining_and_repeated_stops_before_speech(store, monkeypatch):
+    live = start(store)
+    sid = live["service_id"]
+    base = live["started_at"]
+    for stop, restart in [(10, 18), (20, 32)]:
+        monkeypatch.setattr("service_store._now", lambda: base + stop)
+        store.begin_end(sid, action_id=f"end-{stop}")
+        monkeypatch.setattr("service_store._now", lambda: base + stop + 5)
+        ended = store.end_service(sid, action_id=f"end-{stop}")
+        monkeypatch.setattr("service_store._now", lambda: base + restart)
+        store.resume_service(sid, run_id="run", action_id=f"resume-{restart}", expected_sequence=ended["sequence"])
+    assert store.append_passage(sid, "Salam", "Peace")["resume_seconds"] == 20
+    assert not store.append_passage(sid, "Amin", "Amen")["gap"]
+
+
+def test_resume_rejects_earlier_custom_interrupted_and_closed_services(store):
+    first = end(store, start(store))
+    sid = first["service_id"]
+    store.prepare_service("KU2", run_id="run")
+    assert store.status("run")["can_resume"]
+
+    def rejected(service_id, run="run"):
+        with pytest.raises(DomainError) as error:
+            store.resume_service(service_id, run_id=run, expected_sequence=store.status(run)["sequence"], action_id="bad")
+        assert error.value.status == 409
+
+    rejected(sid, "another-run")
+    second = start(store, "KU2")
+    rejected(sid)
+    ended = end(store, second)
+    rejected(sid)
+    store.close_day("run", ended["sequence"], "shutdown")
+    assert not store.status("run")["can_resume"]
+    rejected(second["service_id"])
+    custom = end(store, start(store, "Wedding"))
+    assert not store.status("run")["can_resume"]
+    rejected(custom["service_id"])
+    repeat = store.prepare_service("KU1", run_id="run")["service_id"]
+    store.start_service(repeat, run_id="run", action_id="new-ku")
+    store.begin_end(repeat, action_id="emergency")
+    rejected(repeat)
+    store.end_service(repeat, action_id="emergency", interrupted=True)
+    assert not store.status("run")["can_resume"]
+    rejected(repeat)
+
+
+@pytest.mark.parametrize("other", ["start", "shutdown"])
+def test_resume_and_next_booth_decision_are_mutually_exclusive(store, other):
+    ended = end(store, start(store))
+    sid, sequence = ended["service_id"], ended["sequence"]
+    barrier = Barrier(2)
+
+    def attempt(action):
+        barrier.wait()
+        try:
+            action()
+            return 200
+        except DomainError as error:
+            return error.status
+
+    with ThreadPoolExecutor(2) as workers:
+        resume = workers.submit(attempt, lambda: store.resume_service(
+            sid, run_id="run", action_id="resume", expected_sequence=sequence,
+        ))
+        decision = workers.submit(attempt, lambda: start(store, "KU2", sequence) if other == "start"
+                                  else store.close_day("run", sequence, "skip", skip=True))
+    assert sorted([resume.result(), decision.result()]) == [200, 409]
+    status = store.status("run")
+    assert status["sequence"] == sequence + 1
+    assert not status["can_resume"]
+    if resume.result() == 200:
+        assert status["service"]["service_id"] == sid and status["service"]["state"] == "live"
+        assert status["service_day"]["closed_at"] is None
 
 
 def test_invitation_acceptance_and_device_revocation_are_separate(store):
@@ -157,7 +354,7 @@ def test_four_flag_buckets_are_private_and_publication_and_disposition_are_atomi
     passage_id = store.append_passage(service_id, "Filipina", "the Philippines")["passage_id"]
     before = store.snapshot(service_id)["cursor"]
     for selection in (None, "id", "en", "both"):
-        reader = store.issue_reader()
+        reader = store.issue_reader(passphrase="audiénce")
         store.resolve_reader(reader)
         flag = store.report_flag(reader, service_id, passage_id, 1, "report", selection)
         assert flag == store.report_flag(reader, service_id, passage_id, 1, "another", "id")
@@ -203,7 +400,7 @@ def test_skipping_ku2_races_start_and_cutoff_waits_for_end(store):
 
 def test_routes_use_scoped_secure_cookie_and_refuse_cross_origin_flags(store):
     app = FastAPI()
-    app.include_router(make_service_router(store, lambda: None, lambda: "audiénce", lambda: "run"))
+    app.include_router(make_service_router(store, lambda: None, lambda: "run"))
     client = TestClient(app, base_url="https://harmoni.test")
     resolver = "/api/viewer/resolve"
     assert client.post(resolver, json={}, headers={"Origin": "https://unrelated.test"}).status_code == 403
@@ -226,6 +423,6 @@ def test_routes_use_scoped_secure_cookie_and_refuse_cross_origin_flags(store):
     }).status_code == 422
     assert client.get(f"/api/verifier/services/{service_id}/flags").status_code == 401
     assert "flag" not in client.get(snapshot).text
-    store.revoke_readers()
+    store.set_booth_passphrase("B")
     assert client.get(snapshot).status_code == 401
-    assert client.post(resolver, json={"passphrase": "audiénce"}).json()["phase"] == "live"
+    assert client.post(resolver, json={"passphrase": "B"}).json()["phase"] == "live"

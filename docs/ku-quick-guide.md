@@ -19,6 +19,16 @@ Follow the highlighted step in **KU workflow**. During hosting, the server contr
 1. In Admin, select **KU1** and choose **Start session** when the service begins. Confirm that English appears on the phone. Turn on **Original** to follow the Indonesian alongside it.
 2. Check **Audio input**, **Captions** and **Recording** below the buttons. Shutdown stays locked while the service is running. Choose **End session** in Admin when KU1 finishes, confirm the service name and check the recording result.
 
+### Ended KU1 or KU2 too soon?
+
+If the confirmation is still open, choose **Keep live**. If you already confirmed, keep the server running. Cancel any shutdown prompt with **Keep hosting**.
+
+1. In Admin, find **Session ended** under the service selector. Check the mixer and choose **Resume KU1** or **Resume KU2** beside that message. Leave the selector alone. **Start session** creates a separate service.
+2. Check **Captions** and **Recording** and confirm on a phone that new words follow the previous transcript. The Control Panel returns to the live step automatically.
+3. Choose **End session** again when the service finishes. Check every recording segment. Harmoni cannot recover words spoken while stopped.
+
+Resume stays available for the last normally ended KU until another service starts or shutdown is confirmed. You can reopen Admin during the same run. A server restart or emergency stop needs separate [recovery](troubleshooting.md).
+
 ## 4 · Before KU2
 
 **Wait for KU2** with the server running. Choose **Go to Admin Dashboard** to check the input. Opening Admin leaves captions on standby.
@@ -33,11 +43,11 @@ Select **KU2** in Admin and choose **Start session** when ready. Check the live 
 
 After KU2, choose **Shut down Harmoni... → Shut down Harmoni** in the panel. A KU1-only finish already started shutdown.
 
-Keep the PC on while Harmoni checks the recordings. Wait for **Safe to shut down the PC** for this run. Hosted receipts appear separately. Select **Open Recordings folder** to check the files, then **Close Harmoni Control Panel**. Use **Start server for a new run** only if you intend to host again.
+Keep the PC on while Harmoni checks the recordings. Wait for **Safe to shut down the PC** for this run. Select **Open Recordings folder** to check the files, then **Close Harmoni Control Panel**. Use **Start server for a new run** only if you intend to host again.
 
 ## If Admin is already open
 
-If you see [**Admin Dashboard is already open**](images/admin-waiting-tab.png), this tab is waiting. Close it with × or Ctrl+W on Windows. Look for the original Admin tab in your other browser windows. Refreshing the active tab keeps its place. If it closes, the next waiting tab opens automatically. Sign in again if prompted.
+If you see [**Admin Dashboard is already open**](images/admin-waiting-tab.png), this tab is waiting. Close it with × or Ctrl+W on Windows. Look for the original Admin tab in your other browser windows. A prompt refresh normally keeps its place. If another tab takes over, continue there. If it closes, the next waiting tab opens automatically. Sign in again if prompted.
 
 Closing the panel or the active Admin tab leaves a live service running. Closing or refreshing the active tab during **Private rehearsal** ends that rehearsal.
 

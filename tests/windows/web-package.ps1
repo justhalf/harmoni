@@ -21,7 +21,7 @@ function Assert-Rejected([scriptblock]$Action) {
 
 try {
     $hostFiles = @(
-        'server/main.py','server/extra.py','server/requirements.txt','server/hosted_requirements.txt',
+        'server/main.py','server/extra.py','server/requirements.txt',
         'deploy/windows/package/components.json','deploy/windows/package/requirements-win-x64.txt',
         'deploy/windows/launcher/Controller.ps1','deploy/windows/nginx/Render-Config.ps1',
         'shared/theme.json','shared/theme.css','shared/brand/sign.svg','audio_samples/test.wav',
@@ -29,7 +29,7 @@ try {
     )
     foreach ($name in $hostFiles) { Write-Fixture $name }
     $identity = Get-HarmoniHostHash -Repository $root
-    if ($identity -cne '14c8d7a40d81633265a546440f79ee8bdb4b63f6b6dc7aebf885112d40e2d8b9') {
+    if ($identity -cne '9fc8414f287b4185be2a9c8adf3dd8516830de8665a23e5613b1a94f5e87af19') {
         throw "Host fingerprint drifted across platforms. Got $identity."
     }
     foreach ($name in $hostFiles) {

@@ -51,7 +51,7 @@ def export_subtitles(snapshot: dict) -> None:
     service = snapshot["service"]
     directory = _directory(service["service_id"])
     directory.mkdir(parents=True, exist_ok=True)
-    if (status := subtitle_status(service["service_id"])) and status.get("cursor") == snapshot["cursor"]:
+    if subtitle_status(service["service_id"], snapshot["cursor"]):
         return
     files = {
         language: f"Harmoni-{service['service_id']}-{snapshot['cursor']}-{language.upper()}.srt"
@@ -64,11 +64,13 @@ def export_subtitles(snapshot: dict) -> None:
     }))
 
 
-def subtitle_status(service_id: str) -> dict | None:
+def subtitle_status(service_id: str, cursor: int) -> dict | None:
     directory = _directory(service_id)
     try:
         with (directory / "edition.json").open(encoding="utf-8") as file:
             manifest = json.load(file)
+        if manifest.get("cursor") != cursor:
+            return None
         if all((directory / name).is_file() and Path(name).name == name for name in manifest["artifacts"].values()):
             return manifest
     except (OSError, KeyError, ValueError, TypeError):
@@ -76,8 +78,8 @@ def subtitle_status(service_id: str) -> dict | None:
     return None
 
 
-def subtitle_path(service_id: str, language: str) -> Path | None:
+def subtitle_path(service_id: str, language: str, cursor: int) -> Path | None:
     if language not in {"id", "en"}:
         return None
-    manifest = subtitle_status(service_id)
+    manifest = subtitle_status(service_id, cursor)
     return _directory(service_id) / manifest["artifacts"][language] if manifest else None

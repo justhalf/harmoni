@@ -51,7 +51,7 @@ def booth(*, prepare: Callable[[ModuleType], str] = prepared_sermon) -> Iterator
         os.environ.update(HARMONI_DATA_DIR=directory, HARMONI_RECORDINGS_DIR=directory,
                           ADMIN_PASSWORD="browser-fixture", HARMONI_RUN_ID="browser-fixture")
         for key in ("HARMONI_AUDIENCE_PASSPHRASE", "HARMONI_INVITATION_KEYS", "HARMONI_INVITATION_KEY_ID",
-                    "HARMONI_REVOKED_INVITATION_KEY_IDS", "HARMONI_ARCHIVE_URL", "HARMONI_ARCHIVE_MAINTENANCE_URL",
+                    "HARMONI_REVOKED_INVITATION_KEY_IDS", "HARMONI_D1_PROFILE", "HARMONI_PRODUCER_GRANTS",
                     "HARMONI_VERIFIER_ORIGIN", "SONIOX_API_KEY"):
             os.environ.pop(key, None)
         os.environ["HARMONI_INVITATION_KEY"] = base64.b64encode(secrets.token_bytes(32)).decode()

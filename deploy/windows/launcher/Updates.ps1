@@ -93,15 +93,12 @@ function Assert-HarmoniDownload($Update, [IO.Stream]$Stream) {
     } finally { $hasher.Dispose() }
 }
 
-function Save-HarmoniUpdate($Update, $Progress, [string]$Destination = '') {
+function Save-HarmoniUpdate($Update, $Progress, [Parameter(Mandatory)][string]$Folder) {
     Add-Type -AssemblyName System.Net.Http
-    $folder = if ($Destination) { $Destination } else {
-        Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) ('GPBB Harmoni\Updates\' + $Update.hash.Substring(0,32))
-    }
     if ($Progress.cancelled) { throw 'Download cancelled.' }
     $total = if ($Progress.total) { [long]$Progress.total } else { [long]$Update.size }
     $Progress.item = $Update.part
-    if ([IO.Directory]::CreateDirectory($folder).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    if ([IO.File]::GetAttributes($folder) -band [IO.FileAttributes]::ReparsePoint) {
         throw 'Unexpected link in the update cache.'
     }
     $file = Join-Path $folder $Update.filename
@@ -187,7 +184,8 @@ function Start-UpdateTask([switch]$Download) {
                     }
                     return $result
                 }
-                $file = Save-HarmoniUpdate $available $progress
+                $folder = Get-HarmoniUpdateFolder $dataRoot $available.hash -Create
+                $file = Save-HarmoniUpdate $available $progress $folder
                 if ($available.kind -ne 'web') { return @{ file = $file } }
                 try {
                     $installed = Install-WebUpdate $available $file $base $webRoot $programRoot $progress
@@ -285,7 +283,7 @@ function Get-UpdatePartLabel([string]$Key) {
 function Start-HarmoniPartSetup($Plan, [string]$Folder, [switch]$PanelOnly) {
     $id = [IO.Path]::GetFileName($Folder)
     if ($id -cnotmatch '\A[a-f0-9]{32}\z' -or $Plan.hash -cnotmatch '\A[a-f0-9]{64}\z' -or $id -cne $Plan.hash.Substring(0,32) -or
-        $Folder -ine (Join-Path $MachineRoot "operator/Updates/$id") -or -not [IO.Directory]::Exists($Folder)) {
+        $Folder -ine (Get-HarmoniUpdateFolder $MachineRoot $Plan.hash) -or -not [IO.Directory]::Exists($Folder)) {
         throw 'The downloaded files are missing. Download the update again.'
     }
     # The machine worker trusts only the installed updater and a fresh GitHub
@@ -293,7 +291,7 @@ function Start-HarmoniPartSetup($Plan, [string]$Folder, [switch]$PanelOnly) {
     $installer = Join-Path $InstallRoot 'deploy/windows/installer/Install-Harmoni.ps1'
     $arguments = '-NoProfile -STA -ExecutionPolicy RemoteSigned -File "{0}" -InstallAction Update -UpdateId {1} -UpdateHash {2} -PanelPid {3}' -f $installer, $id, $Plan.hash, $PID
     if ($PanelOnly) { $arguments += ' -PanelOnly' }
-    Start-Process -FilePath $PowerShellPath -ArgumentList $arguments -WorkingDirectory $InstallRoot -WindowStyle Hidden -ErrorAction Stop
+    Start-Process -FilePath $PowerShellPath -ArgumentList $arguments -WorkingDirectory $PSHOME -WindowStyle Hidden -ErrorAction Stop
 }
 
 function Invoke-UpdateAction {
@@ -312,6 +310,11 @@ function Invoke-UpdateAction {
     }
     else {
         try {
+            $folder = Get-HarmoniUpdateFolder $MachineRoot $updates.info.hash
+            if ($updates.file -ine (Join-Path $folder $updates.info.filename) -or
+                ([IO.File]::GetAttributes($updates.file) -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'Unexpected installer path.'
+            }
             $stream = [IO.File]::Open($updates.file, 'Open','Read','Read')
             try {
                 Assert-HarmoniDownload $updates.info $stream

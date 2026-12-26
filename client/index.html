@@ -9,11 +9,8 @@
     <link rel="apple-touch-icon" href="../shared/brand/assets/harmoni-app-180.png" />
     <script>
         try {
-            const modern = localStorage.getItem('harmoni-reader-appearance');
-            const legacy = localStorage.getItem('theme');
-            const theme = modern === 'day' || modern === 'night' || modern === 'system'
-                ? modern
-                : legacy === 'light' ? 'day' : legacy === 'dark' ? 'night' : 'system';
+            const saved = localStorage.getItem('harmoni-reader-appearance');
+            const theme = saved === 'day' || saved === 'night' ? saved : 'system';
             document.documentElement.dataset.harmoniTheme = theme;
             document.documentElement.classList.toggle('dark', theme === 'night' ||
                 (theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches));

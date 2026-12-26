@@ -49,19 +49,19 @@ function New-Sites([string]$Slot) {
         if ($role -eq 'viewer') { Write-Fixture "$entry/viewer-worker.js" "worker-$Slot" }
     }
 }
-function Assert-Route($Role, $Path, $Body, $Code = 200, [switch]$WrongHost) {
+function Assert-Route($Role, $Path, $Body, $Code = 200, [switch]$WrongHost, $Method = [Net.Http.HttpMethod]::Get) {
     $hostSpec = $site.hosts.$Role
     $uri = "http://127.0.0.1:$($hostSpec.port)/$Path"
-    $request = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get, $uri)
+    $request = [Net.Http.HttpRequestMessage]::new($Method, $uri)
     try {
         $request.Headers.Host = if ($WrongHost) { 'unrelated.example.invalid' } else { $hostSpec.hostname }
         $response = $client.SendAsync($request).GetAwaiter().GetResult()
         try {
             $content = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-            if ([int]$response.StatusCode -ne $Code -or ($Code -eq 200 -and $content -cne $Body)) {
+            if ([int]$response.StatusCode -ne $Code -or ($Body -and $content -cne $Body)) {
                 throw "Unexpected $Role /$Path response $([int]$response.StatusCode). Expected $Code $Body, got $content"
             }
-            if ($Code -eq 200) {
+            if ($Code -eq 200 -or $Code -eq 503) {
                 $directive = if ($Path -like 'assets/*') { 'immutable' } else { 'no-store' }
                 if ("$($response.Headers.CacheControl)" -notmatch $directive) { throw "Missing $directive for $Path" }
             }
@@ -115,6 +115,18 @@ try {
         catch { if ($clock.Elapsed.TotalSeconds -gt 5) { throw }; Start-Sleep -Milliseconds 100 }
     } while ($true)
     Assert-Sites base
+    foreach ($role in $roles) {
+        Assert-Route $role 'v1' '{"status":"UNAVAILABLE"}' 503
+        Assert-Route $role 'v1/transcripts/route-check' '{"status":"UNAVAILABLE"}' 503
+        Assert-Route $role 'v1/view/latest' '{"status":"UNAVAILABLE"}' 503 -Method ([Net.Http.HttpMethod]::Post)
+        Assert-Route $role 'api/booth-ready/' '' 404
+    }
+    Assert-Route admin 'api/booth-ready' '' 404
+    Assert-Route verifier 'api/booth-ready' '' 404
+    Assert-Route viewer 'api/booth-ready' '' 421 -WrongHost
+    Assert-Route viewer 'api/booth-ready?test=1' '' 400
+    Assert-Route viewer 'api/booth-ready' '' 405 -Method ([Net.Http.HttpMethod]::Head)
+    Assert-Route viewer 'api/booth-ready' '' 405 -Method ([Net.Http.HttpMethod]::Post)
     New-Sites a
     Assert-Sites base
     Write-Fixture "$web/a.json" '{"version":"a"}'

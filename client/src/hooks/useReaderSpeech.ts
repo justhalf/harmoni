@@ -36,7 +36,11 @@ export function useReaderSpeech(active: boolean, serviceId: string | undefined) 
         window.speechSynthesis?.cancel();
     }, []);
 
-    useEffect(() => cancel, [serviceId, cancel]);
+    useEffect(() => {
+        // A fresh sign-in requires a new Listen tap. A transient outage keeps its service ID.
+        if (!serviceId) setEnabled(false);
+        return cancel;
+    }, [serviceId, cancel]);
     useEffect(() => {
         if (!active || !enabled) cancel();
     }, [active, enabled, cancel]);

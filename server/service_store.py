@@ -1,6 +1,6 @@
 """Durable booth state, named verifier access and live review."""
 
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -14,16 +14,14 @@ from typing import Any, Literal
 import unicodedata
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-
-from audience_access import AudiencePassphraseUnreadable, default_passphrase, protect_passphrase, read_passphrase
+from archive_journal import ArchiveJournal
+from audience_access import default_passphrase, valid_passphrase
 
 
 Record = dict[str, Any]
 Language = Literal["id", "en", "both"] | None
-SuggestionResolver = Callable[[sqlite3.Connection, str, str, str, str, int], None]
 SINGAPORE = timezone(timedelta(hours=8))
 INVITATION_SECONDS = 200 * 3600
-LEGACY_INVITATION_SECONDS = 20 * 60
 INVITATION_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 OPEN_INVITATION = "accepted_at IS NULL AND withdrawn_at IS NULL AND expired_at IS NULL AND closed_at IS NULL"
 INVALID_INVITATION = "Invitation expired, already used, or unavailable. Ask AV for a fresh code."
@@ -34,7 +32,7 @@ FLAG_ACTION_LIMIT = 80
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS booth_audience_access (
-    singleton INTEGER PRIMARY KEY CHECK (singleton=1), passphrase BLOB NOT NULL
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1), passphrase TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS booth_runs (
     run_id TEXT PRIMARY KEY, day TEXT NOT NULL, sequence INTEGER NOT NULL DEFAULT 0
@@ -63,6 +61,13 @@ CREATE TABLE IF NOT EXISTS passages (
     start_ms INTEGER, end_ms INTEGER, audio_ranges TEXT NOT NULL, gap INTEGER NOT NULL DEFAULT 0,
     UNIQUE(service_id, position)
 );
+CREATE TABLE IF NOT EXISTS service_resumes (
+    service_id TEXT NOT NULL REFERENCES services(service_id),
+    position INTEGER NOT NULL, resume_seconds INTEGER NOT NULL, prior_segments INTEGER NOT NULL,
+    PRIMARY KEY(service_id, position)
+);
+CREATE VIEW IF NOT EXISTS timed_passages AS
+    SELECT p.*, r.resume_seconds FROM passages p LEFT JOIN service_resumes r USING(service_id, position);
 CREATE TABLE IF NOT EXISTS revisions (
     passage_id TEXT NOT NULL REFERENCES passages(passage_id), revision INTEGER NOT NULL,
     id_text TEXT NOT NULL, en_text TEXT NOT NULL, changed TEXT NOT NULL,
@@ -81,22 +86,25 @@ CREATE TABLE IF NOT EXISTS actions (
 CREATE INDEX IF NOT EXISTS recent_actor_actions ON actions(scope,actor,created_at);
 CREATE TABLE IF NOT EXISTS readers (
     reader_id TEXT PRIMARY KEY, credential_digest TEXT NOT NULL UNIQUE,
-    created_at REAL NOT NULL, expires_at REAL NOT NULL, revoked_at REAL,
-    credential_version INTEGER NOT NULL DEFAULT 1
+    created_at REAL NOT NULL, expires_at REAL NOT NULL, revoked_at REAL
 );
 CREATE TABLE IF NOT EXISTS attendance (
     reader_id TEXT NOT NULL REFERENCES readers(reader_id),
     service_id TEXT NOT NULL REFERENCES services(service_id), joined_at REAL NOT NULL,
     PRIMARY KEY(reader_id, service_id)
 );
+-- Local permission to reopen a final service without recording live attendance.
 CREATE TABLE IF NOT EXISTS archive_grants (
     reader_id TEXT NOT NULL REFERENCES readers(reader_id),
     service_id TEXT NOT NULL REFERENCES services(service_id), granted_at REAL NOT NULL,
     PRIMARY KEY(reader_id, service_id)
 );
 CREATE TABLE IF NOT EXISTS verifiers (
-    verifier_id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE
+    verifier_id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL,
+    archived_at REAL, version INTEGER NOT NULL DEFAULT 0, name_conflict INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS verifier_name_lookup ON verifiers(name_key);
+CREATE UNIQUE INDEX IF NOT EXISTS verifier_unique_name ON verifiers(name_key) WHERE name_conflict=0;
 CREATE TABLE IF NOT EXISTS verifier_list_dismissals (
     service_id TEXT NOT NULL REFERENCES services(service_id),
     verifier_id TEXT NOT NULL REFERENCES verifiers(verifier_id) ON DELETE CASCADE,
@@ -108,7 +116,9 @@ CREATE TABLE IF NOT EXISTS verifier_roster_audit (
 CREATE TABLE IF NOT EXISTS invitations (
     invitation_id TEXT PRIMARY KEY, service_id TEXT REFERENCES services(service_id),
     verifier_id TEXT NOT NULL REFERENCES verifiers(verifier_id), digest TEXT NOT NULL UNIQUE,
-    expires_at REAL NOT NULL, accepted_at REAL, withdrawn_at REAL
+    expires_at REAL NOT NULL, accepted_at REAL, withdrawn_at REAL,
+    created_at REAL NOT NULL, purpose TEXT NOT NULL, assignment_id TEXT, key_id TEXT, nonce TEXT,
+    version INTEGER NOT NULL DEFAULT 0, replacement_id TEXT, closed_at REAL, expired_at REAL
 );
 CREATE TABLE IF NOT EXISTS verifier_invitation_audit (
     audit_id INTEGER PRIMARY KEY, service_id TEXT NOT NULL, verifier_id TEXT NOT NULL,
@@ -134,7 +144,6 @@ CREATE TABLE IF NOT EXISTS flag_cases (
     observed_revision INTEGER NOT NULL, source TEXT NOT NULL, created_at REAL NOT NULL,
     reported_id TEXT NOT NULL, reported_en TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open',
     version INTEGER NOT NULL DEFAULT 0, decided_at REAL, reviewer_id TEXT, resulting_revision INTEGER,
-    resulting_draft_id TEXT,
     UNIQUE(service_id, edition_id, passage_id, observed_revision, source)
 );
 CREATE TABLE IF NOT EXISTS flag_reports (
@@ -145,14 +154,16 @@ CREATE TABLE IF NOT EXISTS flag_reports (
 CREATE TABLE IF NOT EXISTS flag_decisions (
     case_id TEXT NOT NULL REFERENCES flag_cases(case_id), version INTEGER NOT NULL,
     state TEXT NOT NULL, reviewer_id TEXT NOT NULL, decided_at REAL NOT NULL, resulting_revision INTEGER,
-    resulting_draft_id TEXT,
     PRIMARY KEY(case_id, version)
 );
-CREATE TABLE IF NOT EXISTS transfer_outbox (
-    item_id TEXT PRIMARY KEY, service_id TEXT NOT NULL REFERENCES services(service_id),
-    kind TEXT NOT NULL, entity_id TEXT NOT NULL, version INTEGER NOT NULL, created_at REAL NOT NULL,
-    acknowledged_at REAL, UNIQUE(service_id, kind, entity_id, version)
+CREATE TABLE IF NOT EXISTS live_suggestions (
+    suggestion_id TEXT PRIMARY KEY, service_id TEXT NOT NULL REFERENCES services(service_id),
+    passage_id TEXT NOT NULL REFERENCES passages(passage_id), base_revision INTEGER NOT NULL,
+    producer_id TEXT NOT NULL, external_id TEXT NOT NULL, changes TEXT NOT NULL, rationale TEXT,
+    state TEXT NOT NULL DEFAULT 'open', created_at REAL NOT NULL,
+    decided_by TEXT, decided_at REAL, decision_revision INTEGER, UNIQUE(producer_id, external_id)
 );
+CREATE INDEX IF NOT EXISTS open_live_suggestions ON live_suggestions(service_id,created_at) WHERE state='open';
 """
 
 
@@ -191,7 +202,7 @@ def _found(row: sqlite3.Row | None, message: str = "Service access unavailable."
 
 
 class ServiceStore:
-    archive_enabled = False
+    journal: ArchiveJournal | None = None
 
     def __init__(
         self, path: str | Path, *,
@@ -213,113 +224,10 @@ class ServiceStore:
         with self.connection() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
-            self._migrate_roster(db)
-            self._migrate_verifier_access(db)
         with self.transaction() as db:
-            self._migrate_invitations(db, revoked_keys)
+            self._reconcile_invitations(db, revoked_keys)
 
-    @staticmethod
-    def _migrate_roster(db: sqlite3.Connection) -> None:
-        if "name_key" in {row["name"] for row in db.execute("PRAGMA table_info(verifiers)")}:
-            return
-        db.execute("PRAGMA foreign_keys=OFF")
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            if "name_key" not in {row["name"] for row in db.execute("PRAGMA table_info(verifiers)")}:
-                rows = [(row["verifier_id"], row["name"], verifier_name_key(row["name"]))
-                        for row in db.execute("SELECT verifier_id,name FROM verifiers")]
-                db.execute("""CREATE TABLE verifiers_with_name_key (
-                    verifier_id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL,
-                    archived_at REAL, version INTEGER NOT NULL DEFAULT 0, name_conflict INTEGER NOT NULL DEFAULT 0
-                )""")
-                db.executemany("INSERT INTO verifiers_with_name_key(verifier_id,name,name_key) VALUES (?,?,?)", rows)
-                db.execute("""UPDATE verifiers_with_name_key SET name_conflict=1 WHERE name_key IN (
-                    SELECT name_key FROM verifiers_with_name_key GROUP BY name_key HAVING count(*)>1
-                )""")
-                db.execute("DROP TABLE verifiers")
-                db.execute("ALTER TABLE verifiers_with_name_key RENAME TO verifiers")
-                db.execute("CREATE INDEX verifier_name_lookup ON verifiers(name_key)")
-                db.execute("CREATE UNIQUE INDEX verifier_unique_name ON verifiers(name_key) WHERE name_conflict=0")
-                if db.execute("PRAGMA foreign_key_check").fetchone():
-                    raise sqlite3.IntegrityError("Verifier migration found invalid references.")
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        finally:
-            db.execute("PRAGMA foreign_keys=ON")
-
-    @staticmethod
-    def _migrate_verifier_access(db: sqlite3.Connection) -> None:
-        """Allow roster grants and persistent sign-ins without changing existing scopes or deadlines."""
-        def required_changes() -> list[tuple[str, str, str]]:
-            return [
-                (name, field, kind) for name, field, kind in (
-                    ("assignments", "service_id", "TEXT"),
-                    ("invitations", "service_id", "TEXT"),
-                    ("verifier_sessions", "expires_at", "REAL"),
-                )
-                if any(col["name"] == field and col["notnull"]
-                       for col in db.execute(f"PRAGMA table_info({name})"))
-            ]
-        if not required_changes():
-            return
-        db.execute("PRAGMA foreign_keys=OFF")
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            for name, field, kind in required_changes():
-                # Keep all prior columns (including invitation key rotation data),
-                # indexes, triggers and foreign keys while relaxing one constraint.
-                ddl = db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (name,)).fetchone()[0]
-                extras = db.execute(
-                    "SELECT sql FROM sqlite_schema WHERE tbl_name=? AND type IN ('index','trigger') AND sql IS NOT NULL",
-                    (name,),
-                ).fetchall()
-                columns = ddl[ddl.index("("):]
-                updated = columns.replace(f"{field} {kind} NOT NULL", f"{field} {kind}", 1)
-                if updated == columns:
-                    raise sqlite3.IntegrityError("Unrecognized verifier table definition.")
-                db.execute(f"CREATE TABLE scoped_{name} {updated}")
-                db.execute(f"INSERT INTO scoped_{name} SELECT * FROM {name}")
-                db.execute(f"DROP TABLE {name}")
-                db.execute(f"ALTER TABLE scoped_{name} RENAME TO {name}")
-                for (query,) in extras:
-                    db.execute(query)
-            if db.execute("PRAGMA foreign_key_check").fetchone():
-                raise sqlite3.IntegrityError("Verifier access migration found invalid references.")
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        finally:
-            db.execute("PRAGMA foreign_keys=ON")
-
-    def _migrate_invitations(self, db: sqlite3.Connection, revoked_keys: set[str]) -> None:
-        columns = {row["name"] for row in db.execute("PRAGMA table_info(invitations)")}
-        additions = {
-            "created_at": "REAL", "purpose": "TEXT", "assignment_id": "TEXT",
-            "key_id": "TEXT", "nonce": "TEXT", "version": "INTEGER NOT NULL DEFAULT 0",
-            "replacement_id": "TEXT", "closed_at": "REAL", "expired_at": "REAL",
-        }
-        for name, definition in additions.items():
-            if name not in columns:
-                db.execute(f"ALTER TABLE invitations ADD COLUMN {name} {definition}")
-        # A legacy device code was issued after its assignment was accepted.
-        # Sibling first-access codes from before acceptance cannot sign in a new device.
-        db.execute(
-            """UPDATE invitations SET created_at=expires_at-?, assignment_id=(
-                   SELECT a.assignment_id FROM assignments a
-                   WHERE a.service_id IS invitations.service_id AND a.verifier_id=invitations.verifier_id
-                   AND a.accepted_at<=invitations.expires_at-?
-                   AND (a.revoked_at IS NULL OR a.revoked_at>invitations.expires_at-?)
-                   ORDER BY a.accepted_at DESC LIMIT 1
-               ) WHERE purpose IS NULL""",
-            (LEGACY_INVITATION_SECONDS,) * 3,
-        )
-        db.execute(
-            """UPDATE invitations SET purpose=CASE WHEN assignment_id IS NULL
-               THEN 'first_access' ELSE 'device_sign_in' END WHERE purpose IS NULL""",
-        )
+    def _reconcile_invitations(self, db: sqlite3.Connection, revoked_keys: set[str]) -> None:
         now = _now()
         self._expire_invitations(db, now)
         self._revoke_compromised_invitation_keys(db, revoked_keys, now)
@@ -472,13 +380,9 @@ class ServiceStore:
             value["service"] = dict(self._service(db, service_id))
         event = {"type": kind, "cursor": cursor, "service_id": service_id, **value}
         db.execute("INSERT INTO events VALUES (?,?,?)", (service_id, cursor, _json(event)))
+        if self.journal is not None:
+            self.journal.event(db, event)
         return event
-
-    def _outbox(self, db: sqlite3.Connection, service_id: str, kind: str, entity_id: str, version: int) -> None:
-        db.execute(
-            "INSERT OR IGNORE INTO transfer_outbox VALUES (?,?,?,?,?,?,NULL)",
-            (str(uuid4()), service_id, kind, entity_id, version, _now()),
-        )
 
     def _advance(self, db: sqlite3.Connection, run_id: str, expected: int | None) -> int:
         run = self._run(db, run_id)
@@ -503,11 +407,67 @@ class ServiceStore:
             if db.execute("SELECT 1 FROM services WHERE state IN ('live','ending')").fetchone():
                 raise DomainError(409, "End the active service before starting another.")
             sequence = self._advance(db, run_id, expected_sequence)
+            # Moving the run to a new date removes the old date from cutoff
+            # checks. Finish it in this Start transaction, never on preparation.
+            previous_day = db.execute("SELECT day FROM booth_runs WHERE run_id=?", (run_id,)).fetchone()["day"]
+            if previous_day < service["day"]:
+                last = self._current_service(db, previous_day)
+                if (last is not None and last["run_id"] == run_id and last["state"] == "ended"
+                        and not db.execute("SELECT 1 FROM services WHERE day=? AND state='interrupted'",
+                                           (previous_day,)).fetchone()):
+                    self._seal_day(db, last)
             db.execute("UPDATE booth_runs SET day=? WHERE run_id=?", (service["day"], run_id))
             db.execute("UPDATE service_days SET closed_at=NULL,final_service_id=NULL WHERE day=?", (service["day"],))
             db.execute("UPDATE services SET state='live',started_at=? WHERE service_id=?", (_now(), service_id))
+            if self.journal is not None:
+                self.journal.enrol(db, service)
             event = self._event(db, service_id, "service.changed")
             return self._save_action(db, scope, "booth", action_id, {"start": payload}, {**event["service"], "sequence": sequence})
+
+    @staticmethod
+    def _current_service(db: sqlite3.Connection, day: str) -> sqlite3.Row | None:
+        return db.execute(
+            """SELECT * FROM services WHERE day=? AND state<>'prepared'
+            ORDER BY (state IN ('live','ending')) DESC,started_at DESC,rowid DESC LIMIT 1""", (day,),
+        ).fetchone()
+
+    @staticmethod
+    def _can_resume(service: sqlite3.Row | None, day: sqlite3.Row | None, run_id: str) -> bool:
+        return (service is not None and service["run_id"] == run_id and service["state"] == "ended"
+                and service["name"] in ("KU1", "KU2") and day is not None and day["closed_at"] is None)
+
+    def resume_service(
+        self, service_id: str, *, run_id: str, action_id: str, expected_sequence: int,
+    ) -> Record:
+        """Continue only the last normally ended KU in this still-hosted run."""
+        payload = {"resume": {"service_id": service_id, "expected_sequence": expected_sequence}}
+        scope = f"{run_id}:transitions"
+        with self.transaction() as db:
+            existing = self._action(db, scope, "booth", action_id, payload)
+            if existing is not None:
+                return existing
+            run = self._run(db, run_id)
+            service = self._current_service(db, run["day"])
+            day = db.execute("SELECT * FROM service_days WHERE day=?", (run["day"],)).fetchone()
+            if (service is None or service["service_id"] != service_id or not self._can_resume(service, day, run_id)
+                    or db.execute("SELECT 1 FROM services WHERE state IN ('live','ending')").fetchone()):
+                raise DomainError(409, "This service is no longer available to resume.")
+            sequence = self._advance(db, run_id, expected_sequence)
+            # Attach the break to the next passage, even if the provider reconnects
+            # before any speech. Repeated stops during silence share one boundary.
+            seconds = max(0, round(_now() - service["ended_at"]))
+            db.execute(
+                """INSERT INTO service_resumes(service_id,position,resume_seconds,prior_segments)
+                SELECT ?,COALESCE(MAX(position),0)+1,?,
+                    (SELECT COUNT(*) FROM capture_inventory WHERE service_id=? AND segment_id<>'')
+                FROM passages WHERE service_id=?
+                ON CONFLICT(service_id,position) DO UPDATE SET
+                    resume_seconds=resume_seconds+excluded.resume_seconds,prior_segments=excluded.prior_segments""",
+                (service_id, seconds, service_id, service_id),
+            )
+            db.execute("UPDATE services SET state='live',ended_at=NULL WHERE service_id=?", (service_id,))
+            event = self._event(db, service_id, "service.changed")
+            return self._save_action(db, scope, "booth", action_id, payload, {**event["service"], "sequence": sequence})
 
     def begin_end(self, service_id: str, *, action_id: str, expected_sequence: int | None = None) -> Record:
         payload = {"service_id": service_id, "expected_sequence": expected_sequence}
@@ -520,8 +480,11 @@ class ServiceStore:
             if service["state"] != "live":
                 raise DomainError(409, "The selected service is no longer live.")
             sequence = self._advance(db, service["run_id"], expected_sequence)
-            db.execute("UPDATE services SET state='ending' WHERE service_id=?", (service_id,))
-            self._close_invitations_on_end(db, service_id, _now())
+            # Capture stops here. Draining final captions and sealing may take
+            # several seconds, all of which belong to the interruption.
+            stopped = _now()
+            db.execute("UPDATE services SET state='ending',ended_at=? WHERE service_id=?", (stopped, service_id))
+            self._close_invitations_on_end(db, service_id, stopped)
             event = self._event(db, service_id, "service.changed")
             return self._save_action(db, scope, "booth", action_id, {"end": payload}, {**event["service"], "sequence": sequence})
 
@@ -545,11 +508,17 @@ class ServiceStore:
                 raise DomainError(409, "End the active stream before sealing the service.")
             sequence = self._advance(db, service["run_id"], None)
             state = "interrupted" if interrupted else "ended"
-            db.execute("UPDATE services SET state=?,ended_at=? WHERE service_id=?", (state, _now(), service_id))
+            db.execute("UPDATE services SET state=? WHERE service_id=?", (state, service_id))
             event = self._event(db, service_id, "service.changed")
-            if not interrupted:
-                self._outbox(db, service_id, "sealed_service", service_id, event["cursor"])
             return self._save_action(db, scope, "booth", action_id, payload, {**event["service"], "sequence": sequence})
+
+    def _seal_day(self, db: sqlite3.Connection, last: sqlite3.Row, *, skip: bool = False) -> None:
+        changed = db.execute(
+            "UPDATE service_days SET closed_at=?,final_service_id=? WHERE day=? AND closed_at IS NULL",
+            (_now(), last["service_id"], last["day"]),
+        ).rowcount
+        if changed and self.journal is not None:
+            self.journal.close_day(db, last["service_id"], skip)
 
     def close_day(self, run_id: str, expected_sequence: int, action_id: str, *, skip: bool = False) -> Record:
         with self.transaction() as db:
@@ -579,16 +548,13 @@ class ServiceStore:
                 return self._save_action(db, scope, "booth", action_id, payload, receipt)
             sequence = self._advance(db, run_id, expected_sequence)
             final_id = last["service_id"] if last is not None else None
-            if final_id:
-                db.execute(
-                    "UPDATE service_days SET closed_at=?,final_service_id=? WHERE day=?", (_now(), final_id, run["day"]),
-                )
-                self._outbox(db, final_id, "closed_day", run["day"], sequence)
+            if last is not None:
+                self._seal_day(db, last, skip=skip)
             receipt = {"run_id": run_id, "day": run["day"], "sequence": sequence,
                        "final_service_id": final_id, "closed": True, "skipped_ku2": skip}
             return self._save_action(db, scope, "booth", action_id, payload, receipt)
 
-    def close_due_days(self, *, now: datetime | None = None) -> list[Record]:
+    def close_due_days(self, *, now: datetime | None = None, hosting_run_id: str | None = None) -> list[Record]:
         local = (now or datetime.now(SINGAPORE)).astimezone(SINGAPORE)
         last_due = local.date() if local.hour >= 22 else local.date() - timedelta(days=1)
         with self.connection() as db:
@@ -604,8 +570,11 @@ class ServiceStore:
             ).fetchall()
         closed = []
         for row in rows:
-            # A late KU1 in the current run still has a KU2 decision pending.
-            # Keep the overnight fallback for an unattended or restarted booth.
+            # An active booth may resume either KU, including across midnight.
+            # A restarted host has another run ID and still gets the fallback.
+            if row["service_run"] == hosting_run_id and row["name"] in ("KU1", "KU2"):
+                continue
+            # Leave the same-day choice of KU2 open even during an offline check.
             if (row["day"] == local.date().isoformat() and row["run_id"] == row["service_run"]
                     and row["name"].casefold() == "ku1"):
                 continue
@@ -625,6 +594,15 @@ class ServiceStore:
             for row in rows:
                 self._advance(db, row["run_id"], None)
                 db.execute("UPDATE services SET state='interrupted' WHERE service_id=?", (row["service_id"],))
+                # A crash before the first resumed frame skips the normal
+                # capture checkpoint. The earlier export alone is incomplete.
+                db.execute(
+                    """INSERT OR IGNORE INTO capture_inventory(service_id,segment_id,error)
+                    SELECT service_id,'','No recording was confirmed after Resume.'
+                    FROM service_resumes WHERE service_id=? AND prior_segments>=(
+                        SELECT COUNT(*) FROM capture_inventory WHERE service_id=? AND segment_id<>''
+                    )""", (row["service_id"], row["service_id"]),
+                )
                 self._close_invitations_on_end(db, row["service_id"], _now())
                 self._event(db, row["service_id"], "service.changed")
                 # A service can still be live at midnight when the host fails.
@@ -636,10 +614,7 @@ class ServiceStore:
     def status(self, run_id: str) -> Record:
         with self.transaction() as db:
             run = dict(self._run(db, run_id))
-            service = db.execute(
-                """SELECT * FROM services WHERE day=? AND state<>'prepared'
-                ORDER BY (state IN ('live','ending')) DESC,started_at DESC LIMIT 1""", (run["day"],),
-            ).fetchone()
+            service = self._current_service(db, run["day"])
             day = db.execute("SELECT * FROM service_days WHERE day=?", (run["day"],)).fetchone()
             # A fresh run after a verified finish starts on standby even on
             # the same Singapore date. Keep an unfinished KU1 visible across
@@ -647,7 +622,8 @@ class ServiceStore:
             if (run["sequence"] == 0 and day and day["closed_at"] is not None and service
                     and service["state"] == "ended" and service["run_id"] != run_id):
                 service = None
-            return {**run, "service": dict(service) if service else None, "service_day": dict(day) if day else None}
+            return {**run, "service": dict(service) if service else None, "service_day": dict(day) if day else None,
+                    "can_resume": self._can_resume(service, day, run_id)}
 
     def sealed_service_ids(self) -> list[str]:
         with self.connection() as db:
@@ -672,7 +648,7 @@ class ServiceStore:
 
     def _passage(self, db: sqlite3.Connection, service_id: str, passage_id: str) -> sqlite3.Row:
         return _found(db.execute(
-            "SELECT * FROM passages WHERE service_id=? AND passage_id=?", (service_id, passage_id),
+            "SELECT * FROM timed_passages WHERE service_id=? AND passage_id=?", (service_id, passage_id),
         ).fetchone(), "Passage unavailable.")
 
     @staticmethod
@@ -680,7 +656,9 @@ class ServiceStore:
         return {
             "passage_id": row["passage_id"], "order": row["position"], "revision": row["revision"],
             "id": row["id_text"], "en": row["en_text"], "start_ms": row["start_ms"], "end_ms": row["end_ms"],
-            "origin": row["origin"], "changed": json.loads(row["changed"]), "gap": bool(row["gap"]),
+            "origin": row["origin"], "changed": json.loads(row["changed"]),
+            "gap": bool(row["gap"]) or row["resume_seconds"] is not None,
+            **({"resume_seconds": row["resume_seconds"]} if row["resume_seconds"] is not None else {}),
             "translation_pending": not row["en_text"],
         }
 
@@ -707,7 +685,7 @@ class ServiceStore:
                 raise DomainError(409, "The service is not receiving captions.")
             passage_id = passage_id or str(uuid4())
             current = db.execute(
-                "SELECT * FROM passages WHERE service_id=? AND passage_id=?", (service_id, passage_id),
+                "SELECT * FROM timed_passages WHERE service_id=? AND passage_id=?", (service_id, passage_id),
             ).fetchone()
             if current is None:
                 order = db.execute(
@@ -751,7 +729,7 @@ class ServiceStore:
             with self.transaction(write=False) as db:
                 return self.snapshot(service_id, db)
         service = self._service(connection, service_id)
-        rows = connection.execute("SELECT * FROM passages WHERE service_id=? ORDER BY position", (service_id,))
+        rows = connection.execute("SELECT * FROM timed_passages WHERE service_id=? ORDER BY position", (service_id,))
         return {"service": dict(service), "passages": [self._public_passage(row) for row in rows], "cursor": service["cursor"]}
 
     def events(
@@ -788,20 +766,12 @@ class ServiceStore:
                 return active["reader_id"]
         raise DomainError(401, "Enter the audience passphrase.")
 
-    def issue_reader(
-        self, identity: str | None = None, *, passphrase: str | None = None,
-        get_passphrase: Callable[[], str | None] | None = None,
-    ) -> str:
-        # Retain attendance for a browser after it proves the current passphrase again.
+    def issue_reader(self, identity: str | None = None, *, passphrase: str) -> str:
+        # Re-entry with the current code keeps this browser's attendance.
         with self.transaction() as db:
-            if get_passphrase is not None or passphrase is not None:
-                if get_passphrase is None:
-                    row = db.execute("SELECT passphrase FROM booth_audience_access WHERE singleton=1").fetchone()
-                    expected = read_passphrase(row[0]) if row else None
-                else:
-                    expected = get_passphrase()
-                if not expected or passphrase is None or not hmac.compare_digest(passphrase.encode(), expected.encode()):
-                    raise DomainError(401, "The audience passphrase is incorrect.")
+            row = db.execute("SELECT passphrase FROM booth_audience_access WHERE singleton=1").fetchone()
+            if not row or not valid_passphrase(passphrase) or passphrase != row[0]:
+                raise DomainError(401, "The audience passphrase is incorrect.")
             now = _now()
             existing = db.execute(
                 "SELECT * FROM readers WHERE credential_digest=?", (_digest(identity),),
@@ -810,12 +780,10 @@ class ServiceStore:
                 return identity
             token = secrets.token_urlsafe(32)
             if existing is not None:
-                version = existing["credential_version"] + 1
                 db.execute(
-                    "UPDATE readers SET credential_digest=?,expires_at=?,revoked_at=NULL,credential_version=? WHERE reader_id=?",
-                    (_digest(token), now + self.reader_lifetime_seconds, version, existing["reader_id"]),
+                    "UPDATE readers SET credential_digest=?,expires_at=?,revoked_at=NULL WHERE reader_id=?",
+                    (_digest(token), now + self.reader_lifetime_seconds, existing["reader_id"]),
                 )
-                self._queue_reader(db, existing["reader_id"], version)
             else:
                 db.execute(
                     "INSERT INTO readers (reader_id,credential_digest,created_at,expires_at) VALUES (?,?,?,?)",
@@ -823,57 +791,35 @@ class ServiceStore:
                 )
             return token
 
-    def _queue_reader(self, db: sqlite3.Connection, reader_id: str, version: int) -> None:
-        rows = db.execute(
-            "SELECT service_id FROM attendance WHERE reader_id=? UNION SELECT service_id FROM archive_grants WHERE reader_id=?",
-            (reader_id, reader_id),
-        )
-        for row in rows:
-            self._outbox(db, row["service_id"], "reader_credential", reader_id, version)
-
     def booth_passphrase(self, initial: str | None = None) -> str:
-        """Migrate a configured phrase or create the booth default once, including concurrent starts."""
+        """Seed the booth once, including concurrent starts."""
         if os.name != "nt":
             # SQLite creates its rollback/WAL files with the database's permissions.
             self.path.chmod(0o600)
         with self.transaction() as db:
             row = db.execute("SELECT passphrase FROM booth_audience_access WHERE singleton=1").fetchone()
             if row:
-                return read_passphrase(row[0])
+                if not valid_passphrase(row[0]):
+                    raise ValueError("Set a new audience passphrase in booth settings.")
+                return row[0]
             phrase = (initial or "").strip() or default_passphrase()
-            db.execute("INSERT INTO booth_audience_access VALUES (1, ?)", (protect_passphrase(phrase),))
+            if not valid_passphrase(phrase):
+                raise ValueError("Enter an audience passphrase of up to 128 characters.")
+            db.execute("INSERT INTO booth_audience_access VALUES (1, ?)", (phrase,))
             return phrase
 
-    def set_booth_passphrase(self, new_passphrase: str, *, replace_unreadable: bool = False) -> None:
+    def set_booth_passphrase(self, new_passphrase: str) -> None:
         phrase = new_passphrase.strip()
-        if not phrase or len(phrase) > 128:
+        if not valid_passphrase(phrase):
             raise ValueError("Enter an audience passphrase of up to 128 characters.")
         with self.transaction() as db:
             row = db.execute("SELECT passphrase FROM booth_audience_access WHERE singleton=1").fetchone()
-            try:
-                current = read_passphrase(row[0]) if row else None
-            except AudiencePassphraseUnreadable:
-                if not replace_unreadable:
-                    raise
-            else:
-                if replace_unreadable:
-                    raise DomainError(409, "Audience access changed. Reopen booth settings before trying again.")
-                if current == phrase:
-                    return
-            db.execute("INSERT OR REPLACE INTO booth_audience_access VALUES (1, ?)", (protect_passphrase(phrase),))
-            self._revoke_readers(db)
-
-    def _revoke_readers(self, db: sqlite3.Connection) -> None:
-        rows = db.execute(
-            """UPDATE readers SET revoked_at=?,credential_version=credential_version+1 WHERE revoked_at IS NULL
-            RETURNING reader_id,credential_version""", (_now(),),
-        ).fetchall()
-        for row in rows:
-            self._queue_reader(db, row["reader_id"], row["credential_version"])
-
-    def revoke_readers(self) -> None:
-        with self.transaction() as db:
-            self._revoke_readers(db)
+            if row and row[0] == phrase:
+                return
+            db.execute("INSERT OR REPLACE INTO booth_audience_access VALUES (1, ?)", (phrase,))
+            if self.journal is not None:
+                self.journal.rotate(db, phrase)
+            db.execute("UPDATE readers SET revoked_at=? WHERE revoked_at IS NULL", (_now(),))
 
     def authorize_reader(
         self, identity: str | None, service_id: str, connection: sqlite3.Connection | None = None,
@@ -883,17 +829,19 @@ class ServiceStore:
                 return self.authorize_reader(identity, service_id, db)
         reader_id = self._reader(connection, identity)
         entitled = connection.execute(
-            """SELECT 1 FROM attendance WHERE reader_id=? AND service_id=?
-            UNION ALL
-            SELECT 1 FROM archive_grants WHERE reader_id=? AND service_id=?
-            UNION ALL
-            SELECT 1 FROM service_days WHERE final_service_id=? AND closed_at IS NOT NULL
-            AND day=(SELECT MAX(day) FROM service_days WHERE closed_at IS NOT NULL AND final_service_id IS NOT NULL)
-            AND NOT EXISTS(SELECT 1 FROM attendance a JOIN services attended USING(service_id)
-                WHERE a.reader_id=? AND attended.day=service_days.day)
-            AND NOT EXISTS(SELECT 1 FROM services AS newer
-                WHERE newer.day>service_days.day AND newer.started_at IS NOT NULL)""",
-            (reader_id, service_id, reader_id, service_id, service_id, reader_id),
+            """SELECT 1 FROM services s
+            WHERE s.service_id=:sid AND s.state IN ('live','ending','ended') AND (
+                EXISTS(SELECT 1 FROM attendance WHERE reader_id=:reader AND service_id=:sid)
+                OR EXISTS(SELECT 1 FROM archive_grants WHERE reader_id=:reader AND service_id=:sid)
+                OR EXISTS(
+                    SELECT 1 FROM service_days d WHERE d.final_service_id=:sid AND d.closed_at IS NOT NULL
+                    AND d.day=(SELECT MAX(day) FROM service_days WHERE closed_at IS NOT NULL AND final_service_id IS NOT NULL)
+                    AND NOT EXISTS(SELECT 1 FROM attendance a JOIN services attended USING(service_id)
+                        WHERE a.reader_id=:reader AND attended.day=d.day)
+                    AND NOT EXISTS(SELECT 1 FROM services newer WHERE newer.day>d.day AND newer.started_at IS NOT NULL)
+                )
+            )""",
+            {"reader": reader_id, "sid": service_id},
         ).fetchone()
         if entitled is None:
             raise DomainError(404, "Service access unavailable.")
@@ -939,11 +887,9 @@ class ServiceStore:
             elif day is not None and day["final_service_id"]:
                 selected = self._service(db, day["final_service_id"])
             if selected is not None and day is not None and selected["service_id"] == day["final_service_id"]:
-                created = db.execute(
+                db.execute(
                     "INSERT OR IGNORE INTO archive_grants VALUES (?,?,?)", (reader_id, selected["service_id"], _now()),
                 )
-                if created.rowcount:
-                    self._outbox(db, selected["service_id"], "archive_grant", reader_id, 1)
             choices = [dict(row) for row in attended]
             if selected is not None and all(row["service_id"] != selected["service_id"] for row in choices):
                 choices.insert(0, dict(selected))
@@ -978,28 +924,6 @@ class ServiceStore:
             raise DomainError(422, "Enter a verifier name of up to 100 characters.")
         return name, key
 
-    def _register_roster_name(
-        self, db: sqlite3.Connection, verifier_id: str, name: str, *,
-        allow_conflicts: bool = True, version: int = 0,
-    ) -> Record:
-        existing = db.execute("SELECT * FROM verifiers WHERE verifier_id=?", (verifier_id,)).fetchone()
-        if existing is not None and existing["version"] >= version:
-            return self._roster_view(existing)
-        name, key = self._verifier_name(name)
-        clash = db.execute("SELECT 1 FROM verifiers WHERE name_key=? AND verifier_id<>?", (key, verifier_id)).fetchone()
-        if clash and not allow_conflicts:
-            raise DomainError(409, "This name is already on the roster. Use a distinguishable name.")
-        if clash:
-            db.execute("UPDATE verifiers SET name_conflict=1 WHERE name_key=?", (key,))
-        row = db.execute("""INSERT INTO verifiers(verifier_id,name,name_key,version,name_conflict) VALUES (?,?,?,?,?)
-            ON CONFLICT(verifier_id) DO UPDATE SET name=excluded.name,name_key=excluded.name_key,
-            version=excluded.version,name_conflict=excluded.name_conflict RETURNING *""",
-            (verifier_id, name, key, version, int(bool(clash))),
-        ).fetchone()
-        if existing is not None and existing["name_key"] != key:
-            self._refresh_name_conflict(db, existing["name_key"])
-        return self._roster_view(row)
-
     def add_verifier(self, name: str) -> Record:
         name, key = self._verifier_name(name)
         with self.transaction() as db:
@@ -1008,9 +932,10 @@ class ServiceStore:
                 raise DomainError(409, "Several existing verifiers match this name. Choose Manage on each row and give each verifier a distinct name.")
             if matches:
                 return {**self._roster_view(matches[0]), "created": False}
-            record = self._register_roster_name(db, str(uuid4()), name, allow_conflicts=False)
-            self._audit_roster(db, record["verifier_id"], "added")
-            return {**record, "created": True}
+            row = db.execute("INSERT INTO verifiers(verifier_id,name,name_key) VALUES (?,?,?) RETURNING *",
+                             (str(uuid4()), name, key)).fetchone()
+            self._audit_roster(db, row["verifier_id"], "added")
+            return {**self._roster_view(row), "created": True}
 
     def verifiers(self) -> list[Record]:
         with self.connection() as db:
@@ -1093,10 +1018,16 @@ class ServiceStore:
             row = self._roster_row(db, verifier_id)
             self._require_roster_version(row, expected_version)
             if name is not None:
-                record = self._register_roster_name(db, verifier_id, name, allow_conflicts=False,
-                                                    version=row["version"] + 1)
+                name, key = self._verifier_name(name)
+                if db.execute("SELECT 1 FROM verifiers WHERE name_key=? AND verifier_id<>?",
+                              (key, verifier_id)).fetchone():
+                    raise DomainError(409, "This name is already on the roster. Use a distinguishable name.")
+                updated = db.execute("""UPDATE verifiers SET name=?,name_key=?,version=version+1,name_conflict=0
+                                        WHERE verifier_id=? RETURNING *""", (name, key, verifier_id)).fetchone()
+                if row["name_conflict"]:
+                    self._refresh_name_conflict(db, row["name_key"])
                 self._audit_roster(db, verifier_id, "renamed")
-                return record
+                return self._roster_view(updated)
             if archived == (row["archived_at"] is not None):
                 return self._roster_view(row)
             if archived:
@@ -1125,30 +1056,8 @@ class ServiceStore:
                 "SELECT verifier_id FROM verifier_list_dismissals WHERE service_id=?", (service_id,),
             )]
 
-    def _check_invitation_service(self, db: sqlite3.Connection, service_id: str) -> None:
-        """Deployment-specific check for the authority accepting invitations."""
-
     def _invitation_service(self, db: sqlite3.Connection, service_id: str | None) -> sqlite3.Row | None:
-        if service_id is None:
-            return None
-        service = self._service(db, service_id)
-        self._check_invitation_service(db, service_id)
-        return service
-
-    def _verifier_outbox(
-        self, db: sqlite3.Connection, service_id: str | None, kind: str, entity_id: str, version: int,
-    ) -> None:
-        if service_id is None:
-            # A global grant or revocation needs one new eligibility snapshot.
-            # Before the first End the ordinary transfer will carry it.
-            latest = db.execute(
-                "SELECT service_id FROM services WHERE state='ended' ORDER BY ended_at DESC LIMIT 1"
-            ).fetchone()
-            if latest is None:
-                return
-            service_id = latest["service_id"]
-            kind = f"roster_{kind}"
-        self._outbox(db, service_id, kind, entity_id, version)
+        return self._service(db, service_id) if service_id is not None else None
 
     @staticmethod
     def _expire_invitations(db: sqlite3.Connection, now: float) -> None:
@@ -1168,16 +1077,11 @@ class ServiceStore:
         )
 
     def _close_invitations_on_end(self, db: sqlite3.Connection, service_id: str, now: float) -> None:
-        self._close_pending_invitations(db, service_id, now, purpose="first_access")
-
-    def _close_pending_invitations(
-        self, db: sqlite3.Connection, service_id: str, now: float, *, purpose: str | None = None,
-    ) -> None:
         self._expire_invitations(db, now)
         db.execute(
             f"""UPDATE invitations SET closed_at=?, nonce=NULL, version=version+1
-                WHERE service_id=? AND {OPEN_INVITATION} AND (? IS NULL OR purpose=?)""",
-            (now, service_id, purpose, purpose),
+                WHERE service_id=? AND {OPEN_INVITATION} AND purpose='first_access'""",
+            (now, service_id),
         )
 
     @staticmethod
@@ -1388,10 +1292,6 @@ class ServiceStore:
                 "issuing_available": self.invitation_key_id in self.invitation_keys,
             }
             if service_id is None:
-                result["archive_sync_pending"] = self.archive_enabled and bool(db.execute(
-                    """SELECT 1 FROM transfer_outbox WHERE kind GLOB 'roster_*'
-                       AND acknowledged_at IS NULL LIMIT 1"""
-                ).fetchone())
                 result["verifiers"] = [self._roster_view(row) for row in db.execute(
                     "SELECT * FROM verifiers ORDER BY name COLLATE NOCASE, verifier_id",
                 )]
@@ -1478,7 +1378,7 @@ class ServiceStore:
                 )
                 self._audit_invitation(db, "withdrawn", item, now)
 
-    def revoke_assignment(self, service_id: str | None, assignment_id: str, *, mirrored: bool = False) -> None:
+    def revoke_assignment(self, service_id: str | None, assignment_id: str) -> None:
         with self.transaction() as db:
             assignment = _found(db.execute(
                 "SELECT * FROM assignments WHERE assignment_id=? AND service_id IS ?", (assignment_id, service_id),
@@ -1494,20 +1394,20 @@ class ServiceStore:
                     WHERE service_id IS ? AND verifier_id=? AND {OPEN_INVITATION}""",
                 (now, service_id, assignment["verifier_id"]),
             )
-            kind = "assignment_revocation_mirrored" if mirrored else "assignment_revoked"
-            self._verifier_outbox(db, service_id, kind, assignment_id, 1)
+            if self.journal is not None:
+                self.journal.verifier_changed(db, service_id, revoked=True)
 
-    def revoke_device(self, service_id: str | None, assignment_id: str, session_id: str, *, mirrored: bool = False) -> None:
+    def revoke_device(self, service_id: str | None, assignment_id: str, session_id: str) -> None:
         with self.transaction() as db:
             row = _found(db.execute(
-                """SELECT vs.digest,vs.revoked_at FROM verifier_sessions vs JOIN assignments a USING(assignment_id)
+                """SELECT vs.revoked_at FROM verifier_sessions vs JOIN assignments a USING(assignment_id)
                 WHERE a.service_id IS ? AND a.assignment_id=? AND vs.session_id=?""",
                 (service_id, assignment_id, session_id),
             ).fetchone(), "Sign-in unavailable.")
             if row["revoked_at"] is None:
                 db.execute("UPDATE verifier_sessions SET revoked_at=? WHERE session_id=?", (_now(), session_id))
-                kind = "verifier_session_revocation_mirrored" if mirrored else "verifier_session"
-                self._verifier_outbox(db, service_id, kind, row["digest"], 2)
+                if self.journal is not None:
+                    self.journal.verifier_changed(db, service_id, revoked=True)
 
     def _verify_invitation_scope(
         self, db: sqlite3.Connection, row: sqlite3.Row, service: sqlite3.Row | None,
@@ -1559,7 +1459,8 @@ class ServiceStore:
                     "INSERT INTO assignments VALUES (?,?,?,?,NULL)",
                     (assignment_id, row["service_id"], row["verifier_id"], now),
                 )
-                self._verifier_outbox(db, row["service_id"], "assignment_accepted", assignment_id, 1)
+                if self.journal is not None:
+                    self.journal.verifier_changed(db, row["service_id"], revoked=False)
             db.execute(
                 """UPDATE invitations SET accepted_at=?, assignment_id=?, nonce=NULL, version=version+1
                    WHERE invitation_id=?""", (now, assignment_id, row["invitation_id"]),
@@ -1577,7 +1478,6 @@ class ServiceStore:
                 "INSERT INTO verifier_sessions (digest,assignment_id,session_id,created_at) VALUES (?,?,?,?)",
                 (session_key, assignment_id, str(uuid4()), now),
             )
-            self._verifier_outbox(db, row["service_id"], "verifier_session", session_key, 1)
             return token, self.verifier_assignment(token, row["service_id"], db)
 
     def _verifier_services(self, db: sqlite3.Connection) -> list[Record]:
@@ -1624,7 +1524,8 @@ class ServiceStore:
             ).fetchone()
             if row and row["revoked_at"] is None:
                 db.execute("UPDATE verifier_sessions SET revoked_at=? WHERE digest=?", (_now(), session_key))
-                self._verifier_outbox(db, row["service_id"], "verifier_session", session_key, 2)
+                if self.journal is not None:
+                    self.journal.verifier_changed(db, row["service_id"], revoked=True)
 
     def _apply_correction(
         self, db: sqlite3.Connection, service_id: str, passage_id: str, actor: str,
@@ -1652,16 +1553,113 @@ class ServiceStore:
         event = self._write_revision(db, service_id, passage_id, "passage.replaced", actor)
         return {"passage": event["passage"], "cursor": event["cursor"], "changed": changed}
 
-    def publish_suggestion(
-        self, connection: sqlite3.Connection, service_id: str, passage_id: str, actor: str,
-        base_revision: int, changes: dict[str, str],
+    def producer_passages(self, service_id: str, after: int) -> Record:
+        """Expose only text and adjacent context from the assigned live service."""
+        def public(row: Record) -> Record:
+            return {field: row[field] for field in ("passage_id", "order", "revision", "id", "en")}
+
+        with self.transaction(write=False) as db:
+            service = self._service(db, service_id)
+            if service["state"] != "live":
+                raise DomainError(409, "The service is not live.")
+            events = self.events(service_id, after, db)[:25]
+            changes = []
+            for event in events:
+                if "passage" not in event:
+                    continue
+                passage = event["passage"]
+                neighbors = db.execute(
+                    """SELECT passage_id,position AS "order",revision,id_text AS id,en_text AS en
+                       FROM passages WHERE service_id=? AND position IN (?,?) ORDER BY position""",
+                    (service_id, passage["order"] - 1, passage["order"] + 1),
+                )
+                changes.append({**public(passage), "cursor": event["cursor"],
+                                "neighbors": [dict(row) for row in neighbors]})
+            return {"service_id": service_id, "edition_id": service["edition_id"],
+                    "next": events[-1]["cursor"] if events else after, "passages": changes}
+
+    def submit_suggestion(
+        self, service_id: str, producer_id: str, external_id: str, passage_id: str, base_revision: int,
+        changes: dict[str, str], rationale: str | None,
     ) -> Record:
-        return self._apply_correction(connection, service_id, passage_id, actor, base_revision, changes)
+        with self.transaction() as db:
+            prior = db.execute(
+                "SELECT * FROM live_suggestions WHERE producer_id=? AND external_id=?", (producer_id, external_id),
+            ).fetchone()
+            if prior:
+                if (prior["service_id"], prior["passage_id"], prior["base_revision"], prior["changes"],
+                        prior["rationale"]) != (service_id, passage_id, base_revision, _json(changes), rationale):
+                    raise DomainError(409, "This suggestion identifier has already been used.")
+                return {"suggestion_id": prior["suggestion_id"], "state": prior["state"]}
+            if self._service(db, service_id)["state"] != "live":
+                raise DomainError(409, "The service is not live.")
+            if not 1 <= base_revision <= self._passage(db, service_id, passage_id)["revision"]:
+                raise DomainError(422, "Unknown base revision.")
+            suggestion_id = uuid4().hex
+            db.execute(
+                """INSERT INTO live_suggestions(suggestion_id,service_id,passage_id,base_revision,
+                   producer_id,external_id,changes,rationale,created_at) VALUES (?,?,?,?,?,?,?,?,?)""",
+                (suggestion_id, service_id, passage_id, base_revision, producer_id, external_id,
+                 _json(changes), rationale, _now()),
+            )
+            return {"suggestion_id": suggestion_id, "state": "open"}
+
+    def suggestions(self, token: str | None, service_id: str) -> list[Record]:
+        with self.transaction(write=False) as db:
+            self.verifier_assignment(token, service_id, db)
+            rows = db.execute(
+                """SELECT suggestion_id,passage_id,base_revision,changes,rationale,state,created_at
+                   FROM live_suggestions WHERE service_id=? AND state='open' ORDER BY created_at""",
+                (service_id,),
+            )
+            return [{**dict(row), "changes": json.loads(row["changes"])} for row in rows]
+
+    @staticmethod
+    def _finish_suggestion(
+        db: sqlite3.Connection, service_id: str, passage_id: str, suggestion_id: str,
+        actor: str, revision: int | None,
+    ) -> str:
+        state = "accepted" if revision is not None else "dismissed"
+        updated = db.execute(
+            """UPDATE live_suggestions SET state=?,decided_by=?,decided_at=?,decision_revision=?
+               WHERE service_id=? AND passage_id=? AND suggestion_id=? AND state='open'""",
+            (state, actor, _now(), revision, service_id, passage_id, suggestion_id),
+        )
+        if not updated.rowcount:
+            raise DomainError(409, "This suggestion is no longer available for this passage.")
+        return state
+
+    def decide_suggestion(
+        self, token: str | None, service_id: str, suggestion_id: str, action_id: str,
+        decision: Literal["accept", "dismiss"],
+    ) -> Record:
+        scope = f"{service_id}:suggestion"
+        payload = {"suggestion_id": suggestion_id, "decision": decision}
+        with self.transaction() as db:
+            actor = self.verifier_assignment(token, service_id, db)["verifier_id"]
+            prior = self._action(db, scope, actor, action_id, payload)
+            if prior is not None:
+                return prior
+            if self._service(db, service_id)["state"] != "live":
+                raise DomainError(409, "Live review has ended.")
+            suggestion = _found(db.execute(
+                "SELECT * FROM live_suggestions WHERE service_id=? AND suggestion_id=?", (service_id, suggestion_id),
+            ).fetchone(), "Suggestion unavailable.")
+            passage_id = suggestion["passage_id"]
+            result: Record = {"suggestion_id": suggestion_id}
+            revision = None
+            if decision == "accept":
+                result.update(self._apply_correction(
+                    db, service_id, passage_id, actor, suggestion["base_revision"], json.loads(suggestion["changes"]),
+                ))
+                revision = result["passage"]["revision"]
+            result["state"] = self._finish_suggestion(db, service_id, passage_id, suggestion_id, actor, revision)
+            return self._save_action(db, scope, actor, action_id, payload, result)
 
     def correct(
         self, token: str | None, service_id: str, passage_id: str, base_revision: int,
         changes: dict[str, str], action_id: str, *, case_id: str | None = None, case_version: int | None = None,
-        suggestion_id: str | None = None, resolve_suggestion: SuggestionResolver | None = None,
+        suggestion_id: str | None = None,
     ) -> Record:
         scope = f"{service_id}:correction"
         payload = {"passage_id": passage_id, "base_revision": base_revision, "changes": changes,
@@ -1678,9 +1676,7 @@ class ServiceStore:
                     passage_id=passage_id, resulting_revision=receipt["passage"]["revision"],
                 )
             if suggestion_id is not None:
-                if resolve_suggestion is None:
-                    raise DomainError(409, "The suggestion cannot be reviewed at this origin.")
-                resolve_suggestion(db, service_id, passage_id, suggestion_id, actor, receipt["passage"]["revision"])
+                self._finish_suggestion(db, service_id, passage_id, suggestion_id, actor, receipt["passage"]["revision"])
             return self._save_action(db, scope, actor, action_id, payload, {"action_id": action_id, **receipt})
 
     def correction_receipt(self, token: str | None, service_id: str, action_id: str) -> Record:
@@ -1695,7 +1691,7 @@ class ServiceStore:
     def report_flag(
         self, identity: str | None, service_id: str, passage_id: str, observed_revision: int, action_id: str,
         language: Language, *, source: Literal["audience", "verifier"] = "audience",
-        edition_id: str | None = None, edition_text: tuple[str, str] | None = None,
+        edition_id: str | None = None,
     ) -> Record:
         with self.transaction() as db:
             if source == "audience":
@@ -1705,22 +1701,21 @@ class ServiceStore:
             key = hmac.new(actor.encode(), service_id.encode(), sha256).hexdigest()
             service = self._service(db, service_id)
             passage = self._passage(db, service_id, passage_id)
-            if edition_id is None:
-                edition_id = service["edition_id"]
-            if edition_id == service["edition_id"]:
-                revision = _found(db.execute(
-                    "SELECT id_text,en_text FROM revisions WHERE passage_id=? AND revision=?",
-                    (passage["passage_id"], observed_revision),
-                ).fetchone(), "Passage unavailable.")
-                edition_text = (revision["id_text"], revision["en_text"])
-            elif edition_text is None:
+            if edition_id is not None and edition_id != service["edition_id"]:
                 raise DomainError(404, "Passage unavailable.")
+            edition_id = service["edition_id"]
+            revision = _found(db.execute(
+                "SELECT id_text,en_text FROM revisions WHERE passage_id=? AND revision=?",
+                (passage["passage_id"], observed_revision),
+            ).fetchone(), "Passage unavailable.")
             scope = f"{service_id}:flag"
             payload = {"passage_id": passage_id, "observed_revision": observed_revision,
                        "edition_id": edition_id, "language": language, "source": source}
             previous = self._action(db, scope, key, action_id, payload)
             if previous is not None:
                 return previous
+            if source == "verifier" and service["state"] != "live":
+                raise DomainError(409, "Live review has ended.")
             now = _now()
             action_count = db.execute(
                 "SELECT count(*) FROM actions WHERE scope=? AND actor=? AND created_at>?",
@@ -1754,11 +1749,12 @@ class ServiceStore:
                 db.execute(
                     """INSERT INTO flag_cases(case_id,service_id,edition_id,passage_id,observed_revision,source,
                     created_at,reported_id,reported_en) VALUES (?,?,?,?,?,?,?,?,?)""",
-                    (case_id, service_id, edition_id, passage_id, observed_revision, source, now, *edition_text),
+                    (case_id, service_id, edition_id, passage_id, observed_revision, source, now, *revision),
                 )
             receipt_id = str(uuid4())
             db.execute("INSERT INTO flag_reports VALUES (?,?,?,?,?)", (case_id, key, receipt_id, language, now))
-            self._outbox(db, service_id, "flag_report", receipt_id, 1)
+            if self.journal is not None:
+                self.journal.flag_changed(db, service_id, case_id)
             return self._save_action(db, scope, key, action_id, payload, {"receipt_id": receipt_id, "language": language})
 
     def flag_cases(self, token: str | None, service_id: str) -> list[Record]:
@@ -1782,7 +1778,7 @@ class ServiceStore:
     def _dispose_flag(
         self, db: sqlite3.Connection, service_id: str, actor: str, case_id: str, version: int | None,
         state: Literal["resolved", "dismissed"], *, passage_id: str | None = None,
-        resulting_revision: int | None = None, resulting_draft_id: str | None = None,
+        resulting_revision: int | None = None,
     ) -> Record:
         case = _found(db.execute(
             "SELECT * FROM flag_cases WHERE service_id=? AND case_id=?", (service_id, case_id),
@@ -1793,15 +1789,15 @@ class ServiceStore:
         revision = case["version"] + 1
         now = _now()
         db.execute(
-            """UPDATE flag_cases SET state=?,version=?,decided_at=?,reviewer_id=?,resulting_revision=?,
-            resulting_draft_id=? WHERE case_id=?""",
-            (state, revision, now, actor, resulting_revision, resulting_draft_id, case_id),
+            """UPDATE flag_cases SET state=?,version=?,decided_at=?,reviewer_id=?,resulting_revision=?
+               WHERE case_id=?""", (state, revision, now, actor, resulting_revision, case_id),
         )
         db.execute(
-            "INSERT INTO flag_decisions VALUES (?,?,?,?,?,?,?)",
-            (case_id, revision, state, actor, now, resulting_revision, resulting_draft_id),
+            """INSERT INTO flag_decisions(case_id,version,state,reviewer_id,decided_at,resulting_revision)
+               VALUES (?,?,?,?,?,?)""", (case_id, revision, state, actor, now, resulting_revision),
         )
-        self._outbox(db, service_id, "flag_disposition", case_id, revision)
+        if self.journal is not None:
+            self.journal.flag_changed(db, service_id, case_id)
         return {"case_id": case_id, "state": state, "version": revision, "decided_at": now}
 
     def dispose_flag(
@@ -1815,17 +1811,7 @@ class ServiceStore:
             receipt = self._action(db, scope, actor, action_id, payload)
             if receipt is not None:
                 return receipt
+            if self._service(db, service_id)["state"] != "live":
+                raise DomainError(409, "Live review has ended.")
             receipt = self._dispose_flag(db, service_id, actor, case_id, version, state)
             return self._save_action(db, scope, actor, action_id, payload, receipt)
-
-    def resolve_flag_in_draft(
-        self, connection: sqlite3.Connection, service_id: str, actor: str, case_id: str,
-        case_version: int | None, draft_id: str, draft_revision: int, edited: set[str],
-    ) -> Record:
-        case = _found(connection.execute(
-            "SELECT passage_id FROM flag_cases WHERE service_id=? AND case_id=?", (service_id, case_id),
-        ).fetchone(), "Review case unavailable.")
-        if case["passage_id"] not in edited:
-            raise DomainError(409, "This edit does not change the flagged passage.")
-        return self._dispose_flag(connection, service_id, actor, case_id, case_version, "resolved",
-                                  resulting_revision=draft_revision, resulting_draft_id=draft_id)

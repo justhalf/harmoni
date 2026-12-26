@@ -28,10 +28,15 @@ internal static class ControlPanelLauncher
 
     // Old shortcuts may still carry an auto-start switch. Never forward arguments.
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
         try
         {
+            if ((args.Length == 1 && args[0].Equals("-Uninstall", StringComparison.OrdinalIgnoreCase)) || RemovalLauncher.Pending)
+            {
+                RemovalLauncher.Open(AppDomain.CurrentDomain.BaseDirectory);
+                return 0;
+            }
             IntPtr existingWindow = FindWindow(null, Title);
             if (existingWindow != IntPtr.Zero)
             {
@@ -48,7 +53,7 @@ internal static class ControlPanelLauncher
                 Arguments = "-NoProfile -STA -ExecutionPolicy RemoteSigned -File \"" + script + "\"",
                 CreateNoWindow = true,
                 UseShellExecute = false,
-                WorkingDirectory = directory
+                WorkingDirectory = Environment.SystemDirectory
             };
             start.EnvironmentVariables.Remove("PSModulePath");
 
